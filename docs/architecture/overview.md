@@ -104,6 +104,9 @@ A system profile is a **sparse overlay** on the base configuration for one hardw
 
 ## Configuration and secrets
 
+- Agents have their own configuration file. Platform services (fusion, rerank, document tools,
+  the API gateway) share `polder.yaml` in the project root, one top-level section each;
+  `POLDER_CONFIG` points elsewhere, and `polder.example.yaml` is the documented starting point.
 - Each component has one configuration file, validated against a schema at startup. Unknown keys
   and invalid values stop the process.
 - Secrets and host-specific values are `${ENV_VAR}` references. An unset variable without a default

@@ -7,6 +7,7 @@ zero cached OCR results.
 """
 
 import pytest
+
 from polder_agent_filesystem.config import OcrConfig
 from polder_agent_filesystem.processor import ocr as ocr_module
 from polder_agent_filesystem.processor import parser_registry
@@ -17,7 +18,6 @@ from polder_agent_filesystem.processor.ocr import (
     reset_ocr_engine,
 )
 from polder_agent_filesystem.storage.models import MediaCounters
-
 from polder_sdk.mediastore import MediaStore
 from polder_sdk.vlm_ocr import VlmOcrError
 

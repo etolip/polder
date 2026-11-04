@@ -1,0 +1,67 @@
+# Polder platform configuration: example.
+#
+# Copy to polder.yaml (gitignored) in the project root, or point POLDER_CONFIG at your own file.
+# Each platform service reads only its own top-level section. Every key is optional; the values
+# below are the defaults. Environment variables win over this file:
+# POLDER_<SERVICE>_<SNAKE_CASE_KEY>, for example POLDER_FUSION_PORT or POLDER_RERANK_MAX_LENGTH.
+# Secrets are never written here; reference them as ${ENV_VAR}.
+
+# --- Fusion: grounded answers with validated citations ------------------------------------
+fusion:
+  # Bind address. Loopback only (127.0.0.1, ::1, or localhost); anything else stops the service.
+  host: 127.0.0.1
+  # HTTP port of the fusion service.
+  port: 8001
+  # Language of the system prompt and fixed answers: a catalog in polder_fusion/locales (en, nl).
+  language: en
+  # OpenAI-compatible inference server; must be on a loopback host, any port.
+  inferenceUrl: http://127.0.0.1:8005
+  # Model name sent with each request; empty omits it (the server's loaded model answers).
+  inferenceModel: ""
+  # Read timeout in seconds: the longest silence allowed from the inference server.
+  inferenceTimeoutS: 120
+  # "chat" (/v1/chat/completions, uses the model's chat template) or "completion" (raw prompt).
+  inferenceMode: chat
+  # Maximum tokens generated per answer.
+  maxTokens: 1024
+  # Approximate token budget per snippet; longer snippet texts are truncated.
+  tokenBudgetPerSource: 2000
+  # Seconds to wait between inference-server probes at startup ([] probes once).
+  startupProbeDelaysS: [1, 2, 4, 8, 8, 8, 8]
+
+# --- Rerank: cross-encoder rescoring of hits from all agents ------------------------------
+rerank:
+  # Read by the API gateway, not by this service: false skips the rerank step entirely.
+  enabled: true
+  # Bind address. Must be a loopback address (127.0.0.1, ::1, localhost); anything else is rejected.
+  host: "127.0.0.1"
+  # Bind port.
+  port: 8004
+  # Cross-encoder from the Hugging Face hub (multilingual, Apache-2.0). Needs the "model" extra.
+  modelName: "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1"
+  # Number of documents returned when a request carries no topK.
+  topKAfterRerank: 5
+  # Maximum tokens per (query, document) pair; lower it to cut latency on CPU.
+  maxLength: 512
+  # Torch intra-op threads for scoring; 0 = auto (1 on macOS, half the logical cores elsewhere).
+  torchNumThreads: 0
+
+# --- Document tools: on-demand extraction jobs on uploaded files --------------------------
+documentTools:
+  # Bind address. Must be a loopback address (127.0.0.1, ::1, localhost); anything else is rejected.
+  host: "127.0.0.1"
+  # Bind port.
+  port: 8007
+  # Largest accepted upload in megabytes; bigger files are rejected with HTTP 413.
+  maxFileSizeMb: 25
+  # Declared MIME types that may be uploaded (each also needs a magic-byte signature in the code).
+  allowedMimeTypes:
+    - "application/pdf"
+  # How long finished jobs stay pollable before the janitor removes them; 0 keeps them forever.
+  jobRetentionMinutes: 30
+  # How often the janitor wakes up, in seconds.
+  janitorIntervalSeconds: 30
+  # Directory for uploads while a job runs; empty = a private temporary directory per process.
+  uploadDir: ""
+  # Language of tool labels and descriptions: en or nl (locales/<language>/ in the package).
+  language: "en"

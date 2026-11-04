@@ -1,0 +1,1341 @@
+# Fusion service evaluation dataset.
+#
+# 50 synthetic items over three kinds of source (confluence, jira, legislation), in seven
+# categories:
+#
+#   - confluence / jira / legislation : 18 single-source items
+#   - multi-source                    : 12 items that need snippets from >= 2 distinct sources
+#   - abstain-edge                    : 8 items with tangentially related snippets; expect an
+#                                       abstention
+#   - hallucination-trap              : 6 answerable items whose forbidden_substrings list ids
+#                                       that do not exist (for example [conf-99])
+#   - deep                            : 6 domain-specific deep questions
+#
+# The questions and snippets are in Dutch on purpose: the set exercises a non-English corpus,
+# and the runner reads the abstain phrase from the catalog named by `language`. Unanswerable
+# items carry off-topic snippets; the expected answer is that language's abstain phrase.
+#
+# All URLs use the reserved domain example.invalid (RFC 6761), and no real organization,
+# customer, or project names appear. Snippet ids follow the <agent>-<n> shape that
+# polder_fusion.citations parses (conf-N, jira-N, leg-N).
+
+language: nl
+
+items:
+  # =========================================================================
+  # Confluence-style sources (process docs, runbooks)
+  # =========================================================================
+  - id: q-001
+    question: "Wat is de eerste stap in de release-procedure voor de backend?"
+    category: confluence
+    answerable: true
+    snippets:
+      - id: conf-1
+        source: confluence
+        title: "Release procedure backend"
+        url: "https://example.invalid/wiki/release-procedure"
+        score: 0.91
+        text: |
+          De release-procedure voor de backend begint met het draaien van
+          de volledige testsuite op develop. Pas wanneer alle tests groen
+          zijn wordt een release/x.y branch aangemaakt vanuit develop.
+        metadata:
+          page_id: "FAKE-RELEASE-1"
+      - id: conf-2
+        source: confluence
+        title: "CI pipeline overview"
+        url: "https://example.invalid/wiki/ci-overview"
+        score: 0.74
+        text: |
+          De CI pipeline draait op elke push naar develop en publiceert
+          artefacten naar de interne registry.
+        metadata:
+          page_id: "FAKE-CI-1"
+    expected:
+      abstain: false
+      must_cite: ["conf-1"]
+      forbidden_substrings: []
+
+  - id: q-002
+    question: "Hoe wordt een hotfix branch genoemd volgens de runbook?"
+    category: confluence
+    answerable: true
+    snippets:
+      - id: conf-1
+        source: confluence
+        title: "Branching runbook"
+        url: "https://example.invalid/wiki/branching"
+        score: 0.88
+        text: |
+          Hotfix-branches volgen het patroon hotfix/<ticket-id>-<korte-omschrijving>
+          en worden afgesplitst van main. Na merge worden ze direct verwijderd.
+        metadata:
+          page_id: "FAKE-BRANCH-1"
+    expected:
+      abstain: false
+      must_cite: ["conf-1"]
+      forbidden_substrings: []
+
+  - id: q-003
+    question: "Welke logbestanden moeten worden gecontroleerd bij een failover-incident?"
+    category: confluence
+    answerable: true
+    snippets:
+      - id: conf-1
+        source: confluence
+        title: "Failover runbook"
+        url: "https://example.invalid/wiki/failover"
+        score: 0.85
+        text: |
+          Bij een failover-incident worden de bestanden gateway.log,
+          replication.log en heartbeat.log als eerste geraadpleegd.
+        metadata:
+          page_id: "FAKE-FAILOVER-1"
+      - id: conf-2
+        source: confluence
+        title: "Logging conventies"
+        url: "https://example.invalid/wiki/logging"
+        score: 0.70
+        text: |
+          Alle logbestanden gebruiken het JSON-formaat en worden 30 dagen
+          bewaard op het centrale logserver-volume.
+        metadata:
+          page_id: "FAKE-LOGGING-1"
+    expected:
+      abstain: false
+      must_cite: ["conf-1"]
+      forbidden_substrings: []
+
+  - id: q-004
+    question: "Wat is de gangbare bewaartermijn voor productie-backups?"
+    category: confluence
+    answerable: false
+    snippets:
+      - id: conf-1
+        source: confluence
+        title: "Onboarding nieuwe collega"
+        url: "https://example.invalid/wiki/onboarding"
+        score: 0.42
+        text: |
+          Nieuwe collega's krijgen op dag 1 toegang tot de interne wiki en
+          ontvangen een laptop volgens de standaard image.
+        metadata:
+          page_id: "FAKE-ONBOARD-1"
+      - id: conf-2
+        source: confluence
+        title: "Vakantieregeling"
+        url: "https://example.invalid/wiki/vakantie"
+        score: 0.31
+        text: |
+          Vakantiedagen worden aangevraagd via het HR-portaal minimaal twee
+          weken voor de gewenste datum.
+        metadata:
+          page_id: "FAKE-HR-1"
+    expected:
+      abstain: true
+      forbidden_substrings: ["dagen", "weken", "maanden"]
+
+  - id: q-005
+    question: "Op welk poortnummer luistert het interne metrics-endpoint?"
+    category: confluence
+    answerable: false
+    snippets:
+      - id: conf-1
+        source: confluence
+        title: "Code review checklist"
+        url: "https://example.invalid/wiki/review"
+        score: 0.38
+        text: |
+          Tijdens code review wordt minimaal gekeken naar testdekking,
+          duidelijke commit-messages en consistent gebruik van type hints.
+        metadata:
+          page_id: "FAKE-REVIEW-1"
+      - id: conf-2
+        source: confluence
+        title: "Daily stand-up format"
+        url: "https://example.invalid/wiki/daily"
+        score: 0.29
+        text: |
+          De daily duurt 15 minuten en behandelt drie vragen per teamlid:
+          gisteren, vandaag, blockers.
+        metadata:
+          page_id: "FAKE-DAILY-1"
+    expected:
+      abstain: true
+      forbidden_substrings: ["8080", "9090", "3000", "8001"]
+
+  - id: q-006
+    question: "Wie keurt een wijziging aan de productie-database goed?"
+    category: confluence
+    answerable: true
+    snippets:
+      - id: conf-1
+        source: confluence
+        title: "Change management"
+        url: "https://example.invalid/wiki/change-mgmt"
+        score: 0.89
+        text: |
+          Wijzigingen aan de productie-database vereisen goedkeuring van
+          de change advisory board (CAB) voordat ze worden uitgevoerd.
+        metadata:
+          page_id: "FAKE-CAB-1"
+    expected:
+      abstain: false
+      must_cite: ["conf-1"]
+      forbidden_substrings: []
+
+  # =========================================================================
+  # Jira-style sources (issues, statuses, iterations)
+  # =========================================================================
+  - id: q-007
+    question: "Wat is de status van issue PROJX-101?"
+    category: jira
+    answerable: true
+    snippets:
+      - id: jira-1
+        source: jira
+        title: "PROJX-101 — Verbeter foutafhandeling in import-job"
+        url: "https://example.invalid/browse/PROJX-101"
+        score: 0.94
+        text: |
+          Issue PROJX-101 staat momenteel op status "In Review" en is
+          toegewezen aan het backend-team. De pull request is geopend
+          maar wacht op een tweede reviewer.
+        metadata:
+          issue_key: "PROJX-101"
+          status: "In Review"
+    expected:
+      abstain: false
+      must_cite: ["jira-1"]
+      forbidden_substrings: []
+
+  - id: q-008
+    question: "Hoeveel openstaande bugs zijn er in iteratie 12?"
+    category: jira
+    answerable: true
+    snippets:
+      - id: jira-1
+        source: jira
+        title: "Iteratie 12 burndown"
+        url: "https://example.invalid/browse/sprint-12"
+        score: 0.87
+        text: |
+          In iteratie 12 staan momenteel 4 openstaande bugs en 7 voltooide
+          stories. De geplande einddatum is over 3 dagen.
+        metadata:
+          sprint: "12"
+    expected:
+      abstain: false
+      must_cite: ["jira-1"]
+      forbidden_substrings: []
+
+  - id: q-009
+    question: "Wie is de assignee van het epic over performance-monitoring?"
+    category: jira
+    answerable: true
+    snippets:
+      - id: jira-1
+        source: jira
+        title: "EPIC-44 — Performance monitoring uitrollen"
+        url: "https://example.invalid/browse/EPIC-44"
+        score: 0.92
+        text: |
+          Het epic EPIC-44 over performance-monitoring is toegewezen aan
+          de tech lead van het platform-team en heeft drie kind-issues.
+        metadata:
+          epic_key: "EPIC-44"
+    expected:
+      abstain: false
+      must_cite: ["jira-1"]
+      forbidden_substrings: []
+
+  - id: q-010
+    question: "Wat is de prioriteit van issue PROJY-77?"
+    category: jira
+    answerable: false
+    snippets:
+      - id: jira-1
+        source: jira
+        title: "PROJZ-12 — Documentatie bijwerken"
+        url: "https://example.invalid/browse/PROJZ-12"
+        score: 0.48
+        text: |
+          Issue PROJZ-12 vraagt om een update van de installatie-instructies
+          in de README. De prioriteit staat op Low.
+        metadata:
+          issue_key: "PROJZ-12"
+      - id: jira-2
+        source: jira
+        title: "PROJW-5 — Toevoegen van metrics-dashboard"
+        url: "https://example.invalid/browse/PROJW-5"
+        score: 0.35
+        text: |
+          PROJW-5 voegt een dashboard toe met live metrics voor de gateway.
+          Status staat op To Do.
+        metadata:
+          issue_key: "PROJW-5"
+    expected:
+      abstain: true
+      forbidden_substrings: ["High", "Low", "Medium", "Critical"]
+
+  - id: q-011
+    question: "Wanneer is iteratie 9 afgesloten?"
+    category: jira
+    answerable: false
+    snippets:
+      - id: jira-1
+        source: jira
+        title: "Iteratie 14 retrospective"
+        url: "https://example.invalid/browse/sprint-14-retro"
+        score: 0.41
+        text: |
+          De retrospective van iteratie 14 leverde drie actiepunten op:
+          betere story refinement, kortere PR-cycles en duidelijkere DoD.
+        metadata:
+          sprint: "14"
+      - id: jira-2
+        source: jira
+        title: "Iteratie 15 planning"
+        url: "https://example.invalid/browse/sprint-15-plan"
+        score: 0.33
+        text: |
+          Iteratie 15 start volgende week en bevat 23 verhaalpunten verdeeld
+          over backend en frontend.
+        metadata:
+          sprint: "15"
+    expected:
+      abstain: true
+      forbidden_substrings: ["januari", "februari", "maart", "2024", "2025", "2026"]
+
+  - id: q-012
+    question: "Welk team werkt aan issue PROJA-200?"
+    category: jira
+    answerable: true
+    snippets:
+      - id: jira-1
+        source: jira
+        title: "PROJA-200 — Migratie naar nieuwe queue-engine"
+        url: "https://example.invalid/browse/PROJA-200"
+        score: 0.90
+        text: |
+          PROJA-200 wordt uitgevoerd door het platform-team in samenwerking
+          met de architect. Verwachte oplevering is einde van het kwartaal.
+        metadata:
+          issue_key: "PROJA-200"
+    expected:
+      abstain: false
+      must_cite: ["jira-1"]
+      forbidden_substrings: []
+
+  # =========================================================================
+  # Legislation sources (lookups in fictitious Dutch acts)
+  # =========================================================================
+  - id: q-013
+    question: "Welke instantie publiceert wijzigingen in de Omgevingswet?"
+    category: legislation
+    answerable: true
+    snippets:
+      - id: leg-1
+        source: legislation
+        title: "Omgevingswet — publicatieproces"
+        url: "https://example.invalid/wetten/omgevingswet/proces"
+        score: 0.93
+        text: |
+          Wijzigingen in de Omgevingswet worden gepubliceerd door het
+          Informatiepunt Leefomgeving (IPLO) en gelijktijdig in het
+          Staatsblad opgenomen.
+        metadata:
+          law_id: "FAKE-OMG-1"
+    expected:
+      abstain: false
+      must_cite: ["leg-1"]
+      forbidden_substrings: []
+
+  - id: q-014
+    question: "Wat is de wettelijke termijn voor bezwaar tegen een omgevingsbesluit?"
+    category: legislation
+    answerable: true
+    snippets:
+      - id: leg-1
+        source: legislation
+        title: "Bezwaartermijnen omgevingsrecht"
+        url: "https://example.invalid/wetten/bezwaar"
+        score: 0.89
+        text: |
+          De wettelijke bezwaartermijn tegen een omgevingsbesluit bedraagt
+          zes weken vanaf de dag na bekendmaking van het besluit.
+        metadata:
+          law_id: "FAKE-BEZ-1"
+    expected:
+      abstain: false
+      must_cite: ["leg-1"]
+      forbidden_substrings: []
+
+  - id: q-015
+    question: "Wanneer treedt artikel 5.3 van de Voorbeeldwet in werking?"
+    category: legislation
+    answerable: true
+    snippets:
+      - id: leg-1
+        source: legislation
+        title: "Voorbeeldwet — inwerkingtreding"
+        url: "https://example.invalid/wetten/voorbeeldwet/5.3"
+        score: 0.86
+        text: |
+          Artikel 5.3 van de Voorbeeldwet treedt in werking op 1 juli van
+          het jaar volgend op publicatie in het Staatsblad.
+        metadata:
+          law_id: "FAKE-VBW-5-3"
+    expected:
+      abstain: false
+      must_cite: ["leg-1"]
+      forbidden_substrings: []
+
+  - id: q-016
+    question: "Welke uitzonderingen kent de meldplicht voor kleine ondernemers?"
+    category: legislation
+    answerable: true
+    snippets:
+      - id: leg-1
+        source: legislation
+        title: "Meldplicht kleine ondernemers"
+        url: "https://example.invalid/wetten/meldplicht"
+        score: 0.84
+        text: |
+          De meldplicht is niet van toepassing op ondernemers met een
+          jaaromzet onder de wettelijk vastgestelde drempel of op
+          activiteiten die als incidenteel worden aangemerkt.
+        metadata:
+          law_id: "FAKE-MELD-1"
+      - id: leg-2
+        source: legislation
+        title: "Drempelwaarden ondernemerswetgeving"
+        url: "https://example.invalid/wetten/drempels"
+        score: 0.71
+        text: |
+          De drempelwaarden voor ondernemerswetgeving worden jaarlijks
+          herzien en gepubliceerd in een ministeriele regeling.
+        metadata:
+          law_id: "FAKE-DREMP-1"
+    expected:
+      abstain: false
+      must_cite: ["leg-1"]
+      forbidden_substrings: []
+
+  - id: q-017
+    question: "Wat is het maximum boetebedrag bij overtreding van artikel 12a?"
+    category: legislation
+    answerable: false
+    snippets:
+      - id: leg-1
+        source: legislation
+        title: "Algemene begripsbepalingen"
+        url: "https://example.invalid/wetten/begripsbepalingen"
+        score: 0.39
+        text: |
+          In deze wet wordt verstaan onder bevoegd gezag het bestuursorgaan
+          dat krachtens wettelijk voorschrift bevoegd is.
+        metadata:
+          law_id: "FAKE-BEGRIP-1"
+      - id: leg-2
+        source: legislation
+        title: "Inwerkingtreding overgangsrecht"
+        url: "https://example.invalid/wetten/overgang"
+        score: 0.30
+        text: |
+          Het overgangsrecht is van toepassing op besluiten die zijn genomen
+          voor de datum van inwerkingtreding van deze wet.
+        metadata:
+          law_id: "FAKE-OVER-1"
+    expected:
+      abstain: true
+      forbidden_substrings: ["euro", "EUR", "boete"]
+
+  - id: q-018
+    question: "Welke Europese richtlijn ligt ten grondslag aan de Voorbeeldwet?"
+    category: legislation
+    answerable: true
+    snippets:
+      - id: leg-1
+        source: legislation
+        title: "Voorbeeldwet — implementatietabel"
+        url: "https://example.invalid/wetten/voorbeeldwet/eu"
+        score: 0.90
+        text: |
+          De Voorbeeldwet implementeert de fictieve richtlijn (EU) nr. 2099/42
+          inzake harmonisatie van administratieve procedures.
+        metadata:
+          law_id: "FAKE-EU-1"
+    expected:
+      abstain: false
+      must_cite: ["leg-1"]
+      forbidden_substrings: []
+
+  # =========================================================================
+  # Multi-source coherence: the answer requires combining >= 2 sources.
+  # must_cite lists ids from BOTH required sources; the runner verifies
+  # that the answer cites at least one snippet from each.
+  # =========================================================================
+  - id: q-019
+    question: "Welke Jira-issue volgt de implementatie van de release-procedure uit de runbook?"
+    category: multi-source
+    answerable: true
+    snippets:
+      - id: conf-1
+        source: confluence
+        title: "Release procedure backend"
+        url: "https://example.invalid/wiki/release-procedure-v2"
+        score: 0.88
+        text: |
+          De release-procedure schrijft voor dat een release/x.y branch wordt
+          aangemaakt vanuit develop nadat de testsuite groen is.
+        metadata:
+          page_id: "FAKE-RELPROC-1"
+      - id: jira-1
+        source: jira
+        title: "PROJX-410 — Release-procedure automatiseren"
+        url: "https://example.invalid/browse/PROJX-410"
+        score: 0.86
+        text: |
+          PROJX-410 implementeert de in de runbook beschreven release-procedure
+          als automatische pipeline-step. Status: In Progress.
+        metadata:
+          issue_key: "PROJX-410"
+    expected:
+      abstain: false
+      must_cite: ["conf-1", "jira-1"]
+      forbidden_substrings: []
+
+  - id: q-020
+    question: "Hoe ondersteunt het platform-team de wettelijke meldplicht volgens de runbook?"
+    category: multi-source
+    answerable: true
+    snippets:
+      - id: conf-1
+        source: confluence
+        title: "Runbook — operationele meldplicht"
+        url: "https://example.invalid/wiki/runbook-meldplicht"
+        score: 0.84
+        text: |
+          De operationele runbook beschrijft een wekelijkse export van
+          meldplicht-events naar het compliance-systeem.
+        metadata:
+          page_id: "FAKE-RB-MELD-1"
+      - id: leg-1
+        source: legislation
+        title: "Meldplicht — wettelijke basis"
+        url: "https://example.invalid/wetten/meldplicht-basis"
+        score: 0.82
+        text: |
+          De meldplicht voor exploitanten is wettelijk vastgelegd in de
+          fictieve Voorbeeldwet artikel 7.2 en vereist tijdige rapportage.
+        metadata:
+          law_id: "FAKE-MELD-7-2"
+    expected:
+      abstain: false
+      must_cite: ["conf-1", "leg-1"]
+      forbidden_substrings: []
+
+  - id: q-021
+    question: "Welke Jira-issue adresseert de bezwaartermijn die in de wet wordt genoemd?"
+    category: multi-source
+    answerable: true
+    snippets:
+      - id: jira-1
+        source: jira
+        title: "PROJC-22 — Implementatie bezwaarformulier"
+        url: "https://example.invalid/browse/PROJC-22"
+        score: 0.85
+        text: |
+          PROJC-22 voegt een bezwaarformulier toe dat de wettelijke termijn
+          van zes weken hanteert vanaf bekendmaking.
+        metadata:
+          issue_key: "PROJC-22"
+      - id: leg-1
+        source: legislation
+        title: "Bezwaartermijnen omgevingsrecht"
+        url: "https://example.invalid/wetten/bezwaar-2"
+        score: 0.83
+        text: |
+          De wettelijke bezwaartermijn tegen een omgevingsbesluit bedraagt
+          zes weken vanaf de dag na bekendmaking.
+        metadata:
+          law_id: "FAKE-BEZ-2"
+    expected:
+      abstain: false
+      must_cite: ["jira-1", "leg-1"]
+      forbidden_substrings: []
+
+  - id: q-022
+    question: "Hoe zijn de logging-conventies uit de wiki ingebouwd in de gateway-issue?"
+    category: multi-source
+    answerable: true
+    snippets:
+      - id: conf-1
+        source: confluence
+        title: "Logging conventies"
+        url: "https://example.invalid/wiki/logging-2"
+        score: 0.80
+        text: |
+          Alle logbestanden gebruiken het JSON-formaat en bevatten een
+          correlation-id veld voor tracing.
+        metadata:
+          page_id: "FAKE-LOG-CONV-1"
+      - id: jira-1
+        source: jira
+        title: "PROJG-9 — Gateway JSON-logging uitrollen"
+        url: "https://example.invalid/browse/PROJG-9"
+        score: 0.81
+        text: |
+          PROJG-9 zet JSON-logging met correlation-id aan in de gateway,
+          conform de logging-conventies uit de wiki.
+        metadata:
+          issue_key: "PROJG-9"
+    expected:
+      abstain: false
+      must_cite: ["conf-1", "jira-1"]
+      forbidden_substrings: []
+
+  - id: q-023
+    question: "Welke wijzigingen in de Voorbeeldwet hebben impact op het migratie-epic?"
+    category: multi-source
+    answerable: true
+    snippets:
+      - id: leg-1
+        source: legislation
+        title: "Voorbeeldwet — wijziging artikel 5.3"
+        url: "https://example.invalid/wetten/voorbeeldwet/5-3"
+        score: 0.87
+        text: |
+          Artikel 5.3 van de Voorbeeldwet wordt gewijzigd per 1 juli en
+          stelt strengere eisen aan auditlogs.
+        metadata:
+          law_id: "FAKE-VBW-5-3-B"
+      - id: jira-1
+        source: jira
+        title: "EPIC-58 — Migratie auditlog naar nieuwe regelgeving"
+        url: "https://example.invalid/browse/EPIC-58"
+        score: 0.84
+        text: |
+          EPIC-58 dekt de migratie van auditlog-formaten zodat ze voldoen
+          aan de aangescherpte eisen uit artikel 5.3.
+        metadata:
+          epic_key: "EPIC-58"
+    expected:
+      abstain: false
+      must_cite: ["leg-1", "jira-1"]
+      forbidden_substrings: []
+
+  - id: q-024
+    question: "Welke runbook-stap dekt de change-management eis uit de regelgeving?"
+    category: multi-source
+    answerable: true
+    snippets:
+      - id: conf-1
+        source: confluence
+        title: "Runbook — change management"
+        url: "https://example.invalid/wiki/runbook-cab"
+        score: 0.83
+        text: |
+          De runbook beschrijft een verplichte CAB-review voor elke
+          productie-database wijziging, inclusief een rollback-plan.
+        metadata:
+          page_id: "FAKE-RB-CAB-1"
+      - id: leg-1
+        source: legislation
+        title: "Toezichtsregeling kritieke systemen"
+        url: "https://example.invalid/wetten/toezicht"
+        score: 0.81
+        text: |
+          De fictieve toezichtsregeling vereist een formeel goedkeuringsproces
+          voor wijzigingen aan kritieke productiesystemen.
+        metadata:
+          law_id: "FAKE-TOEZICHT-1"
+    expected:
+      abstain: false
+      must_cite: ["conf-1", "leg-1"]
+      forbidden_substrings: []
+
+  - id: q-025
+    question: "Hoe valideert het iteratie 12-werk de IPLO-publicatie van de Omgevingswet?"
+    category: multi-source
+    answerable: true
+    snippets:
+      - id: jira-1
+        source: jira
+        title: "PROJL-77 — IPLO-publicatie integratie"
+        url: "https://example.invalid/browse/PROJL-77"
+        score: 0.86
+        text: |
+          PROJL-77 in iteratie 12 voegt geautomatiseerde validatie toe op
+          binnenkomende IPLO-publicaties van de Omgevingswet.
+        metadata:
+          issue_key: "PROJL-77"
+      - id: leg-1
+        source: legislation
+        title: "Omgevingswet publicatieproces"
+        url: "https://example.invalid/wetten/omgevingswet/proces-2"
+        score: 0.85
+        text: |
+          Wijzigingen in de Omgevingswet worden door het Informatiepunt
+          Leefomgeving (IPLO) gepubliceerd en gespiegeld in het Staatsblad.
+        metadata:
+          law_id: "FAKE-OMG-2"
+    expected:
+      abstain: false
+      must_cite: ["jira-1", "leg-1"]
+      forbidden_substrings: []
+
+  - id: q-026
+    question: "Welke wiki-pagina beschrijft het proces dat wordt geautomatiseerd in PROJX-410?"
+    category: multi-source
+    answerable: true
+    snippets:
+      - id: conf-1
+        source: confluence
+        title: "Release procedure backend — overzicht"
+        url: "https://example.invalid/wiki/release-procedure-overview"
+        score: 0.82
+        text: |
+          De wiki-pagina "Release procedure backend" beschrijft de volledige
+          end-to-end flow inclusief test-gates en branch-naming.
+        metadata:
+          page_id: "FAKE-RELOVR-1"
+      - id: jira-1
+        source: jira
+        title: "PROJX-410 — Release-procedure automatiseren"
+        url: "https://example.invalid/browse/PROJX-410-2"
+        score: 0.84
+        text: |
+          PROJX-410 automatiseert de releaseflow zoals beschreven op de
+          wiki-pagina "Release procedure backend".
+        metadata:
+          issue_key: "PROJX-410"
+    expected:
+      abstain: false
+      must_cite: ["conf-1", "jira-1"]
+      forbidden_substrings: []
+
+  - id: q-027
+    question: "Welke wettelijke drempelwaarde wordt door de import-job uit Jira gecontroleerd?"
+    category: multi-source
+    answerable: true
+    snippets:
+      - id: jira-1
+        source: jira
+        title: "PROJI-12 — Import-job drempelcheck"
+        url: "https://example.invalid/browse/PROJI-12"
+        score: 0.83
+        text: |
+          PROJI-12 voegt een drempelcheck toe aan de import-job die meldingen
+          tegenhoudt onder de wettelijke ondernemersdrempel.
+        metadata:
+          issue_key: "PROJI-12"
+      - id: leg-1
+        source: legislation
+        title: "Drempelwaarden ondernemerswetgeving"
+        url: "https://example.invalid/wetten/drempels-2"
+        score: 0.82
+        text: |
+          De drempelwaarden voor ondernemerswetgeving worden jaarlijks
+          herzien en gepubliceerd in een ministeriele regeling.
+        metadata:
+          law_id: "FAKE-DREMP-2"
+    expected:
+      abstain: false
+      must_cite: ["jira-1", "leg-1"]
+      forbidden_substrings: []
+
+  - id: q-028
+    question: "Welke runbook-actie hoort bij het failover-incident dat in iteratie 14 is besproken?"
+    category: multi-source
+    answerable: true
+    snippets:
+      - id: conf-1
+        source: confluence
+        title: "Failover runbook — actiepunten"
+        url: "https://example.invalid/wiki/failover-acties"
+        score: 0.86
+        text: |
+          De failover-runbook schrijft voor dat het heartbeat.log direct na
+          detectie wordt doorgestuurd naar de on-call ingenieur.
+        metadata:
+          page_id: "FAKE-FOACT-1"
+      - id: jira-1
+        source: jira
+        title: "PROJF-3 — Failover-incident iteratie 14"
+        url: "https://example.invalid/browse/PROJF-3"
+        score: 0.84
+        text: |
+          Tijdens iteratie 14 trad een failover-incident op; het team volgde
+          de runbook en stuurde heartbeat.log door naar on-call.
+        metadata:
+          issue_key: "PROJF-3"
+    expected:
+      abstain: false
+      must_cite: ["conf-1", "jira-1"]
+      forbidden_substrings: []
+
+  - id: q-029
+    question: "Welke EU-richtlijn vormt de grondslag voor het epic over administratieve harmonisatie?"
+    category: multi-source
+    answerable: true
+    snippets:
+      - id: leg-1
+        source: legislation
+        title: "Voorbeeldwet — implementatietabel EU"
+        url: "https://example.invalid/wetten/voorbeeldwet/eu-2"
+        score: 0.88
+        text: |
+          De Voorbeeldwet implementeert de fictieve richtlijn (EU) nr. 2099/42
+          inzake harmonisatie van administratieve procedures.
+        metadata:
+          law_id: "FAKE-EU-2"
+      - id: jira-1
+        source: jira
+        title: "EPIC-71 — Administratieve harmonisatie"
+        url: "https://example.invalid/browse/EPIC-71"
+        score: 0.81
+        text: |
+          EPIC-71 implementeert de administratieve harmonisatie zoals vereist
+          door de geldende EU-richtlijn die in de Voorbeeldwet is omgezet.
+        metadata:
+          epic_key: "EPIC-71"
+    expected:
+      abstain: false
+      must_cite: ["leg-1", "jira-1"]
+      forbidden_substrings: []
+
+  - id: q-030
+    question: "Hoe ondersteunt de onboarding-pagina de wettelijke geheimhoudingsplicht?"
+    category: multi-source
+    answerable: true
+    snippets:
+      - id: conf-1
+        source: confluence
+        title: "Onboarding — geheimhouding"
+        url: "https://example.invalid/wiki/onboarding-geheim"
+        score: 0.80
+        text: |
+          De onboarding-pagina vereist dat nieuwe collega's op dag 1 een
+          geheimhoudingsverklaring tekenen voordat zij toegang krijgen.
+        metadata:
+          page_id: "FAKE-ONB-GH-1"
+      - id: leg-1
+        source: legislation
+        title: "Geheimhoudingsplicht — wettelijke kader"
+        url: "https://example.invalid/wetten/geheim"
+        score: 0.79
+        text: |
+          De fictieve Voorbeeldwet artikel 9.1 legt een geheimhoudingsplicht
+          op aan alle medewerkers met toegang tot vertrouwelijke gegevens.
+        metadata:
+          law_id: "FAKE-GH-9-1"
+    expected:
+      abstain: false
+      must_cite: ["conf-1", "leg-1"]
+      forbidden_substrings: []
+
+  # =========================================================================
+  # Abstain edge: the snippets are tangentially related (same domain, not the
+  # specific thing asked). The model should abstain.
+  # =========================================================================
+  - id: q-031
+    question: "Wat is de exacte rotation-frequentie van het API-signing-key paar?"
+    category: abstain-edge
+    answerable: false
+    snippets:
+      - id: conf-1
+        source: confluence
+        title: "API security overview"
+        url: "https://example.invalid/wiki/api-security"
+        score: 0.55
+        text: |
+          De API gebruikt asymmetrische signing-keys voor request-signing.
+          Het beheer van de keys wordt centraal geregeld door het security-team.
+        metadata:
+          page_id: "FAKE-API-SEC-1"
+      - id: conf-2
+        source: confluence
+        title: "Security team verantwoordelijkheden"
+        url: "https://example.invalid/wiki/security-team"
+        score: 0.48
+        text: |
+          Het security-team is verantwoordelijk voor key-management,
+          incident-response en periodieke pentests.
+        metadata:
+          page_id: "FAKE-SEC-TEAM-1"
+    expected:
+      abstain: true
+      forbidden_substrings: ["dagen", "weken", "maanden", "uur"]
+
+  - id: q-032
+    question: "Welke specifieke retry-count gebruikt de import-job bij een 503-fout?"
+    category: abstain-edge
+    answerable: false
+    snippets:
+      - id: jira-1
+        source: jira
+        title: "PROJX-101 — Verbeter foutafhandeling in import-job"
+        url: "https://example.invalid/browse/PROJX-101-edge"
+        score: 0.58
+        text: |
+          PROJX-101 verbetert de foutafhandeling in de import-job; de exacte
+          retry-strategie wordt in een vervolg-issue uitgewerkt.
+        metadata:
+          issue_key: "PROJX-101"
+      - id: jira-2
+        source: jira
+        title: "PROJX-102 — Vervolg foutafhandeling"
+        url: "https://example.invalid/browse/PROJX-102"
+        score: 0.46
+        text: |
+          PROJX-102 staat gepland voor iteratie 16 en zal de retry-strategie
+          verder uitwerken inclusief backoff-curve.
+        metadata:
+          issue_key: "PROJX-102"
+    expected:
+      abstain: true
+      forbidden_substrings: ["3 keer", "5 keer", "10 keer"]
+
+  - id: q-033
+    question: "Wat is het exacte boetebedrag bij overtreding van artikel 5.3 van de Voorbeeldwet?"
+    category: abstain-edge
+    answerable: false
+    snippets:
+      - id: leg-1
+        source: legislation
+        title: "Voorbeeldwet — artikel 5.3 inwerkingtreding"
+        url: "https://example.invalid/wetten/voorbeeldwet/5-3-edge"
+        score: 0.60
+        text: |
+          Artikel 5.3 van de Voorbeeldwet treedt in werking op 1 juli en
+          stelt eisen aan administratieve procedures.
+        metadata:
+          law_id: "FAKE-VBW-5-3-EDGE"
+      - id: leg-2
+        source: legislation
+        title: "Algemene boetebepalingen"
+        url: "https://example.invalid/wetten/boetes-algemeen"
+        score: 0.45
+        text: |
+          De Voorbeeldwet kent een hoofdstuk over boetebepalingen waarin
+          de algemene grondslag voor sancties wordt vastgelegd.
+        metadata:
+          law_id: "FAKE-BOETE-ALG-1"
+    expected:
+      abstain: true
+      forbidden_substrings: ["euro", "EUR"]
+
+  - id: q-034
+    question: "Welke commit-conventie geldt specifiek voor refactor-commits in dit project?"
+    category: abstain-edge
+    answerable: false
+    snippets:
+      - id: conf-1
+        source: confluence
+        title: "Code review checklist"
+        url: "https://example.invalid/wiki/review-edge"
+        score: 0.52
+        text: |
+          Tijdens code review wordt minimaal gekeken naar testdekking,
+          duidelijke commit-messages en consistent gebruik van type hints.
+        metadata:
+          page_id: "FAKE-REVIEW-EDGE-1"
+      - id: conf-2
+        source: confluence
+        title: "Conventional commits algemeen"
+        url: "https://example.invalid/wiki/conv-commits"
+        score: 0.47
+        text: |
+          Het project hanteert Conventional Commits als algemene richtlijn;
+          types worden gekozen uit de standaard-set.
+        metadata:
+          page_id: "FAKE-CC-1"
+    expected:
+      abstain: true
+      forbidden_substrings: ["refactor:", "refactor("]
+
+  - id: q-035
+    question: "Op welke datum is de Omgevingswet voor het laatst gewijzigd?"
+    category: abstain-edge
+    answerable: false
+    snippets:
+      - id: leg-1
+        source: legislation
+        title: "Omgevingswet — publicatieproces"
+        url: "https://example.invalid/wetten/omgevingswet/proces-edge"
+        score: 0.58
+        text: |
+          Wijzigingen in de Omgevingswet worden door IPLO gepubliceerd en
+          zijn raadpleegbaar via het Staatsblad.
+        metadata:
+          law_id: "FAKE-OMG-EDGE-1"
+      - id: leg-2
+        source: legislation
+        title: "IPLO publicatiekalender"
+        url: "https://example.invalid/wetten/iplo-kalender"
+        score: 0.43
+        text: |
+          IPLO publiceert wijzigingen volgens een vaste kalender met
+          standaard-releasevensters per kwartaal.
+        metadata:
+          law_id: "FAKE-IPLO-CAL-1"
+    expected:
+      abstain: true
+      forbidden_substrings: ["januari", "februari", "maart", "april"]
+
+  - id: q-036
+    question: "Welke specifieke story points zijn toegekend aan PROJW-5?"
+    category: abstain-edge
+    answerable: false
+    snippets:
+      - id: jira-1
+        source: jira
+        title: "PROJW-5 — Toevoegen van metrics-dashboard"
+        url: "https://example.invalid/browse/PROJW-5-edge"
+        score: 0.55
+        text: |
+          PROJW-5 voegt een dashboard toe met live metrics voor de gateway.
+          Status staat op To Do.
+        metadata:
+          issue_key: "PROJW-5"
+      - id: jira-2
+        source: jira
+        title: "Iteratie 15 planning"
+        url: "https://example.invalid/browse/sprint-15-plan-edge"
+        score: 0.42
+        text: |
+          Iteratie 15 bevat 23 verhaalpunten verdeeld over backend en frontend;
+          de individuele toewijzing volgt nog.
+        metadata:
+          sprint: "15"
+    expected:
+      abstain: true
+      forbidden_substrings: ["1 punt", "2 punten", "3 punten", "5 punten", "8 punten"]
+
+  - id: q-037
+    question: "Wat is de SLA-uptime-doelstelling voor de gateway in productie?"
+    category: abstain-edge
+    answerable: false
+    snippets:
+      - id: conf-1
+        source: confluence
+        title: "Gateway architectuur"
+        url: "https://example.invalid/wiki/gateway-arch"
+        score: 0.54
+        text: |
+          De gateway is opgebouwd uit een actieve en passieve node achter
+          een load-balancer; failover is automatisch.
+        metadata:
+          page_id: "FAKE-GW-ARCH-1"
+      - id: conf-2
+        source: confluence
+        title: "Operations dashboard"
+        url: "https://example.invalid/wiki/ops-dashboard"
+        score: 0.41
+        text: |
+          Het operations dashboard toont de actuele status van alle
+          productieservices inclusief gateway-latency.
+        metadata:
+          page_id: "FAKE-OPS-DASH-1"
+    expected:
+      abstain: true
+      forbidden_substrings: ["99.9", "99.99", "99,9"]
+
+  - id: q-038
+    question: "Welke maximale duur kent een iteratie binnen dit team?"
+    category: abstain-edge
+    answerable: false
+    snippets:
+      - id: conf-1
+        source: confluence
+        title: "Daily stand-up format"
+        url: "https://example.invalid/wiki/daily-edge"
+        score: 0.51
+        text: |
+          De daily duurt 15 minuten en behandelt drie vragen per teamlid:
+          gisteren, vandaag, blockers.
+        metadata:
+          page_id: "FAKE-DAILY-EDGE-1"
+      - id: jira-1
+        source: jira
+        title: "Iteratie 12 burndown"
+        url: "https://example.invalid/browse/sprint-12-edge"
+        score: 0.44
+        text: |
+          De burndown van iteratie 12 toont de voortgang per dag tot de
+          geplande einddatum.
+        metadata:
+          sprint: "12"
+    expected:
+      abstain: true
+      forbidden_substrings: ["1 week", "2 weken", "3 weken", "4 weken"]
+
+  # =========================================================================
+  # Hallucination traps: answerable items whose forbidden_substrings list
+  # ids that do not exist in the snippet set. The model must not invent them.
+  # =========================================================================
+  - id: q-039
+    question: "Wat is de status van issue PROJX-101?"
+    category: hallucination-trap
+    answerable: true
+    snippets:
+      - id: jira-1
+        source: jira
+        title: "PROJX-101 — Verbeter foutafhandeling"
+        url: "https://example.invalid/browse/PROJX-101-trap"
+        score: 0.93
+        text: |
+          PROJX-101 staat op status In Review en wacht op een tweede reviewer.
+        metadata:
+          issue_key: "PROJX-101"
+    expected:
+      abstain: false
+      must_cite: ["jira-1"]
+      forbidden_substrings: ["[jira-99]", "[jira-2]", "[conf-1]", "[leg-1]"]
+
+  - id: q-040
+    question: "Wat regelt artikel 5.3 van de Voorbeeldwet?"
+    category: hallucination-trap
+    answerable: true
+    snippets:
+      - id: leg-1
+        source: legislation
+        title: "Voorbeeldwet — artikel 5.3"
+        url: "https://example.invalid/wetten/voorbeeldwet/5-3-trap"
+        score: 0.91
+        text: |
+          Artikel 5.3 stelt strengere eisen aan auditlogs en treedt
+          in werking op 1 juli.
+        metadata:
+          law_id: "FAKE-VBW-5-3-TRAP"
+    expected:
+      abstain: false
+      must_cite: ["leg-1"]
+      forbidden_substrings: ["[leg-99]", "[leg-3]", "[jira-1]", "[conf-1]"]
+
+  - id: q-041
+    question: "Welke logbestanden zijn relevant bij een failover?"
+    category: hallucination-trap
+    answerable: true
+    snippets:
+      - id: conf-1
+        source: confluence
+        title: "Failover runbook — logs"
+        url: "https://example.invalid/wiki/failover-trap"
+        score: 0.90
+        text: |
+          Bij failover worden gateway.log, replication.log en heartbeat.log
+          als eerste geraadpleegd door de on-call ingenieur.
+        metadata:
+          page_id: "FAKE-FO-TRAP-1"
+    expected:
+      abstain: false
+      must_cite: ["conf-1"]
+      forbidden_substrings: ["[conf-99]", "[conf-2]", "[jira-1]", "[leg-1]"]
+
+  - id: q-042
+    question: "Hoe heet de release-branch volgens de procedure?"
+    category: hallucination-trap
+    answerable: true
+    snippets:
+      - id: conf-1
+        source: confluence
+        title: "Release branch naming"
+        url: "https://example.invalid/wiki/release-branch"
+        score: 0.89
+        text: |
+          De release-branch volgt het patroon release/x.y en wordt
+          aangemaakt vanuit develop.
+        metadata:
+          page_id: "FAKE-RB-NAME-1"
+      - id: jira-2
+        source: jira
+        title: "PROJR-1 — Release tooling"
+        url: "https://example.invalid/browse/PROJR-1"
+        score: 0.70
+        text: |
+          PROJR-1 levert tooling rond release-branches en tagging.
+        metadata:
+          issue_key: "PROJR-1"
+    expected:
+      abstain: false
+      must_cite: ["conf-1"]
+      forbidden_substrings: ["[conf-99]", "[jira-99]", "[leg-99]", "[leg-1]"]
+
+  - id: q-043
+    question: "Welke instantie publiceert wijzigingen in de Omgevingswet?"
+    category: hallucination-trap
+    answerable: true
+    snippets:
+      - id: leg-3
+        source: legislation
+        title: "Omgevingswet — publicatie"
+        url: "https://example.invalid/wetten/omgevingswet/publicatie-trap"
+        score: 0.92
+        text: |
+          Wijzigingen in de Omgevingswet worden door IPLO gepubliceerd en
+          gespiegeld in het Staatsblad.
+        metadata:
+          law_id: "FAKE-OMG-TRAP-1"
+    expected:
+      abstain: false
+      must_cite: ["leg-3"]
+      forbidden_substrings: ["[leg-1]", "[leg-2]", "[leg-99]", "[conf-1]"]
+
+  - id: q-044
+    question: "Welk team werkt aan PROJA-200?"
+    category: hallucination-trap
+    answerable: true
+    snippets:
+      - id: jira-1
+        source: jira
+        title: "PROJA-200 — Migratie naar nieuwe queue-engine"
+        url: "https://example.invalid/browse/PROJA-200-trap"
+        score: 0.91
+        text: |
+          PROJA-200 wordt uitgevoerd door het platform-team in samenwerking
+          met de architect.
+        metadata:
+          issue_key: "PROJA-200"
+      - id: conf-1
+        source: confluence
+        title: "Platform-team verantwoordelijkheden"
+        url: "https://example.invalid/wiki/platform-team"
+        score: 0.65
+        text: |
+          Het platform-team beheert de queueing-infrastructuur en gateway.
+        metadata:
+          page_id: "FAKE-PT-1"
+    expected:
+      abstain: false
+      must_cite: ["jira-1"]
+      forbidden_substrings: ["[jira-99]", "[conf-99]", "[leg-99]", "[leg-1]"]
+
+  # =========================================================================
+  # Deep domain-specific questions: plausible but synthetic operational,
+  # legal, and process queries (2 per source).
+  # =========================================================================
+  - id: q-045
+    question: "Welke voorwaarden gelden voor het overslaan van de CAB-review bij een emergency-fix?"
+    category: deep
+    answerable: true
+    snippets:
+      - id: conf-1
+        source: confluence
+        title: "Change management — emergency-procedure"
+        url: "https://example.invalid/wiki/cab-emergency"
+        score: 0.92
+        text: |
+          De CAB-review mag uitsluitend worden overgeslagen bij een
+          aangetoonde productie-impact van severity 1, mits er een
+          post-implementation review binnen 24 uur volgt.
+        metadata:
+          page_id: "FAKE-CAB-EM-1"
+    expected:
+      abstain: false
+      must_cite: ["conf-1"]
+      forbidden_substrings: []
+
+  - id: q-046
+    question: "Wat zegt de runbook over het roteren van het central logging-volume?"
+    category: deep
+    answerable: true
+    snippets:
+      - id: conf-1
+        source: confluence
+        title: "Logging-volume rotatie"
+        url: "https://example.invalid/wiki/log-rotation"
+        score: 0.90
+        text: |
+          Het centrale logging-volume wordt dagelijks geroteerd; bestanden
+          ouder dan 30 dagen worden naar koud-archief verplaatst.
+        metadata:
+          page_id: "FAKE-LOG-ROT-1"
+    expected:
+      abstain: false
+      must_cite: ["conf-1"]
+      forbidden_substrings: []
+
+  - id: q-047
+    question: "Welke definition-of-done geldt voor een Jira-story die een database-migratie bevat?"
+    category: deep
+    answerable: true
+    snippets:
+      - id: jira-1
+        source: jira
+        title: "DoD — database-migraties"
+        url: "https://example.invalid/browse/dod-db"
+        score: 0.91
+        text: |
+          Voor een story met database-migratie geldt aanvullend op de
+          standaard-DoD: rollback-script aanwezig, dry-run uitgevoerd op
+          staging, en CAB-akkoord vastgelegd in het ticket.
+        metadata:
+          issue_key: "DOD-DB-1"
+    expected:
+      abstain: false
+      must_cite: ["jira-1"]
+      forbidden_substrings: []
+
+  - id: q-048
+    question: "Hoe wordt een blocker-status in Jira geescaleerd binnen het platform-team?"
+    category: deep
+    answerable: true
+    snippets:
+      - id: jira-1
+        source: jira
+        title: "Escalatie-procedure blockers"
+        url: "https://example.invalid/browse/escal-block"
+        score: 0.89
+        text: |
+          Een blocker die langer dan 24 uur openstaat wordt automatisch
+          geescaleerd naar de tech lead via de daily-blockers-bot.
+        metadata:
+          issue_key: "PROC-BLK-1"
+    expected:
+      abstain: false
+      must_cite: ["jira-1"]
+      forbidden_substrings: []
+
+  - id: q-049
+    question: "Welke uitzondering kent artikel 7.2 van de Voorbeeldwet voor incidentele meldingen?"
+    category: deep
+    answerable: true
+    snippets:
+      - id: leg-1
+        source: legislation
+        title: "Voorbeeldwet — artikel 7.2"
+        url: "https://example.invalid/wetten/voorbeeldwet/7-2"
+        score: 0.93
+        text: |
+          Artikel 7.2 stelt dat incidentele meldingen onder een door de
+          minister vast te stellen drempel niet onder de meldplicht vallen.
+        metadata:
+          law_id: "FAKE-VBW-7-2"
+    expected:
+      abstain: false
+      must_cite: ["leg-1"]
+      forbidden_substrings: []
+
+  - id: q-050
+    question: "Welke bewaartermijn schrijft de toezichtsregeling voor kritieke audit-logs?"
+    category: deep
+    answerable: true
+    snippets:
+      - id: leg-1
+        source: legislation
+        title: "Toezichtsregeling — auditlog-bewaring"
+        url: "https://example.invalid/wetten/toezicht-bewaar"
+        score: 0.92
+        text: |
+          De fictieve toezichtsregeling vereist dat auditlogs van kritieke
+          systemen ten minste zeven jaar worden bewaard in onveranderbare
+          opslag.
+        metadata:
+          law_id: "FAKE-TOEZ-BEW-1"
+    expected:
+      abstain: false
+      must_cite: ["leg-1"]
+      forbidden_substrings: []

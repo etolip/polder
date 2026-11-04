@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pytest
+
 from polder_agent_filesystem.config import SourceRootConfig, SourcesConfig
 from polder_agent_filesystem.fetcher.filesystem_fetcher import (
     RootUnavailableError,

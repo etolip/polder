@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 import pytest
+
 from polder_agent_filesystem.config import OcrConfig, ParserExtensionConfig, ParsersConfig
 from polder_agent_filesystem.processor import parser_registry
 from polder_agent_filesystem.processor.ocr import get_ocr_engine, reset_ocr_engine

@@ -18,6 +18,7 @@ import sys
 from pathlib import Path
 
 import pytest
+
 from polder_agent_filesystem.config import (
     MediaConfig,
     OcrConfig,

@@ -1,0 +1,179 @@
+"""Tests for ``polder_fusion.config``: sources, precedence, and loopback enforcement."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import yaml
+from pydantic import ValidationError
+from pydantic.alias_generators import to_snake
+
+from polder_fusion.config import FusionSettings, is_loopback
+
+
+def _write_config(path: Path, text: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    path.write_text(text, encoding="utf-8")
+    monkeypatch.setenv("POLDER_CONFIG", str(path))
+
+
+def test_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("POLDER_FUSION_STARTUP_PROBE_DELAYS_S")
+    settings = FusionSettings()
+    assert settings.host == "127.0.0.1"
+    assert settings.port == 8001
+    assert settings.language == "en"
+    assert settings.inference_url == "http://127.0.0.1:8005"
+    assert settings.inference_model == ""
+    assert settings.inference_mode == "chat"
+    assert settings.max_tokens == 1024
+    assert settings.token_budget_per_source == 2000
+    assert settings.startup_probe_delays_s == [1.0, 2.0, 4.0, 8.0, 8.0, 8.0, 8.0]
+
+
+def test_reads_the_fusion_section_of_the_platform_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_config(
+        tmp_path / "polder.yaml",
+        "fusion:\n"
+        "  port: 9101\n"
+        "  language: nl\n"
+        "  inferenceUrl: http://localhost:11434\n"
+        "  inferenceModel: example-model\n"
+        "  inferenceTimeoutS: 30\n"
+        "  tokenBudgetPerSource: 800\n"
+        "  startupProbeDelaysS: [0.5]\n"
+        "rerank:\n"
+        "  port: 9102\n",
+        monkeypatch,
+    )
+    monkeypatch.delenv("POLDER_FUSION_STARTUP_PROBE_DELAYS_S")
+    settings = FusionSettings()
+    assert settings.port == 9101
+    assert settings.language == "nl"
+    assert settings.inference_url == "http://localhost:11434"
+    assert settings.inference_model == "example-model"
+    assert settings.inference_timeout_s == 30.0
+    assert settings.token_budget_per_source == 800
+    assert settings.startup_probe_delays_s == [0.5]
+
+
+def test_snake_case_keys_are_accepted_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write_config(
+        tmp_path / "polder.yaml",
+        "fusion:\n  max_tokens: 64\n  inference_mode: completion\n",
+        monkeypatch,
+    )
+    settings = FusionSettings()
+    assert settings.max_tokens == 64
+    assert settings.inference_mode == "completion"
+
+
+def test_env_wins_over_the_platform_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write_config(tmp_path / "polder.yaml", "fusion:\n  port: 9101\n  maxTokens: 64\n", monkeypatch)
+    monkeypatch.setenv("POLDER_FUSION_PORT", "9200")
+    settings = FusionSettings()
+    assert settings.port == 9200
+    assert settings.max_tokens == 64
+
+
+def test_env_references_in_the_section_are_resolved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_config(
+        tmp_path / "polder.yaml", "fusion:\n  inferenceModel: ${FUSION_TEST_MODEL}\n", monkeypatch
+    )
+    monkeypatch.setenv("FUSION_TEST_MODEL", "from-env")
+    assert FusionSettings().inference_model == "from-env"
+
+
+def test_unknown_key_in_the_section_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write_config(
+        tmp_path / "polder.yaml", "fusion:\n  modelPath: /srv/models/example\n", monkeypatch
+    )
+    with pytest.raises(ValidationError, match="model_path"):
+        FusionSettings()
+
+
+def test_missing_section_falls_back_to_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_config(tmp_path / "polder.yaml", "rerank:\n  port: 9102\n", monkeypatch)
+    assert FusionSettings().port == 8001
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "127.0.0.2", "localhost", "::1"])
+def test_loopback_hosts_are_accepted(host: str) -> None:
+    assert is_loopback(host)
+    assert FusionSettings(host=host).host == host
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "192.0.2.10", "::", "fusion.example.test", ""])
+def test_non_loopback_bind_address_is_rejected(host: str) -> None:
+    with pytest.raises(ValidationError, match="loopback"):
+        FusionSettings(host=host)
+
+
+def test_non_loopback_bind_address_from_env_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("POLDER_FUSION_HOST", "0.0.0.0")
+    with pytest.raises(ValidationError, match="loopback"):
+        FusionSettings()
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["http://127.0.0.1:8005", "http://localhost:1234/", "http://[::1]:8080", "https://127.0.0.1"],
+)
+def test_loopback_inference_urls_are_accepted(url: str) -> None:
+    assert FusionSettings(inference_url=url).inference_url == url
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://192.0.2.5:8005",
+        "http://inference.example.test:8005",
+        "ftp://127.0.0.1:8005",
+        "127.0.0.1:8005",
+        "",
+    ],
+)
+def test_non_loopback_inference_url_is_rejected(url: str) -> None:
+    """Fusion prompts carry retrieved content; the inference server must be on this machine."""
+    with pytest.raises(ValidationError, match="loopback"):
+        FusionSettings(inference_url=url)
+
+
+def test_any_inference_port_is_accepted() -> None:
+    """The port is the operator's choice (llama.cpp-server, Ollama, LM Studio, ...)."""
+    assert FusionSettings(inference_url="http://127.0.0.1:11434").inference_url.endswith(":11434")
+
+
+def test_unknown_language_fails() -> None:
+    with pytest.raises(ValidationError, match="catalog"):
+        FusionSettings(language="xx")
+
+
+def test_negative_probe_delay_fails() -> None:
+    with pytest.raises(ValidationError):
+        FusionSettings(startup_probe_delays_s=[1.0, -1.0])
+
+
+def test_probe_delays_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("POLDER_FUSION_STARTUP_PROBE_DELAYS_S", "[0.5, 1]")
+    assert FusionSettings().startup_probe_delays_s == [0.5, 1.0]
+
+
+def test_example_section_lists_every_setting_with_its_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``polder.example.yaml`` documents every setting and stays in sync."""
+    example = Path(__file__).resolve().parents[3] / "polder.example.yaml"
+    section = yaml.safe_load(example.read_text(encoding="utf-8"))["fusion"]
+    assert {to_snake(key) for key in section} == set(FusionSettings.model_fields)
+
+    monkeypatch.delenv("POLDER_FUSION_STARTUP_PROBE_DELAYS_S")
+    defaults = FusionSettings().model_dump()
+    _write_config(tmp_path / "polder.yaml", example.read_text(encoding="utf-8"), monkeypatch)
+    assert FusionSettings().model_dump() == defaults

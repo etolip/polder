@@ -1,0 +1,39 @@
+[project]
+name = "polder-document-tools"
+version = "0.0.1"
+description = "Document tools service: on-demand extraction jobs on uploaded documents."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+authors = [{ name = "The Polder Authors" }]
+dependencies = [
+  "fastapi>=0.115",
+  "httpx>=0.27",
+  "pdfplumber>=0.11",
+  "pillow>=10.4",
+  "polder-sdk",
+  "pycountry>=24.6",
+  "pydantic-settings>=2.6",
+  "pydantic>=2.9",
+  "python-json-logger>=2.0",
+  "python-multipart>=0.0.12",
+  "pyyaml>=6.0",
+  "rapidfuzz>=3.10",
+  "uvicorn[standard]>=0.32",
+]
+
+[project.optional-dependencies]
+ocr = ["pytesseract>=0.3.13"]
+
+[project.scripts]
+polder-document-tools = "polder_document_tools.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/polder-ai/polder"
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/polder_document_tools"]

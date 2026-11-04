@@ -18,9 +18,11 @@ uv add "polder-sdk[media]"   # adds Pillow for image extraction and thumbnails
 |---|---|
 | `polder_sdk.env` | Resolve `${NAME}` / `${NAME:-default}` references in config; missing variables fail loudly |
 | `polder_sdk.locale` | Message catalogs per language (`locales/<lang>.yaml` or `locales/<lang>/*.yaml`), English fallback per key |
+| `polder_sdk.net` | Loopback guard for internal services that must never bind to a routable interface |
+| `polder_sdk.platform_config` | Shared platform file `polder.yaml`: one section per service (`POLDER_CONFIG` overrides the location) |
 | `polder_sdk.profile` | System profiles: sparse, strict overlays on a component's base config (`POLDER_PROFILE`) |
 | `polder_sdk.device` | Device, dtype, batch-size, and CPU-thread detection with platform-specific safety rules |
-| `polder_sdk.inference_client` | Sync and async client for OpenAI-compatible `/v1/chat/completions`, with streaming |
+| `polder_sdk.inference_client` | Sync and async client for OpenAI-compatible `/v1/chat/completions`, with streaming and an optional model name |
 | `polder_sdk.embedding_client` | Client for OpenAI-compatible `/v1/embeddings`, with token-window truncation |
 | `polder_sdk.vlm_ocr` | Vision-language OCR and image descriptions through a local VLM |
 | `polder_sdk.chunking` | Paragraph-aware chunking that splits long paragraphs instead of truncating them |

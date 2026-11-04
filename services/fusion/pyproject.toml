@@ -1,0 +1,31 @@
+[project]
+name = "polder-fusion"
+version = "0.0.1"
+description = "Answer fusion service: builds one grounded, cited answer from the top hits of every agent."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+authors = [{ name = "The Polder Authors" }]
+dependencies = [
+  "fastapi>=0.115",
+  "httpx>=0.27",
+  "polder-sdk",
+  "pydantic-settings>=2.6",
+  "pydantic>=2.9",
+  "python-json-logger>=2.0",
+  "pyyaml>=6.0",
+  "uvicorn[standard]>=0.32",
+]
+
+[project.scripts]
+polder-fusion = "polder_fusion.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/polder-ai/polder"
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/polder_fusion"]

@@ -1,0 +1,429 @@
+"""FastAPI application of the fusion service.
+
+Exposes ``POST /synthesize`` and its streaming variant ``POST /synthesize/stream``, which fuse
+the snippets retrieved by the agents into one answer with validated ``[id]`` citations, using
+an OpenAI-compatible inference server. The service binds to loopback only (see
+:mod:`polder_fusion.config`); run it with the ``polder-fusion`` command.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import time
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
+
+import httpx
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+
+from polder_fusion import __version__
+from polder_fusion import citations as citations_mod
+from polder_fusion import llm as llm_mod
+from polder_fusion import prompt as prompt_mod
+from polder_fusion import queue as queue_mod
+from polder_fusion.config import FusionSettings, get_settings
+from polder_fusion.schema import FusionRequest, FusionResponse, FusionStreamChunk
+from polder_sdk.inference_client import AsyncInferenceClient
+
+logger = logging.getLogger(__name__)
+
+
+class HealthResponse(BaseModel):
+    """Health-check payload."""
+
+    status: str
+    service: str
+    modelLoaded: bool
+
+
+class _AppState:
+    """Mutable container for the inference client and the settings."""
+
+    settings: FusionSettings | None = None
+    # The inference client once the server answered a health probe; None while unreachable.
+    model: AsyncInferenceClient | None = None
+    model_load_error: str | None = None
+    recovery_lock: asyncio.Lock | None = None
+
+
+state = _AppState()
+
+
+def _unreachable_message(settings: FusionSettings) -> str:
+    return f"Inference server not reachable at {settings.inference_url}"
+
+
+async def _aclose_quietly(client: Any) -> None:
+    """Close ``client`` and swallow errors: the client is being discarded anyway."""
+    aclose = getattr(client, "aclose", None)
+    if aclose is not None:
+        with contextlib.suppress(Exception):
+            await aclose()
+
+
+async def _probe_inference(client: Any) -> bool:
+    """Single best-effort probe; on an exception, record the error and return False."""
+    try:
+        return bool(await client.health())
+    except Exception as exc:
+        state.model_load_error = str(exc)
+        return False
+
+
+async def _acquire_inference_client() -> bool:
+    """Construct a fresh client, probe it once, and on success expose it as ``state.model``.
+
+    On failure the client is closed and ``state.model`` stays None. Returns whether the client
+    is now live.
+    """
+    settings = state.settings
+    if settings is None:
+        return False
+    try:
+        client = llm_mod.load_client(
+            settings.inference_url,
+            timeout=settings.inference_timeout_s,
+            model=settings.inference_model,
+        )
+    except Exception as exc:  # log and degrade, do not crash
+        state.model_load_error = str(exc)
+        logger.exception("fusion_client_init_failed")
+        return False
+
+    if await _probe_inference(client):
+        state.model = client
+        state.model_load_error = None
+        return True
+
+    await _aclose_quietly(client)
+    return False
+
+
+async def _ensure_inference_available() -> AsyncInferenceClient | None:
+    """Return the live inference client, re-probing lazily when there is none.
+
+    Covers a startup probe budget that ran out before the inference server finished loading,
+    and an inference server that restarted while this service kept running. Serialized by a
+    recovery lock so concurrent requests do not all race to construct a client. Returns None
+    while the server stays unreachable.
+    """
+    if state.model is not None:
+        return state.model
+    if state.recovery_lock is None:
+        # Created lazily so the lock binds to the running event loop. The lifespan also
+        # creates it; this branch covers a lifespan that ran on a different loop.
+        state.recovery_lock = asyncio.Lock()
+    async with state.recovery_lock:
+        if state.model is None:
+            logger.info("fusion_inference_lazy_reprobe")
+            await _acquire_inference_client()
+        return state.model
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Construct the inference client at startup and probe it with a bounded retry budget.
+
+    When every service starts at once, the inference server may still be loading its model;
+    the probe retries after each delay in ``startup_probe_delays_s``. If the budget runs out,
+    ``state.model`` stays None and the handlers fall back to a lazy re-probe per request.
+    """
+    settings = get_settings()
+    state.settings = settings
+    state.model = None
+    state.model_load_error = None
+    queue_mod.reset_for_tests()  # bind a fresh lock to this event loop
+    state.recovery_lock = asyncio.Lock()
+
+    delays = (0.0, *settings.startup_probe_delays_s)
+    attempts = len(delays)
+    for attempt, delay in enumerate(delays, start=1):
+        if delay > 0:
+            await asyncio.sleep(delay)
+        if await _acquire_inference_client():
+            logger.info(
+                "fusion_inference_ready",
+                extra={"url": settings.inference_url, "attempt": attempt},
+            )
+            break
+        if attempt < attempts:
+            logger.warning(
+                "inference_server_probe_retry",
+                extra={
+                    "url": settings.inference_url,
+                    "attempt": attempt,
+                    "total_attempts": attempts,
+                    "next_delay_s": delays[attempt],
+                },
+            )
+    else:
+        state.model_load_error = state.model_load_error or _unreachable_message(settings)
+        logger.error(
+            "inference_server_unreachable",
+            extra={"url": settings.inference_url, "attempts": attempts},
+        )
+
+    yield
+
+    if state.model is not None:
+        await _aclose_quietly(state.model)
+    state.model = None
+
+
+app = FastAPI(title="Polder fusion service", version=__version__, lifespan=lifespan)
+
+# Harmless under the chat transport (the model never sees an <answer> cue there); required
+# under the raw completion transport.
+_STOP = ["</answer>"]
+
+# Time-gate the disconnect poll so a stream does not pay a syscall per token. 50 ms keeps
+# cancellation responsive while smoothing variable token rates.
+_DISCONNECT_POLL_INTERVAL_S = 0.05
+
+
+def _render(request: FusionRequest, settings: FusionSettings) -> str | list[dict[str, str]]:
+    """Render the request for ``settings.inference_mode``.
+
+    ``chat`` yields system and user messages, ``completion`` the single raw prompt; both carry
+    the same content (see ``prompt._context_parts``).
+    """
+    kwargs: dict[str, Any] = {
+        "question": request.question,
+        "snippets": request.snippets,
+        "thread_summary": request.threadSummary,
+        "token_budget_per_source": settings.token_budget_per_source,
+        "language": settings.language,
+    }
+    if settings.inference_mode == "chat":
+        return prompt_mod.build_messages(**kwargs)
+    return prompt_mod.build_prompt(**kwargs)
+
+
+def _preview(rendered: str | list[dict[str, str]]) -> str:
+    """First 200 characters of what the model reads first (the system prompt)."""
+    text = rendered[0]["content"] if isinstance(rendered, list) else rendered
+    return text[:200]
+
+
+def _unavailable_reason() -> str:
+    settings = state.settings or get_settings()
+    return state.model_load_error or _unreachable_message(settings)
+
+
+@app.get("/healthz", response_model=HealthResponse)
+def healthz() -> HealthResponse:
+    """Liveness and readiness: reports whether the inference server answered its probe."""
+    logger.info("healthz_called")
+    return HealthResponse(
+        status="ok" if state.model is not None else "degraded",
+        service="polder-fusion",
+        modelLoaded=state.model is not None,
+    )
+
+
+@app.post("/synthesize", response_model=FusionResponse)
+async def synthesize(request: FusionRequest, http_request: Request) -> FusionResponse:
+    """Fuse snippets into a cited answer using the inference server.
+
+    Returns 503 when the inference server is unreachable. Concurrent requests are serialized
+    by an ``asyncio.Lock`` (see :mod:`polder_fusion.queue`).
+    """
+    request_id = http_request.headers.get("X-Request-ID") or str(uuid.uuid4())
+
+    client = await _ensure_inference_available()
+    if client is None:
+        msg = _unavailable_reason()
+        logger.warning("synthesize_unavailable", extra={"request_id": request_id, "reason": msg})
+        raise HTTPException(status_code=503, detail=msg)
+
+    settings = state.settings or get_settings()
+    started = time.monotonic()
+
+    rendered = _render(request, settings)
+    logger.info(
+        "synthesize_request",
+        extra={
+            "request_id": request_id,
+            "question_len": len(request.question),
+            "snippets": len(request.snippets),
+            "inference_mode": settings.inference_mode,
+            "prompt_preview": _preview(rendered),
+        },
+    )
+
+    lock = queue_mod.get_synthesis_lock()
+    async with lock:
+        # The inference server owns the KV cache; the lock is backpressure that keeps one
+        # completion in flight per fusion process.
+        try:
+            if isinstance(rendered, list):
+                raw_answer = await llm_mod.generate_chat(
+                    client, rendered, max_tokens=settings.max_tokens, stop=_STOP
+                )
+            else:
+                raw_answer = await llm_mod.generate(
+                    client, rendered, max_tokens=settings.max_tokens, stop=_STOP
+                )
+        except httpx.TransportError as exc:
+            # The inference server went away after startup. Answer as for a server that was
+            # never reachable: a 503 the gateway reports, not an empty 200 it would store as
+            # the assistant's answer.
+            logger.error(
+                "synthesize_inference_unreachable",
+                extra={"request_id": request_id, "error_type": type(exc).__name__},
+            )
+            raise HTTPException(status_code=503, detail=_unreachable_message(settings)) from exc
+
+    parsed = citations_mod.parse_citations(raw_answer)
+    valid_ids = [s.id for s in request.snippets]
+    valid, invalid_ids = citations_mod.validate(parsed, valid_ids)
+    cleaned = citations_mod.strip_invalid(raw_answer, invalid_ids).strip()
+
+    duration_ms = int((time.monotonic() - started) * 1000)
+    logger.info(
+        "synthesize_done",
+        extra={
+            "request_id": request_id,
+            "duration_ms": duration_ms,
+            "valid_citations": len(valid),
+            "invalid_citations": len(invalid_ids),
+        },
+    )
+
+    return FusionResponse(
+        answer=cleaned,
+        citations=valid,
+        invalidCitations=invalid_ids or None,
+    )
+
+
+def _sse_pack(chunk: FusionStreamChunk) -> str:
+    """Serialize a ``FusionStreamChunk`` as a single SSE ``data:`` frame.
+
+    ``by_alias=True`` gives camelCase wire keys (``invalidCitations``). ``exclude_none=True``
+    keeps frames small and matches the discriminated TypeScript union (each event type only
+    carries its own fields).
+    """
+    payload = chunk.model_dump_json(by_alias=True, exclude_none=True)
+    return f"data: {payload}\n\n"
+
+
+@app.post("/synthesize/stream")
+async def synthesize_stream(request: FusionRequest, http_request: Request) -> StreamingResponse:
+    """Streaming variant of ``/synthesize``: emits SSE token, done, and error events.
+
+    Shares the single-flight ``asyncio.Lock`` with the sync endpoint, so two completions never
+    run concurrently. Citations are computed once on the fully accumulated answer and sent in
+    the terminal ``done`` event. A periodic ``Request.is_disconnected`` check ends the stream
+    and closes the upstream connection while the lock is still held, so the inference server
+    stops before the next request starts.
+    """
+    request_id = http_request.headers.get("X-Request-ID") or str(uuid.uuid4())
+
+    client = await _ensure_inference_available()
+    if client is None:
+        msg = _unavailable_reason()
+        logger.warning(
+            "synthesize_stream_unavailable",
+            extra={"request_id": request_id, "reason": msg},
+        )
+
+        async def _error_stream() -> AsyncIterator[str]:
+            yield _sse_pack(FusionStreamChunk(type="error", message=msg))
+
+        return StreamingResponse(_error_stream(), media_type="text/event-stream")
+
+    settings = state.settings or get_settings()
+    started = time.monotonic()
+
+    rendered = _render(request, settings)
+    logger.info(
+        "synthesize_stream_request",
+        extra={
+            "request_id": request_id,
+            "question_len": len(request.question),
+            "snippets": len(request.snippets),
+            "inference_mode": settings.inference_mode,
+        },
+    )
+
+    valid_ids = [s.id for s in request.snippets]
+    cancel_event = asyncio.Event()
+
+    async def _event_stream() -> AsyncIterator[str]:
+        lock = queue_mod.get_synthesis_lock()
+        accumulated: list[str] = []
+        last_disconnect_check = 0.0
+        try:
+            async with lock:
+                if isinstance(rendered, list):
+                    token_iter = llm_mod.generate_chat_stream(
+                        client,
+                        rendered,
+                        max_tokens=settings.max_tokens,
+                        stop=_STOP,
+                        cancel_event=cancel_event,
+                    )
+                else:
+                    token_iter = llm_mod.generate_stream(
+                        client,
+                        rendered,
+                        max_tokens=settings.max_tokens,
+                        stop=_STOP,
+                        cancel_event=cancel_event,
+                    )
+                try:
+                    async for token in token_iter:
+                        now = time.monotonic()
+                        if now - last_disconnect_check >= _DISCONNECT_POLL_INTERVAL_S:
+                            last_disconnect_check = now
+                            if await http_request.is_disconnected():
+                                cancel_event.set()
+                                logger.info(
+                                    "synthesize_stream_client_disconnected",
+                                    extra={"request_id": request_id},
+                                )
+                                return
+                        accumulated.append(token)
+                        yield _sse_pack(FusionStreamChunk(type="token", text=token))
+                finally:
+                    # Close the upstream stream before the lock is released: left to the
+                    # garbage collector, the next queued request could reach the inference
+                    # server while it still generates for a client that left.
+                    await token_iter.aclose()
+
+            if cancel_event.is_set():
+                return
+
+            raw_answer = "".join(accumulated)
+            parsed = citations_mod.parse_citations(raw_answer)
+            valid, invalid_ids = citations_mod.validate(parsed, valid_ids)
+
+            duration_ms = int((time.monotonic() - started) * 1000)
+            logger.info(
+                "synthesize_stream_done",
+                extra={
+                    "request_id": request_id,
+                    "duration_ms": duration_ms,
+                    "valid_citations": len(valid),
+                    "invalid_citations": len(invalid_ids),
+                },
+            )
+            yield _sse_pack(
+                FusionStreamChunk(
+                    type="done",
+                    citations=valid,
+                    invalidCitations=invalid_ids or None,
+                )
+            )
+        except Exception as exc:  # surface as a terminal SSE error event
+            logger.exception("synthesize_stream_failed", extra={"request_id": request_id})
+            yield _sse_pack(FusionStreamChunk(type="error", message=str(exc)))
+
+    return StreamingResponse(_event_stream(), media_type="text/event-stream")

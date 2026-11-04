@@ -21,6 +21,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with OCR) with domain sharding, secret redaction, scheduled ingestion, and search/ask endpoints.
   English and Dutch catalogs. PyMuPDF is an opt-in extra (`pdf-fallback-agpl`) because of its
   AGPL license.
+- `polder-sdk`: `platform_config` for the shared `polder.yaml` (one section per service, `${VAR}`
+  references resolved per section).
+- `polder-fusion`, `polder-rerank`, `polder-document-tools`: platform services for grounded answer
+  fusion with citation validation, cross-encoder reranking, and on-demand document tools (first tool:
+  country of origin and dispatch from PDFs). Configuration lives in the root `polder.example.yaml`.
+- `polder-sdk`: `net.require_loopback`, and an optional `model` name for the inference clients.
+
+### Security
+
+- Fusion escapes the user question and the previous answer like retrieved snippets, so neither can
+  close its prompt envelope.
+- Internal services refuse to start on a non-loopback host.
 - `@polder-ai/shared-types` TypeScript package with the draft v1 search hit contract.
 - Public-hygiene check that blocks private IP addresses, non-example email addresses, and Windows
   drive paths from being committed.

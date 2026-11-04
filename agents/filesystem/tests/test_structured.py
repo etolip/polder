@@ -11,6 +11,7 @@ use them verbatim.
 import json
 
 import pytest
+
 from polder_agent_filesystem.config import ParserExtensionConfig, ParsersConfig
 from polder_agent_filesystem.processor.parser_registry import (
     EmptyContentError,

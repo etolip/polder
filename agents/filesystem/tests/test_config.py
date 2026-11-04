@@ -1,6 +1,7 @@
 """Config loading tests, focused on the domains.known_file external-taxonomy path."""
 
 import pytest
+
 from polder_agent_filesystem.config import Settings, load_config
 
 MINIMAL_CONFIG = """

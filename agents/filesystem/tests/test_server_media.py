@@ -12,10 +12,10 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+
 from polder_agent_filesystem.config import EmbeddingsConfig, MediaConfig, Settings
 from polder_agent_filesystem.server.app import create_app
 from polder_agent_filesystem.storage.database import Database
-
 from polder_sdk.mediastore import MediaStore
 
 

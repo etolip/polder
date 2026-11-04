@@ -1,0 +1,34 @@
+[project]
+name = "polder-rerank"
+version = "0.0.1"
+description = "Cross-encoder reranking service that makes hits from different agents comparable."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+authors = [{ name = "The Polder Authors" }]
+dependencies = [
+  "fastapi>=0.115",
+  "httpx>=0.27",
+  "polder-sdk",
+  "pydantic-settings>=2.6",
+  "pydantic>=2.9",
+  "python-json-logger>=2.0",
+  "pyyaml>=6.0",
+  "uvicorn[standard]>=0.32",
+]
+
+[project.optional-dependencies]
+model = ["sentence-transformers>=3.0", "torch>=2.4"]
+
+[project.scripts]
+polder-rerank = "polder_rerank.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/polder-ai/polder"
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/polder_rerank"]

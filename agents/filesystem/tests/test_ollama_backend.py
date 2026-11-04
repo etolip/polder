@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 import tenacity
+
 from polder_agent_filesystem.classifier.ollama_backend import OllamaBackend
 from polder_agent_filesystem.config import ClassifierConfig
 

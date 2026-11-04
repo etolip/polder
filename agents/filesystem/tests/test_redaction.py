@@ -17,6 +17,7 @@ regressing.
 import json
 
 import pytest
+
 from polder_agent_filesystem.config import ParserExtensionConfig, ParsersConfig, RedactionConfig
 from polder_agent_filesystem.processor.parser_registry import extract_text
 from polder_agent_filesystem.processor.redaction import redact_text, redact_value

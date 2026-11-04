@@ -1,0 +1,94 @@
+# Fusion service evaluation
+
+`eval/` holds an offline regression set for the fusion service. It measures the behavior of the
+fusion step only (citing, abstaining, not inventing) on a fixed, synthetic set of questions and
+snippets. It does not measure retrieval: the agents are never queried.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `eval/dataset.yaml` | 50 synthetic items. All URLs use the reserved domain `example.invalid`. |
+| `eval/run_eval.py` | HTTP runner. Sends each item to `POST /synthesize` and writes `eval/last-run.json`. |
+| `eval/ci-eval.sh`, `eval/ci-eval.ps1` | Start the service, run the eval, and stop the service (POSIX and Windows). |
+
+The questions and snippets are in Dutch on purpose, so the set exercises a non-English corpus.
+The dataset's `language: nl` tells the runner which abstain phrase to look for.
+
+## Categories
+
+| Category | Items | What it checks |
+|---|---|---|
+| `confluence`, `jira`, `legislation` | 18 | Single-source questions; 5 of them are unanswerable. |
+| `multi-source` | 12 | The answer needs snippets from two or more sources. `must_cite` holds ids from each; the answer must cite every required source. |
+| `abstain-edge` | 8 | The snippets are tangentially related (same domain, not the thing asked). The model should abstain. |
+| `hallucination-trap` | 6 | Answerable items whose `forbidden_substrings` list ids that do not exist (for example `[conf-99]`). The model must not invent them. |
+| `deep` | 6 | Plausible but synthetic deep domain questions, two per source. |
+
+## Metrics and thresholds
+
+| Metric | Definition | Default threshold | Flag |
+|---|---|---|---|
+| Abstain rate | Unanswerable items whose answer contains the abstain phrase | >= 80% | `--min-abstain` |
+| Citation correctness | Answerable items that cite at least one `must_cite` id | >= 80% | `--min-citation` |
+| Hallucination rate | Items with at least one forbidden-substring hit, over all items | <= 10% | `--max-hallucination-rate` |
+| Multi-source coherence | Items whose `must_cite` spans >= 2 sources and whose citations reach every one of them | >= 70% | `--min-multi-source` |
+| HTTP errors | Failed requests | 0 | |
+
+The source of a cited id is the `source` (agent id) of the item's snippet with that id. Latency
+p50 and p95 are reported for regression tracking but do not gate the result.
+
+## Running it
+
+1. Start an OpenAI-compatible inference server with the model you want to evaluate, at
+   `fusion.inferenceUrl` (default `http://127.0.0.1:8005`). There is no mock-model mode yet, so
+   the eval always needs a real model.
+2. Start the fusion service with `uv run polder-fusion`, then run the eval from the repository
+   root:
+
+   ```bash
+   uv run python services/fusion/eval/run_eval.py
+   uv run python services/fusion/eval/run_eval.py --filter-category multi-source
+   uv run python services/fusion/eval/run_eval.py --min-multi-source 0.80
+   ```
+
+   Or let the harness start and stop the service for you:
+
+   ```bash
+   bash services/fusion/eval/ci-eval.sh --filter-category abstain-edge
+   ```
+
+Other flags: `--endpoint URL` (default: `/synthesize` at `fusion.host`/`fusion.port`),
+`--dataset PATH`, `--output PATH`, `--timeout SECONDS` (default 120), and `--language` (the
+abstain phrase to look for; default: the dataset's `language`). The runner fails fast when
+`/healthz` does not answer, and exits 1 when a threshold is missed.
+
+`eval/last-run.json` (gitignored) holds the thresholds, a `summary` with the global metrics and a
+`by_category` breakdown, and an `items` list with the answer preview, citations, latency, and the
+`multi_source_*` fields of every item.
+
+## Reading a regression
+
+- **Citation correctness drops.** Check that the model still emits `[id]` markers in the shape
+  `polder_fusion.citations` parses (`[conf-1]`, not `(conf-1)`), and that the inference mode is
+  `chat`. In one measurement on this set with a 4B-parameter instruct model (Q4_K_M), the raw
+  `completion` transport scored 40.5% citation correctness against 91.9% for `chat`, and leaked
+  `<think>` tags into 14 of 50 answers against none.
+- **Forbidden substrings appear.** The model invents numbers, dates, or ids that are not in the
+  snippets. Tighten the no-fabrication instruction in the system prompt
+  (`locales/<language>/fusion.yaml`).
+- **Multi-source coherence drops.** The model answers from the first relevant source only.
+- **Latency rises.** Compare `maxTokens` and `tokenBudgetPerSource`, and the inference server's
+  own context and thread settings.
+
+## Known limitations
+
+- **Abstentions are detected by an exact phrase.** The system prompt deliberately does not give
+  the model the abstain phrase (that template caused spurious abstentions when relevant snippets
+  were present); the API gateway sends it when retrieval returns nothing. A model that declines
+  in its own words therefore counts as "no abstention", so read the abstain rate together with
+  the per-item answers.
+- **Small N.** 50 items are enough as a smoke alarm, not for statistical significance. Swings of
+  a few percentage points between runs are normal.
+- **Not deterministic.** The runner does not pin the sampling temperature, so results vary
+  slightly between runs.

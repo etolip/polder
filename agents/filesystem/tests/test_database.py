@@ -6,6 +6,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pytest
+
 from polder_agent_filesystem.storage.database import Database, compute_text_hash
 from polder_agent_filesystem.storage.models import ClassificationResult, ScannedFile
 

@@ -62,3 +62,4 @@ Thumbs.db
 agents/*/config.yaml
 agents/*/domains.yaml
 agents/*/sample-data/
+polder.yaml

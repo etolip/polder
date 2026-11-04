@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 
 import pytest
+
 from polder_agent_filesystem.config import (
     ClassifierConfig,
     DomainConfig,
@@ -489,6 +490,7 @@ def test_parallel_worker_log_records_reach_main_process(env):
     import logging
 
     from openpyxl import Workbook
+
     from polder_agent_filesystem.config import ParserExtensionConfig
 
     settings, db, root = env

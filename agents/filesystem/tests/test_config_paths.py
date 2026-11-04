@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import pytest
+
 from polder_agent_filesystem import config as config_mod
 from polder_agent_filesystem.config import (
     ENV_CONFIG,
@@ -23,7 +24,6 @@ from polder_agent_filesystem.config import (
     load_config,
     resolve_config_path,
 )
-
 from polder_sdk.env import UnresolvedEnvVarError
 
 _AGENT_ROOT = Path(__file__).resolve().parents[1]

@@ -176,8 +176,13 @@ class InferenceClient:
         base_url: str,
         timeout: float = DEFAULT_TIMEOUT_S,
         client: httpx.Client | None = None,
+        *,
+        model: str | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
+        # Servers that host several models (Ollama, LM Studio, vLLM) select one by name;
+        # llama.cpp-server ignores the field. None or "" omits it.
+        self._model = model or None
         self._timeout = timeout
         self._owns_client = client is None
         self._client = client or httpx.Client(timeout=timeout)
@@ -185,6 +190,12 @@ class InferenceClient:
     def close(self) -> None:
         if self._owns_client:
             self._client.close()
+
+    def _named(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Add the configured model name unless the body already names one."""
+        if self._model and "model" not in body:
+            return {**body, "model": self._model}
+        return body
 
     def __enter__(self) -> InferenceClient:
         return self
@@ -223,7 +234,7 @@ class InferenceClient:
             stop=stop,
             stream=False,
         )
-        r = self._client.post(f"{self._base_url}/v1/chat/completions", json=body)
+        r = self._client.post(f"{self._base_url}/v1/chat/completions", json=self._named(body))
         if r.status_code >= 400:
             raise InferenceError(
                 f"inference {r.status_code}: {r.text[:400]}",
@@ -258,7 +269,7 @@ class InferenceClient:
         with self._client.stream(
             "POST",
             f"{self._base_url}/v1/chat/completions",
-            json=body,
+            json=self._named(body),
         ) as r:
             if r.status_code >= 400:
                 detail = r.read().decode("utf-8", errors="replace")
@@ -294,7 +305,7 @@ class InferenceClient:
             stop=stop,
             stream=False,
         )
-        r = self._client.post(f"{self._base_url}/v1/completions", json=body)
+        r = self._client.post(f"{self._base_url}/v1/completions", json=self._named(body))
         if r.status_code >= 400:
             raise InferenceError(
                 f"inference {r.status_code}: {r.text[:400]}",
@@ -333,7 +344,7 @@ class InferenceClient:
         with self._client.stream(
             "POST",
             f"{self._base_url}/v1/completions",
-            json=body,
+            json=self._named(body),
         ) as r:
             if r.status_code >= 400:
                 detail = r.read().decode("utf-8", errors="replace")
@@ -363,8 +374,13 @@ class AsyncInferenceClient:
         base_url: str,
         timeout: float = DEFAULT_TIMEOUT_S,
         client: httpx.AsyncClient | None = None,
+        *,
+        model: str | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
+        # Servers that host several models (Ollama, LM Studio, vLLM) select one by name;
+        # llama.cpp-server ignores the field. None or "" omits it.
+        self._model = model or None
         self._timeout = timeout
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(timeout=timeout)
@@ -372,6 +388,12 @@ class AsyncInferenceClient:
     async def aclose(self) -> None:
         if self._owns_client:
             await self._client.aclose()
+
+    def _named(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Add the configured model name unless the body already names one."""
+        if self._model and "model" not in body:
+            return {**body, "model": self._model}
+        return body
 
     async def __aenter__(self) -> AsyncInferenceClient:
         return self
@@ -409,7 +431,7 @@ class AsyncInferenceClient:
             stop=stop,
             stream=False,
         )
-        r = await self._client.post(f"{self._base_url}/v1/chat/completions", json=body)
+        r = await self._client.post(f"{self._base_url}/v1/chat/completions", json=self._named(body))
         if r.status_code >= 400:
             raise InferenceError(
                 f"inference {r.status_code}: {r.text[:400]}",
@@ -441,7 +463,7 @@ class AsyncInferenceClient:
         async with self._client.stream(
             "POST",
             f"{self._base_url}/v1/chat/completions",
-            json=body,
+            json=self._named(body),
         ) as r:
             if r.status_code >= 400:
                 detail = (await r.aread()).decode("utf-8", errors="replace")
@@ -475,7 +497,7 @@ class AsyncInferenceClient:
             stop=stop,
             stream=False,
         )
-        r = await self._client.post(f"{self._base_url}/v1/completions", json=body)
+        r = await self._client.post(f"{self._base_url}/v1/completions", json=self._named(body))
         if r.status_code >= 400:
             raise InferenceError(
                 f"inference {r.status_code}: {r.text[:400]}",
@@ -514,7 +536,7 @@ class AsyncInferenceClient:
         async with self._client.stream(
             "POST",
             f"{self._base_url}/v1/completions",
-            json=body,
+            json=self._named(body),
         ) as r:
             if r.status_code >= 400:
                 detail = (await r.aread()).decode("utf-8", errors="replace")

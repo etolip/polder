@@ -6,6 +6,7 @@ import threading
 from pathlib import Path
 
 import pytest
+
 from polder_agent_filesystem.classifier.domain_classifier import DomainClassifier
 from polder_agent_filesystem.classifier.prompts import build_system_prompt, build_user_message
 from polder_agent_filesystem.config import (

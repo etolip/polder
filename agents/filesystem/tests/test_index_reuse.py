@@ -29,7 +29,6 @@ sys.path.insert(0, str(_AGENT_ROOT.parent))
 from polder_agent_filesystem.config import EmbeddingsConfig  # noqa: E402
 from polder_agent_filesystem.rag import embedder as embedder_module  # noqa: E402
 from polder_agent_filesystem.rag.index_manager import IndexManager, _shard_paths  # noqa: E402
-
 from polder_sdk.metadata import SHARD_METADATA_FORMAT_VERSION  # noqa: E402
 
 

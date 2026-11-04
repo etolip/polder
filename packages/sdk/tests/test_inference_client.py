@@ -218,3 +218,45 @@ def test_async_stream_skips_progress_chunks(endpoint: str) -> None:
 
     assert asyncio.run(collect()) == ["According", " [conf-1]"]
     assert seen[0]["return_progress"] is True
+
+
+def _capture_bodies() -> tuple[list[dict[str, object]], httpx.MockTransport]:
+    bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    return bodies, httpx.MockTransport(handler)
+
+
+def test_model_name_is_sent_when_configured() -> None:
+    bodies, transport = _capture_bodies()
+    client = InferenceClient(
+        "http://127.0.0.1:8005", client=httpx.Client(transport=transport), model="local-7b"
+    )
+    client.chat_completion([{"role": "user", "content": "hi"}])
+    assert bodies[0]["model"] == "local-7b"
+
+
+@pytest.mark.parametrize("model", [None, ""])
+def test_model_name_is_omitted_by_default(model: str | None) -> None:
+    bodies, transport = _capture_bodies()
+    client = InferenceClient(
+        "http://127.0.0.1:8005", client=httpx.Client(transport=transport), model=model
+    )
+    client.chat_completion([{"role": "user", "content": "hi"}])
+    assert "model" not in bodies[0]
+
+
+def test_async_client_sends_model_name() -> None:
+    bodies, transport = _capture_bodies()
+
+    async def run() -> None:
+        client = AsyncInferenceClient(
+            "http://127.0.0.1:8005", client=httpx.AsyncClient(transport=transport), model="m"
+        )
+        await client.chat_completion([{"role": "user", "content": "hi"}])
+
+    asyncio.run(run())
+    assert bodies[0]["model"] == "m"
