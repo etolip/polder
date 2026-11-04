@@ -1,6 +1,6 @@
-# Polder
+<p align="center"><img src="docs/brand/polder-logo.svg" alt="Polder" width="320"></p>
 
-**Reclaim your AI from the cloud.**
+<p align="center"><strong>Reclaim your AI from the cloud.</strong></p>
 
 Polder is a local-first, self-hosted AI platform for organizations that want to use large language
 models on their own data without handing that data to a cloud AI vendor. It runs open-weight models
@@ -8,9 +8,11 @@ on hardware you already own, keeps every service on infrastructure you control, 
 offline when it has to.
 
 > [!IMPORTANT]
-> **Status: pre-alpha.** This repository currently holds the project skeleton: governance, CI, the
-> Python SDK seed, and the TypeScript workspace. The first functional release (v0.1.0) is in progress.
-> See the [roadmap](docs/roadmap.md).
+> **Status: pre-alpha.** All v0.1 components are in the repository and their test suites pass. The
+> quickstart below has been verified end to end on macOS (Apple Silicon) with the `cpu-16gb`
+> profile and the file-share agent; Linux and Windows have not been verified yet. Some contracts
+> (agent registry, generic OpenID Connect) are still being finalized, so expect breaking changes
+> until v0.1.0. See the [roadmap](docs/roadmap.md).
 
 ## Why "Polder"?
 
@@ -31,7 +33,7 @@ stack: it brings it back from the cloud and keeps your data behind your own wall
 - **Vendor-neutral.** Every model backend speaks the OpenAI-compatible API (llama.cpp, Ollama,
   LM Studio, MLX, vLLM).
 
-## Planned architecture (v0.1)
+## Architecture (v0.1)
 
 ```
             ┌──────────────────────────── your network ────────────────────────────┐
@@ -47,18 +49,44 @@ stack: it brings it back from the cloud and keeps your data behind your own wall
 |---|---|---|
 | Python SDK | [`packages/sdk`](packages/sdk) | Shared config, profiles, inference and embedding clients, chunking, shard storage |
 | Shared types | [`packages/shared-types`](packages/shared-types) | TypeScript contracts shared by the web app, API, and agents |
-| Agents | `agents/` *(v0.1)* | Retrieval agents that ingest a data source and answer over HTTP |
-| Services | `services/` *(v0.1)* | Fusion, reranking, document tools |
-| Apps | `apps/` *(v0.1)* | Web UI and API gateway |
-| System profiles | `profiles/` *(v0.1)* | Hardware-specific overlays (runtimes, models, threads, batch sizes) |
+| Agents | [`agents/`](agents) | `filesystem`, `confluence`, and `jira`: ingest a source, keep vector shards, answer over HTTP |
+| Services | [`services/`](services) | Fusion (grounded, cited answers), reranking, document tools |
+| Apps | [`apps/`](apps) | Web UI (Angular) and API gateway (NestJS) |
+| System profiles | [`profiles/`](profiles) | Hardware-specific overlays (runtimes, models, threads, batch sizes) |
+| Tooling | [`tools/`](tools) | Setup, process supervisor (`run-all.py`), model downloads, maintenance |
+| Deployment | [`deploy/`](deploy) | Hardened systemd unit for inference, Windows scheduled tasks |
 
 The design rationale lives in [`docs/architecture/overview.md`](docs/architecture/overview.md) and
 the [architecture decision records](docs/adr/).
 
-## Development
+## Quickstart
 
-Prerequisites: [uv](https://docs.astral.sh/uv/) (Python 3.12+), Node.js 24 LTS, and pnpm via
-Corepack.
+Prerequisites: [uv](https://docs.astral.sh/uv/) (Python 3.12+), Node.js 24 LTS (22.22+ works),
+pnpm via Corepack, a C/C++ toolchain for one native Node module (see
+[CONTRIBUTING](CONTRIBUTING.md#development-setup)), and [Ollama](https://ollama.com) (the file-share agent classifies documents
+with a small local model). Pick the [system profile](profiles/README.md) closest to your hardware;
+`cpu-16gb` runs everything on one machine.
+
+```bash
+python3 tools/setup.py --profile cpu-16gb --with-ollama   # uv sync, pnpm, llama.cpp, ~4 GB of models
+cp agents/filesystem/config.example.yaml agents/filesystem/config.yaml
+#   point sources.roots in agents/filesystem/config.yaml at your documents
+POLDER_PROFILE=cpu-16gb python3 tools/run-all.py          # starts every service; keep it running
+```
+
+The first start takes a minute or two while the models load. Then, in a second terminal, index
+your documents:
+
+```bash
+POLDER_PROFILE=cpu-16gb uv run polder-filesystem-pipeline
+```
+
+Open <http://127.0.0.1:4200> and ask a question. On loopback the app runs in single-user mode
+without sign-in. Platform settings live in [`polder.example.yaml`](polder.example.yaml); copy it to
+`polder.yaml` to change them. See [deployment](docs/deployment.md) and the
+[process supervisor](docs/operations/run-all.md) for details.
+
+## Development
 
 ```bash
 uv sync --all-packages        # Python workspace and dev tools

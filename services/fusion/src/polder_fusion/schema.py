@@ -1,0 +1,87 @@
+"""Pydantic models of the fusion wire contract (``FusionRequest`` and ``FusionResponse``).
+
+The API gateway sends the top hits of every agent as snippets and receives one answer with
+validated citations. Field names are camelCase on the wire.
+"""
+
+from __future__ import annotations
+
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+#: Agent ids are lowercase: a letter, then letters, digits, and hyphens.
+AGENT_ID_PATTERN = r"^[a-z][a-z0-9-]*$"
+
+AgentId = Annotated[str, StringConstraints(pattern=AGENT_ID_PATTERN)]
+
+
+class SnippetImage(BaseModel):
+    """Image that belongs to a snippet's source location.
+
+    Passed through only: the fusion model is text-only and the prompt builder never reads this
+    field, so a snippet with or without images produces a byte-identical prompt.
+    """
+
+    id: str
+    url: str
+    fileName: str | None = None
+    caption: str | None = None
+    mime: str | None = None
+    sourceUrl: str | None = None
+    width: int | None = None
+    height: int | None = None
+
+
+class Snippet(BaseModel):
+    """Evidence chunk supplied by one of the agents."""
+
+    id: str
+    # Id of the agent that returned the snippet (for example ``filesystem``).
+    source: AgentId
+    title: str
+    url: str
+    score: float
+    text: str
+    metadata: dict[str, str | int | float | None] = Field(default_factory=dict)
+    # Absent for text-only snippets. Never consumed by the prompt builder (see SnippetImage).
+    images: list[SnippetImage] | None = None
+
+
+class Citation(BaseModel):
+    """Reference from the answer back to a snippet, with character offsets."""
+
+    snippetId: str
+    positions: list[int]
+
+
+class FusionRequest(BaseModel):
+    """Inbound payload from the API gateway."""
+
+    question: str
+    snippets: list[Snippet]
+    threadSummary: str | None = None
+
+
+class FusionResponse(BaseModel):
+    """Synthesized answer and validated citations."""
+
+    answer: str
+    citations: list[Citation]
+    invalidCitations: list[str] | None = None
+
+
+class FusionStreamChunk(BaseModel):
+    """One SSE event emitted by ``POST /synthesize/stream``.
+
+    ``invalid_citations`` is serialized as ``invalidCitations`` (camelCase) on the wire through
+    the field alias.
+    """
+
+    type: Literal["token", "done", "error"]
+    text: str | None = None
+    citations: list[Citation] | None = None
+    invalid_citations: list[str] | None = Field(default=None, alias="invalidCitations")
+    message: str | None = None
+
+    model_config = ConfigDict(populate_by_name=True)

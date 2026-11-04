@@ -1,0 +1,223 @@
+/**
+ * HTTP client of the fusion service (services/fusion, default port 8001).
+ *
+ * POSTs a FusionRequest to config.fusion.endpoint:
+ *   - `/synthesize` returns a FusionResponse (`answer`, `citations`,
+ *     `invalidCitations`); 503 when its inference server is unreachable;
+ *   - `/synthesize/stream` emits `data: <json>\n\n` SSE frames with the
+ *     FusionStreamChunk wire shape (`token`, then `done` or `error`).
+ *
+ * The service validates every `[id]` citation against the snippets it was
+ * sent (any `[a-z][a-z0-9-]*` agent prefix) and strips the rest.
+ */
+
+import { Inject, Injectable, Logger } from '@nestjs/common';
+import { Observable } from 'rxjs';
+import type { FusionRequest, FusionResponse, FusionStreamChunk } from '@polder-ai/shared-types';
+
+import { withRequestId } from '../common/request-context';
+import { combineSignals } from '../common/abort-signals';
+import type { FusionConfig } from '../config/configuration';
+
+import { FUSION_CONFIG } from './fusion.tokens';
+
+@Injectable()
+export class FusionClient {
+  private readonly logger = new Logger(FusionClient.name);
+
+  constructor(@Inject(FUSION_CONFIG) private readonly cfg: FusionConfig) {}
+
+  async synthesize(req: FusionRequest, requestId?: string): Promise<FusionResponse> {
+    const headers = withRequestId(
+      { 'content-type': 'application/json', accept: 'application/json' },
+      requestId,
+    );
+    const res = await fetch(`${this.cfg.endpoint}/synthesize`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(req),
+      signal: AbortSignal.timeout(this.cfg.timeoutMs),
+    });
+    if (!res.ok) {
+      const detail = await this.readErrorDetail(res);
+      throw new Error(`fusion /synthesize returned HTTP ${res.status}${detail}`);
+    }
+    return (await res.json()) as FusionResponse;
+  }
+
+  private async readErrorDetail(res: Response): Promise<string> {
+    try {
+      const body = await res.text();
+      if (!body) return '';
+      const trimmed = body.length > 600 ? `${body.slice(0, 600)}…` : body;
+      return ` — body: ${trimmed}`;
+    } catch {
+      return '';
+    }
+  }
+
+  /**
+   * Stream the fusion model's output as parsed FusionStreamChunks.
+   *
+   * Wire format (SSE):
+   *   data: {"type":"token","text":"..."}\n\n
+   *   data: {"type":"done","citations":[...],"invalidCitations":[...]}\n\n
+   *
+   * Two time limits apply. `streamTimeoutMs` caps the whole call, including
+   * queueing behind the fusion single-flight lock and prompt prefill.
+   * `streamIdleTimeoutMs` caps the silence between two chunks, and is armed
+   * only once the first bytes arrived: waiting for a busy model is legitimate,
+   * a model that stops mid-answer is not. A fixed cap alone used to cut
+   * answers off halfway while tokens were still flowing.
+   *
+   * The returned Observable cancels the in-flight POST when unsubscribed:
+   * the teardown calls AbortController.abort() which propagates through
+   * fetch's signal to close the underlying socket.
+   */
+  synthesizeStream(
+    req: FusionRequest,
+    requestId?: string,
+    upstreamSignal?: AbortSignal,
+  ): Observable<FusionStreamChunk> {
+    return new Observable<FusionStreamChunk>((subscriber) => {
+      const controller = new AbortController();
+      const idle = new AbortController();
+      const total = AbortSignal.timeout(this.cfg.streamTimeoutMs);
+      const signal = combineSignals(controller.signal, idle.signal, total, upstreamSignal);
+
+      const idleMs = this.cfg.streamIdleTimeoutMs;
+      let idleTimer: ReturnType<typeof setTimeout> | undefined;
+      const armIdle = (): void => {
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => idle.abort(), idleMs);
+      };
+
+      const headers = withRequestId(
+        { 'content-type': 'application/json', accept: 'text/event-stream' },
+        requestId,
+      );
+
+      let cancelled = false;
+
+      // Name the limit that fired, so the gateway log says what happened
+      // instead of a bare "This operation was aborted".
+      const describeFailure = (err: unknown): unknown => {
+        if (idle.signal.aborted) {
+          return new Error(`fusion stream stalled: no data for ${idleMs}ms`);
+        }
+        if (total.aborted) {
+          return new Error(
+            `fusion stream exceeded streamTimeoutMs (${this.cfg.streamTimeoutMs}ms)`,
+          );
+        }
+        return err;
+      };
+
+      (async () => {
+        let res: Response;
+        try {
+          res = await fetch(`${this.cfg.endpoint}/synthesize/stream`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(req),
+            signal,
+          });
+        } catch (err) {
+          if (!cancelled) {
+            subscriber.error(describeFailure(err));
+          }
+          return;
+        }
+        if (!res.ok) {
+          const detail = await this.readErrorDetail(res);
+          subscriber.error(
+            new Error(`fusion /synthesize/stream returned HTTP ${res.status}${detail}`),
+          );
+          return;
+        }
+        if (!res.body) {
+          subscriber.error(new Error('fusion /synthesize/stream returned an empty body'));
+          return;
+        }
+
+        const decoder = new TextDecoder('utf-8');
+        const reader = res.body.getReader();
+        // Unblock a pending read() on any abort. fetch already errors its own
+        // body on abort, but this keeps the watchdogs effective for every
+        // body implementation instead of relying on that coupling.
+        const onAbort = (): void => {
+          reader.cancel().catch(() => undefined);
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        let buffer = '';
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (signal.aborted) {
+              throw signal.reason ?? new Error('fusion stream aborted');
+            }
+            if (done) break;
+            armIdle();
+            buffer += decoder.decode(value, { stream: true });
+            // SSE frame separator is `\n\n`. Process any complete frames.
+            let sep = buffer.indexOf('\n\n');
+            while (sep !== -1) {
+              const frame = buffer.slice(0, sep);
+              buffer = buffer.slice(sep + 2);
+              const chunk = parseSseFrame(frame);
+              if (chunk) {
+                subscriber.next(chunk);
+              }
+              sep = buffer.indexOf('\n\n');
+            }
+          }
+          // Flush a trailing frame without separator (best-effort).
+          const tail = buffer.trim();
+          if (tail.length > 0) {
+            const chunk = parseSseFrame(tail);
+            if (chunk) subscriber.next(chunk);
+          }
+          subscriber.complete();
+        } catch (err) {
+          if (!cancelled) subscriber.error(describeFailure(err));
+        } finally {
+          clearTimeout(idleTimer);
+          signal.removeEventListener('abort', onAbort);
+          try {
+            reader.releaseLock();
+          } catch {
+            /* noop */
+          }
+        }
+      })();
+
+      return () => {
+        cancelled = true;
+        clearTimeout(idleTimer);
+        controller.abort();
+      };
+    });
+  }
+}
+
+/**
+ * Parse a single SSE frame of the form `data: <json>` (possibly multi-line).
+ * Returns null for empty / comment-only frames.
+ */
+function parseSseFrame(frame: string): FusionStreamChunk | null {
+  const lines = frame.split(/\r?\n/);
+  const dataLines: string[] = [];
+  for (const line of lines) {
+    if (line.startsWith('data:')) {
+      dataLines.push(line.slice(5).trimStart());
+    }
+  }
+  if (dataLines.length === 0) return null;
+  const payload = dataLines.join('\n').trim();
+  if (payload.length === 0) return null;
+  try {
+    return JSON.parse(payload) as FusionStreamChunk;
+  } catch {
+    return null;
+  }
+}

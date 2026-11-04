@@ -1,0 +1,1131 @@
+/**
+ * Single-page chat route at `/`.
+ *
+ * Wires the message list, chat input, citation panel, thread sidebar and
+ * the header (logo, admin entry, language switch, theme toggle, sign-in
+ * status) to the `ChatService` signal store.
+ *
+ * Layout: sidebar | page. On wide screens (from 1100 px) the citation panel
+ * opens in a column of its own beside the conversation, under the header;
+ * narrower, it is a modal overlay and, up to 800 px, the sidebar a drawer.
+ *
+ * Roles and permissions, only when the capabilities carry an `access`
+ * (CURRENT_ACCESS):
+ *   - no `documents`, or no local chat to use it from (the server then
+ *     lists documents as unavailable, `no_chat`): no attach button,
+ *     drop-zone or tool picker, so the tool list is never fetched;
+ *   - no local chat: the composer is disabled with the reason;
+ *   - a policy 403 on a question: the inline notice above the composer, and
+ *     the question back in the composer (ChatService.composerRestore);
+ *   - no access at all: the blocking overlay.
+ */
+
+import {
+  Component,
+  DOCUMENT,
+  DestroyRef,
+  ElementRef,
+  OnDestroy,
+  type Signal,
+  afterRenderEffect,
+  computed,
+  effect,
+  inject,
+  linkedSignal,
+  signal,
+  untracked,
+} from '@angular/core';
+import { TranslocoPipe, TranslocoService } from '@jsverse/transloco';
+import type { DocumentTool, Snippet } from '@polder-ai/shared-types';
+
+import { AccessBlockedOverlayComponent } from '../../components/access-blocked-overlay.component';
+import { AdminEntryButtonComponent } from '../../components/admin-entry-button.component';
+import { AuthStatusComponent } from '../../components/auth-status.component';
+import { BrandLogoComponent } from '../../components/brand-logo.component';
+import { ChatInputComponent } from '../../components/chat-input.component';
+import { CitationPanelComponent } from '../../components/citation-panel.component';
+import {
+  currentFocus,
+  focusableWithin,
+  restoreFocus,
+  trapTabKey,
+} from '../../components/dialog-focus.util';
+import { DocumentToolPickerComponent } from '../../components/document-tool-picker/document-tool-picker.component';
+import { ErrorBannerComponent } from '../../components/error-banner.component';
+import { FileAttachPillComponent } from '../../components/file-attach-pill/file-attach-pill.component';
+import {
+  ImageLightboxComponent,
+  type SnippetImageRef,
+} from '../../components/image-lightbox.component';
+import { LoginRequiredOverlayComponent } from '../../components/login-required-overlay.component';
+import { LanguageSwitchComponent } from '../../components/language-switch.component';
+import { MessageListComponent } from '../../components/message-list.component';
+import type { CitationRef } from '../../components/message.component';
+import { ThemeToggleComponent } from '../../components/theme-toggle.component';
+import { ThinkingIndicatorComponent } from '../../components/thinking-indicator.component';
+import { ThreadSidebarComponent } from '../../components/thread-sidebar/thread-sidebar.component';
+import { errorText } from '../../i18n/error-texts';
+import { type I18nText, i18nText } from '../../i18n/i18n-text';
+import { I18nTextPipe } from '../../i18n/i18n-text.pipe';
+import { LanguageService } from '../../i18n/language.service';
+import type { ChatMessage } from '../../models/chat-message.model';
+import {
+  AccessDeniedError,
+  CURRENT_ACCESS,
+  accessDeniedText,
+  documentsOffered,
+} from '../../services/access.util';
+import { ChatService, type ComposerText, nextComposerTick } from '../../services/chat.service';
+import { ConnectivityService } from '../../services/connectivity.service';
+import { DocumentToolsError, DocumentToolsService } from '../../services/document-tools.service';
+
+/**
+ * Defense-in-depth file-size cap. The real cap lives in
+ * `documentTools.maxFileSizeMb` on the API gateway + sidecar; this constant
+ * lets the FE bail out before even sending a 25 MB+ file across TLS.
+ *
+ * TODO: ideally this comes from a runtime config endpoint (e.g. /healthz or
+ * /api/documents/tools metadata) so the three layers stay in lockstep.
+ * Hardcoded for v1 to keep the wire-contract minimal.
+ */
+const MAX_PDF_BYTES = 25 * 1024 * 1024;
+const ALLOWED_PDF_MIME = 'application/pdf';
+/** Translation keys of the progress words shown while a document tool runs. */
+const DOC_TOOL_WORD_KEYS: readonly string[] = [
+  'chat.documents.progress.reading',
+  'chat.documents.progress.analyzingTables',
+  'chat.documents.progress.detectingCountries',
+];
+
+/** The drawer layout's breakpoint — keep in sync with the `@media` rules below. */
+const DRAWER_LAYOUT_QUERY = '(max-width: 800px)';
+
+/**
+ * Below this width the citation panel is a modal overlay; from 1100 px on it
+ * gets a column of its own: the 280 px sidebar, the 420 px panel and an
+ * answer column of at least 400 px (a phone-width read) fit side by side.
+ */
+const PANEL_OVERLAY_QUERY = '(max-width: 1099px)';
+
+/**
+ * Live `matches` state of a CSS media query, as a signal. Follows the query's
+ * own `change` event, which fires only when the breakpoint is crossed (unlike
+ * `resize`), and stops listening when the calling context is destroyed.
+ * Without `matchMedia` (server rendering, jsdom) it stays `false`. Must run
+ * in an injection context.
+ */
+function mediaQuerySignal(query: string): Signal<boolean> {
+  const view = inject(DOCUMENT).defaultView;
+  if (!view || typeof view.matchMedia !== 'function') {
+    return signal(false).asReadonly();
+  }
+  const list = view.matchMedia(query);
+  const matches = signal(list.matches);
+  const onChange = (): void => matches.set(list.matches);
+  list.addEventListener('change', onChange);
+  inject(DestroyRef).onDestroy(() => list.removeEventListener('change', onChange));
+  return matches.asReadonly();
+}
+
+@Component({
+  selector: 'pl-chat-page',
+  host: { '(document:keydown)': 'onDocumentKeydown($event)' },
+  imports: [
+    AccessBlockedOverlayComponent,
+    AdminEntryButtonComponent,
+    AuthStatusComponent,
+    BrandLogoComponent,
+    LoginRequiredOverlayComponent,
+    MessageListComponent,
+    ChatInputComponent,
+    CitationPanelComponent,
+    ErrorBannerComponent,
+    LanguageSwitchComponent,
+    ThemeToggleComponent,
+    ThreadSidebarComponent,
+    FileAttachPillComponent,
+    DocumentToolPickerComponent,
+    ThinkingIndicatorComponent,
+    ImageLightboxComponent,
+    TranslocoPipe,
+    I18nTextPipe,
+  ],
+  template: `
+    <pl-login-required-overlay />
+    <pl-access-blocked-overlay />
+    <a class="skip-link" href="#pl-main">{{ 'shell.skipToConversation' | transloco }}</a>
+    <pl-error-banner />
+    <div
+      class="layout"
+      [class.layout-sidebar-open]="effectiveSidebarOpen()"
+      [class.layout-sidebar-closed]="!effectiveSidebarOpen()"
+    >
+      <!-- The backdrop only renders in the drawer (mobile) layout. -->
+      @if (sidebarOpen()) {
+        <button
+          type="button"
+          class="sidebar-backdrop"
+          data-testid="sidebar-backdrop"
+          [attr.aria-label]="'shell.header.closeSidebar' | transloco"
+          animate.enter="sidebar-backdrop-enter"
+          animate.leave="sidebar-backdrop-leave"
+          (click)="closeSidebar()"
+        ></button>
+      }
+      <pl-thread-sidebar
+        class="sidebar"
+        [class.sidebar-open]="sidebarOpen()"
+        (click)="onSidebarClick($event)"
+      />
+
+      <main id="pl-main" class="main" tabindex="-1" [class.main-panel-column]="!panelOverlay()">
+        <header class="header">
+          <button
+            type="button"
+            class="hamburger-btn"
+            data-testid="hamburger-btn"
+            [attr.aria-label]="'shell.header.openSidebar' | transloco"
+            [attr.aria-expanded]="sidebarOpen()"
+            (click)="toggleSidebar()"
+          >
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              viewBox="0 0 24 24"
+              width="20"
+              height="20"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <line x1="3" y1="6" x2="21" y2="6" />
+              <line x1="3" y1="12" x2="21" y2="12" />
+              <line x1="3" y1="18" x2="21" y2="18" />
+            </svg>
+          </button>
+          <!-- On the drawer layout the sidebar logo is off-screen. -->
+          <pl-brand-logo class="header-logo" variant="compact" />
+          <span class="header-title">{{ 'shell.header.title' | transloco }}</span>
+          <div class="header-actions">
+            <pl-admin-entry-button />
+            <pl-language-switch />
+            <pl-theme-toggle />
+            <pl-auth-status />
+          </div>
+        </header>
+
+        <pl-message-list
+          class="message-list"
+          [messages]="chat.messages()"
+          [loading]="chat.loading()"
+          [streaming]="chat.streaming()"
+          [phase]="chat.phase()"
+          [errorState]="chat.errorState()"
+          (citationClick)="onCitationClick($event)"
+          (retry)="chat.retryLast()"
+          (promptPick)="onPromptPick($event)"
+          (imageClick)="onImageClick($event)"
+        />
+
+        <footer class="composer-wrap">
+          @if (chat.accessNotice(); as notice) {
+            <div class="doc-tool-error" role="alert" data-testid="access-notice">
+              <span class="doc-tool-error-text">{{ notice.text | plText }}</span>
+              <button
+                type="button"
+                class="doc-tool-error-dismiss"
+                [attr.aria-label]="'common.actions.dismiss' | transloco"
+                (click)="chat.dismissAccessNotice()"
+              >
+                ✕
+              </button>
+            </div>
+          }
+          @if (docToolError(); as docError) {
+            <div class="doc-tool-error" role="alert" data-testid="doc-tool-error">
+              <span class="doc-tool-error-text">{{ docError | plText }}</span>
+              <button
+                type="button"
+                class="doc-tool-error-dismiss"
+                [attr.aria-label]="'chat.documents.dismissError' | transloco"
+                (click)="clearDocToolError()"
+              >
+                ✕
+              </button>
+            </div>
+          }
+          @if (docToolRunning()) {
+            <pl-thinking-indicator [active]="true" [words]="docToolWords()" />
+          }
+          @if (attachedFile() && documentsAllowed()) {
+            <pl-file-attach-pill [file]="attachedFile()" (remove)="clearAttachedFile()" />
+          }
+          @if (chat.askBlocked(); as reason) {
+            <p class="composer-note" role="note" data-testid="ask-blocked">{{ reason | plText }}</p>
+          }
+          <pl-chat-input
+            [preset]="presetQuestion()"
+            [disabled]="docToolRunning() || chat.askBlocked() !== null"
+            [attachEnabled]="documentsAllowed()"
+            (submitQuestion)="onSubmitQuestion($event)"
+            (attach)="onAttachFile($event)"
+          />
+          @if (documentsAllowed()) {
+            <pl-document-tool-picker
+              [open]="pickerOpen()"
+              [tools]="availableTools()"
+              [file]="attachedFile()"
+              (pick)="onToolPick($event)"
+              (cancel)="closePicker()"
+            />
+          }
+          @if (chat.streaming()) {
+            <button
+              type="button"
+              class="cancel-btn"
+              data-testid="cancel-btn"
+              [attr.aria-label]="'chat.page.stopLabel' | transloco"
+              [attr.title]="'chat.page.stopTitle' | transloco"
+              (click)="chat.cancel()"
+            >
+              <span class="cancel-icon" aria-hidden="true">
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  viewBox="0 0 24 24"
+                  fill="currentColor"
+                  width="12"
+                  height="12"
+                >
+                  <rect x="6" y="6" width="12" height="12" rx="2" />
+                </svg>
+              </span>
+              {{ 'chat.page.stop' | transloco }}
+            </button>
+          }
+        </footer>
+
+        <!-- Last in the page's tab order, after the composer. Wide screens:
+             a column beside the conversation (.main-panel-column); else a
+             modal overlay. -->
+        <pl-citation-panel
+          [(snippet)]="activeSnippet"
+          [modal]="panelOverlay()"
+          (openImage)="onImageClick($event)"
+        />
+      </main>
+
+      <pl-image-lightbox [(ref)]="activeImage" />
+    </div>
+  `,
+  styles: [
+    `
+      /* The offline banner and the app share exactly one viewport height, so
+         the banner never pushes the layout below the fold. 100dvh follows
+         the visible viewport as mobile browser toolbars show and hide. */
+      :host {
+        display: flex;
+        flex-direction: column;
+        height: 100dvh;
+      }
+      /* Styled as a button, so no link underline. */
+      .skip-link {
+        position: absolute;
+        left: 8px;
+        top: 8px;
+        padding: 8px 12px;
+        background: var(--pl-bg-muted);
+        color: var(--pl-fg);
+        border: 1px solid var(--pl-border);
+        border-radius: 6px;
+        text-decoration: none;
+        z-index: 100;
+        transform: translateY(-200%);
+        transition: transform 120ms ease;
+      }
+      /* It slides in over the logo (on its white plate in dark), so a halo
+         in its own fill keeps the focus ring on a known surface. */
+      .skip-link:focus {
+        transform: translateY(0);
+        box-shadow: 0 0 0 6px var(--pl-bg-muted);
+      }
+      /* The skip link's target: focus only moves the reading position here,
+         so no ring around the whole chat. */
+      main:focus {
+        outline: none;
+      }
+      /* minmax(0, 1fr): the row is exactly as tall as the layout, so tall
+         content scrolls inside the message list instead of growing the
+         page (an auto row would size itself to the content). */
+      .layout {
+        display: grid;
+        grid-template-columns: 280px 1fr;
+        grid-template-rows: minmax(0, 1fr);
+        flex: 1;
+        min-height: 0;
+        background: var(--pl-bg);
+        color: var(--pl-fg);
+        position: relative;
+      }
+      .sidebar {
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+        height: 100%;
+      }
+      /* Desktop manual override: when the user explicitly closes
+         the sidebar above 800 px, hide it without restructuring the grid. */
+      .layout-sidebar-closed > .sidebar {
+        display: none;
+      }
+      .layout-sidebar-closed {
+        grid-template-columns: 1fr;
+      }
+      /* Hamburger only shown on small viewports (see media query below). */
+      .hamburger-btn {
+        display: none;
+        background: transparent;
+        border: 1px solid transparent;
+        color: var(--pl-fg-muted);
+        cursor: pointer;
+        padding: 8px;
+        border-radius: 6px;
+        min-width: 44px;
+        min-height: 44px;
+        align-items: center;
+        justify-content: center;
+      }
+      .hamburger-btn:hover {
+        background: var(--pl-hover);
+        color: var(--pl-fg);
+      }
+      /* The logo's plate (white in dark) starts 4px to its right: the focus
+         ring hugs the button so the header shows between the two. */
+      .hamburger-btn:focus-visible {
+        outline-offset: 0;
+      }
+      /* Header logo only shown on small viewports, next to the hamburger. */
+      .header-logo {
+        display: none;
+      }
+      .sidebar-backdrop {
+        display: none;
+        position: fixed;
+        inset: 0;
+        background: rgba(0, 0, 0, 0.35);
+        border: 0;
+        padding: 0;
+        cursor: pointer;
+        /* Above the sticky offline banner (50), so the open drawer dims the
+           whole screen. */
+        z-index: 60;
+      }
+      /* Shift+Tab reaches it while the drawer is open: the ring runs just
+         inside the screen edge, where the default offset is off screen. */
+      .sidebar-backdrop:focus-visible {
+        outline-offset: -4px;
+      }
+      /* animate.enter / animate.leave classes: the dimming fades in and out
+         in step with the drawer's 200 ms slide. The leave keeps its end
+         state until Angular removes the element, and ignores clicks
+         meanwhile. */
+      .sidebar-backdrop-enter {
+        animation: pl-backdrop-fade 200ms ease-out;
+      }
+      .sidebar-backdrop-leave {
+        animation: pl-backdrop-fade 200ms ease-out reverse forwards;
+        pointer-events: none;
+      }
+      @keyframes pl-backdrop-fade {
+        from {
+          opacity: 0;
+        }
+        to {
+          opacity: 1;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .sidebar-backdrop-enter,
+        .sidebar-backdrop-leave {
+          animation: none;
+        }
+      }
+      .main {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+        height: 100%;
+      }
+      /* Wide screens: the citation panel takes a column of its own beside
+         the conversation instead of covering the answer, which narrows. The
+         header keeps the full width above both, so its controls wrap no
+         further. An auto track: as wide as the panel while it is on screen
+         (its slide-out included), no width at all otherwise. */
+      .main-panel-column {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        grid-template-rows: auto minmax(0, 1fr) auto;
+        grid-template-areas:
+          'header header'
+          'list panel'
+          'composer panel';
+      }
+      .main-panel-column > .header {
+        grid-area: header;
+      }
+      .main-panel-column > .message-list {
+        grid-area: list;
+      }
+      .main-panel-column > .composer-wrap {
+        grid-area: composer;
+      }
+      .main-panel-column > pl-citation-panel {
+        grid-area: panel;
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 14px 24px;
+        border-bottom: 1px solid var(--pl-border);
+        gap: 12px;
+      }
+      .header-title {
+        font-weight: 500;
+        color: var(--pl-fg-muted);
+      }
+      .header-actions {
+        display: flex;
+        gap: 10px;
+        align-items: center;
+        flex-wrap: wrap;
+        justify-content: flex-end;
+      }
+      .message-list {
+        flex: 1;
+        display: flex;
+        min-height: 0;
+        max-width: 820px;
+        width: 100%;
+        margin: 0 auto;
+      }
+      .composer-wrap {
+        max-width: 820px;
+        width: 100%;
+        margin: 0 auto;
+        padding: 12px 16px 24px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        align-items: center;
+      }
+      .cancel-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 14px;
+        border: 1px solid var(--pl-border);
+        background: var(--pl-bg-muted);
+        color: var(--pl-fg-muted);
+        border-radius: 999px;
+        font-size: 0.82rem;
+        cursor: pointer;
+      }
+      .cancel-btn:hover {
+        background: var(--pl-hover);
+        color: var(--pl-fg);
+      }
+      .cancel-icon {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .doc-tool-error {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 8px 12px;
+        background: var(--pl-bg-muted);
+        border: 1px solid var(--pl-accent-special-border);
+        border-radius: 8px;
+        font-size: 0.85rem;
+        color: var(--pl-fg);
+        align-self: stretch;
+      }
+      .doc-tool-error-text {
+        flex: 1;
+      }
+      .doc-tool-error-dismiss {
+        background: transparent;
+        border: 0;
+        color: var(--pl-fg-muted);
+        cursor: pointer;
+        font-size: 0.95rem;
+        padding: 2px 6px;
+        border-radius: 999px;
+      }
+      .doc-tool-error-dismiss:hover,
+      .doc-tool-error-dismiss:focus-visible {
+        background: var(--pl-hover);
+        color: var(--pl-fg);
+      }
+      /* A standing explanation (nothing to ask for this role): muted, but
+         readable at full size. */
+      .composer-note {
+        margin: 0;
+        align-self: stretch;
+        font-size: 0.85rem;
+        line-height: 1.45;
+        color: var(--pl-fg-muted);
+        text-align: center;
+      }
+
+      /* Drawer-toggle pattern below 800 px. */
+      @media (max-width: 800px) {
+        .layout {
+          grid-template-columns: 1fr;
+        }
+        .hamburger-btn {
+          display: inline-flex;
+        }
+        /* Compact header: menu, logo (in place of the static title) and
+           the icon-only admin/language/theme/auth controls in one row. */
+        .header {
+          flex-wrap: wrap;
+          justify-content: flex-start;
+          gap: 8px 0;
+          padding: 8px;
+        }
+        .header-logo {
+          display: flex;
+          flex-shrink: 0;
+          margin: 0 auto 0 4px;
+        }
+        .header-title {
+          display: none;
+        }
+        /* Lets the actions sit in the header's own row. DOM (and tab)
+           order is unchanged. */
+        .header-actions {
+          display: contents;
+        }
+        /* Closed: no shadow (it would bleed in at the left edge) and
+           hidden once the slide-out ends, which also keeps its controls
+           out of the tab order. Opening shows it at once. */
+        .sidebar {
+          position: fixed;
+          top: 0;
+          left: 0;
+          width: min(320px, 85vw);
+          height: 100%;
+          z-index: 70;
+          transform: translateX(-100%);
+          visibility: hidden;
+          box-shadow: none;
+          transition:
+            transform 200ms ease-out,
+            box-shadow 200ms ease-out,
+            visibility 0s linear 200ms;
+        }
+        .sidebar.sidebar-open {
+          transform: translateX(0);
+          visibility: visible;
+          box-shadow: 4px 0 24px rgba(0, 0, 0, 0.12);
+          transition:
+            transform 200ms ease-out,
+            box-shadow 200ms ease-out,
+            visibility 0s;
+        }
+        /* On mobile, the manual-closed state must NOT also hide the sidebar
+           via the desktop override — the drawer transform handles visibility. */
+        .layout-sidebar-closed > .sidebar {
+          display: flex;
+        }
+        .layout-sidebar-closed {
+          grid-template-columns: 1fr;
+        }
+        .sidebar-backdrop {
+          display: block;
+        }
+        /* Generous touch-targets inside the drawer. */
+        .sidebar ::ng-deep .new-chat,
+        .sidebar ::ng-deep .thread-row,
+        .sidebar ::ng-deep .thread-main {
+          min-height: 44px;
+        }
+        .sidebar ::ng-deep .icon-btn {
+          min-width: 44px;
+          min-height: 44px;
+        }
+      }
+      /* Reduced motion: the drawer opens and closes at once (no slide, no
+         shadow fade; closing also hides it at once), and the skip link
+         appears without sliding in. */
+      @media (prefers-reduced-motion: reduce) {
+        .sidebar,
+        .sidebar.sidebar-open,
+        .skip-link {
+          transition: none;
+        }
+      }
+      @media (max-width: 560px) {
+        /* The composer spans the column like the prompt chips above it,
+           instead of centring at its content width. */
+        .composer-wrap > pl-chat-input {
+          align-self: stretch;
+        }
+      }
+    `,
+  ],
+})
+export class ChatPageComponent implements OnDestroy {
+  readonly chat = inject(ChatService);
+  private readonly documentTools = inject(DocumentToolsService);
+  private readonly i18n = inject(TranslocoService);
+  private readonly language = inject(LanguageService);
+  private readonly document = inject(DOCUMENT);
+  private readonly host: ElementRef<HTMLElement> = inject(ElementRef);
+  // Instantiating ConnectivityService activates the healthz poller.
+  private readonly _connectivity = inject(ConnectivityService);
+  /** This user's effective access; undefined until the capabilities settle, null without roles. */
+  private readonly access = inject(CURRENT_ACCESS);
+
+  /**
+   * Document analysis is offered: always without roles, else when the role
+   * grants it together with a usable chat mode (never on a disabled composer).
+   */
+  readonly documentsAllowed = computed<boolean>(() => documentsOffered(this.access()));
+
+  // Document-tools state.
+  private readonly _attachedFile = signal<File | null>(null);
+  private readonly _availableTools = signal<DocumentTool[]>([]);
+  private readonly _pickerOpen = signal<boolean>(false);
+  private readonly _currentJobId = signal<string | null>(null);
+  private readonly _docToolRunning = signal<boolean>(false);
+  private readonly _docToolError = signal<I18nText | null>(null);
+  private toolsLoaded = false;
+  /**
+   * The running document-tool job: the conversation it started in and the
+   * handle that stops its polling. `null` while no job runs.
+   */
+  private docToolJob: { conversation: string | null; abort: AbortController } | null = null;
+
+  readonly attachedFile = this._attachedFile.asReadonly();
+  readonly availableTools = this._availableTools.asReadonly();
+  readonly pickerOpen = this._pickerOpen.asReadonly();
+  readonly currentJobId = this._currentJobId.asReadonly();
+  readonly docToolRunning = this._docToolRunning.asReadonly();
+  readonly docToolError = this._docToolError.asReadonly();
+  /** The progress words in the active language (they follow a language switch). */
+  readonly docToolWords = computed<string[]>(() => {
+    this.language.lang();
+    return DOC_TOOL_WORD_KEYS.map((key) => this.i18n.translate(key));
+  });
+
+  /**
+   * The conversation on screen, identified by its first message. Opening
+   * another thread, starting a new chat or deleting the thread replaces the
+   * message list; answers, and a stream that gets saved as a new thread,
+   * only extend it.
+   */
+  private readonly conversation = computed(() => this.chat.messages()[0]?.id ?? null);
+
+  /**
+   * Snippet shown in the citation panel. Two-way bound: the panel clears it
+   * when the user closes it. Linked to the conversation on screen: when
+   * another one replaces it (another thread, a new chat, the thread
+   * deleted), the panel closes, as its source belonged to the one that went.
+   */
+  protected readonly activeSnippet = linkedSignal<string | null, Snippet | null>({
+    source: this.conversation,
+    computation: () => null,
+  });
+
+  /** Single shared image-lightbox instance, driven from three
+   * surfaces: the message strip, the sources-list thumbnail rows, and the
+   * citation panel's thumbnails (mirrors how `activeSnippet` drives the
+   * citation panel itself, two-way bound the same way). */
+  protected readonly activeImage = signal<SnippetImageRef | null>(null);
+
+  /** True when the viewport is in the mobile/drawer breakpoint. */
+  private readonly isMobile = mediaQuerySignal(DRAWER_LAYOUT_QUERY);
+
+  /**
+   * True below 1100 px: the citation panel is a modal overlay there. Wider,
+   * it gets its own layout column beside the answer (`main-panel-column`).
+   */
+  protected readonly panelOverlay = mediaQuerySignal(PANEL_OVERLAY_QUERY);
+
+  /**
+   * Drawer-toggle sidebar state.
+   *
+   * `sidebarOpen` is the user-controlled "show drawer" signal. On viewports
+   * ≤ 800 px the sidebar is hidden by default and the hamburger button toggles
+   * it. On wider viewports the sidebar is visible by default; if the user
+   * explicitly closes it, that "manual override" is remembered through
+   * `_desktopManualClosed` so it stays closed across re-renders until they
+   * open it again.
+   *
+   * Linked to the breakpoint: crossing it either way closes the drawer, so a
+   * drawer opened on a narrow window never lingers into the desktop layout
+   * and never re-appears pre-opened after a round trip.
+   */
+  private readonly _sidebarOpen = linkedSignal({
+    source: this.isMobile,
+    computation: () => false,
+  });
+  readonly sidebarOpen = this._sidebarOpen.asReadonly();
+  /** Latches when the user explicitly closes the sidebar in desktop mode. */
+  private readonly _desktopManualClosed = signal<boolean>(false);
+  /** Control that had focus when the drawer opened (the menu button). */
+  private drawerTrigger: HTMLElement | null = null;
+
+  /**
+   * Effective open-state for layout classes. On mobile this matches the raw
+   * `sidebarOpen` flag (drawer in/out). On desktop, the sidebar is open
+   * unless the user manually closed it.
+   */
+  readonly effectiveSidebarOpen = computed<boolean>(() => {
+    if (this.isMobile()) {
+      return this._sidebarOpen();
+    }
+    return !this._desktopManualClosed();
+  });
+
+  /**
+   * Preset chip selection. Bumps a counter (so the same prompt
+   * can be picked twice in a row) plus the value, both consumed by the
+   * chat-input's `preset` input.
+   */
+  private readonly _preset = signal<ComposerText>({
+    tick: 0,
+    value: '',
+  });
+
+  /**
+   * What the composer is reset to: the newest of the page's own presets and
+   * a question ChatService gives back after a policy 403. Both only ever
+   * move on (shared ticks), so the composer never falls back to an older
+   * text.
+   */
+  readonly presetQuestion = computed<ComposerText>(() => {
+    const own = this._preset();
+    const restored = this.chat.composerRestore();
+    return restored && restored.tick > own.tick ? restored : own;
+  });
+
+  constructor() {
+    // A document-tool job answers into the conversation it started in: once
+    // that conversation is off screen, stop the job instead of dropping its
+    // result into another one.
+    effect(() => {
+      const conversation = this.conversation();
+      if (this.docToolJob && this.docToolJob.conversation !== conversation) {
+        this.cancelDocumentJob();
+      }
+    });
+    // The open drawer covers the page, so keyboard focus goes with it: into
+    // the drawer once it has rendered, back to the menu button once it
+    // closes (see onDocumentKeydown for Tab in between).
+    afterRenderEffect(() => {
+      const open = this.isMobile() && this._sidebarOpen();
+      untracked(() => (open ? this.focusIntoDrawer() : this.focusOutOfDrawer()));
+    });
+  }
+
+  ngOnDestroy(): void {
+    this.cancelDocumentJob();
+  }
+
+  /**
+   * Toggle drawer (mobile) or hide-sidebar (desktop).
+   * Centralised so the hamburger button works in both modes.
+   */
+  toggleSidebar(): void {
+    if (this.isMobile()) {
+      this._sidebarOpen.update((v) => !v);
+    } else {
+      // Desktop: flip manual-closed state.
+      this._desktopManualClosed.update((v) => !v);
+    }
+  }
+
+  closeSidebar(): void {
+    this._sidebarOpen.set(false);
+    if (!this.isMobile()) {
+      this._desktopManualClosed.set(true);
+    }
+  }
+
+  /**
+   * Sidebar clicks the page reacts to:
+   *   - "New chat" cancels a running document job, also when the chat
+   *     was still empty and the conversation itself did not change.
+   *   - On the drawer (mobile) layout, clicking a thread item or "New
+   *     chat" closes the drawer. Desktop: the sidebar stays visible.
+   */
+  onSidebarClick(event: MouseEvent): void {
+    const target = event.target as HTMLElement | null;
+    if (!target) {
+      return;
+    }
+    if (target.closest('[data-testid="new-chat-btn"]')) {
+      this.cancelDocumentJob();
+    }
+    if (this.isMobile() && target.closest('.thread-main, [data-testid="new-chat-btn"]')) {
+      this._sidebarOpen.set(false);
+    }
+  }
+
+  /**
+   * Document-level keydown (host listener) while the drawer is open: Escape
+   * closes it, Tab and Shift+Tab stay inside it instead of reaching the page
+   * it covers.
+   */
+  onDocumentKeydown(event: KeyboardEvent): void {
+    if (!this.isMobile() || !this._sidebarOpen()) {
+      return;
+    }
+    if (event.key === 'Escape') {
+      this.onEscape();
+      return;
+    }
+    const drawer = this.drawer();
+    if (drawer) {
+      trapTabKey(event, drawer);
+    }
+  }
+
+  /** Escape anywhere in the document: closes the open drawer. */
+  onEscape(): void {
+    if (this.isMobile() && this._sidebarOpen()) {
+      this._sidebarOpen.set(false);
+    }
+  }
+
+  onCitationClick(payload: { messageId: string; ref: CitationRef }): void {
+    const msg = this.chat.messages().find((m) => m.id === payload.messageId);
+    if (!msg || !msg.snippets) {
+      return;
+    }
+    // Id-style markers ([fs-2-19], [jira-PROJ-385-0]) join directly on
+    // Snippet.id — the marker text IS the id. An unresolvable click is a
+    // no-op so it never closes a panel that is already open.
+    if (payload.ref.id) {
+      const snippet = msg.snippets.find((s) => s.id === payload.ref.id);
+      if (snippet) {
+        this.openCitation(snippet);
+      }
+      return;
+    }
+    // Legacy numeric [N] markers (older persisted answers): 1-based position
+    // into the citations array, then resolve its snippetId.
+    if (payload.ref.index === undefined || !msg.citations) {
+      return;
+    }
+    const citation = msg.citations[payload.ref.index - 1];
+    if (!citation) {
+      return;
+    }
+    const snippet = msg.snippets.find((s) => s.id === citation.snippetId);
+    if (snippet) {
+      this.openCitation(snippet);
+    }
+  }
+
+  onImageClick(ref: SnippetImageRef): void {
+    this.activeImage.set(ref);
+  }
+
+  /**
+   * A chip pick lifts the prompt into the composer textarea (no
+   * auto-submit). The tick increments so a re-pick of the same chip still
+   * fires the chat-input's effect.
+   */
+  onPromptPick(value: string): void {
+    this._preset.set({ tick: nextComposerTick(), value });
+  }
+
+  // ------------------------------------------------------- document tools
+
+  onAttachFile(file: File): void {
+    if (file.type !== ALLOWED_PDF_MIME) {
+      this._docToolError.set(i18nText('errors.documents.onlyPdf'));
+      return;
+    }
+    if (file.size > MAX_PDF_BYTES) {
+      this._docToolError.set(
+        i18nText('errors.documents.tooLarge', { maxMb: Math.round(MAX_PDF_BYTES / (1024 * 1024)) }),
+      );
+      return;
+    }
+    this._docToolError.set(null);
+    this._attachedFile.set(file);
+    void this.ensureToolsLoaded();
+  }
+
+  clearAttachedFile(): void {
+    this._attachedFile.set(null);
+  }
+
+  clearDocToolError(): void {
+    this._docToolError.set(null);
+  }
+
+  /**
+   * Submit handler used by the chat-input. When a file is attached we open
+   * the tool-picker and *do not* forward the question to the chat service —
+   * the question is dropped (v1) because the document-tools flow is its own
+   * one-shot interaction. Without an attachment, fall through to the existing
+   * chat.submit path.
+   */
+  onSubmitQuestion(question: string): void {
+    if (this._attachedFile() && this.documentsAllowed()) {
+      // The user pressed Enter / Send with a file attached. Open the
+      // picker so they choose a tool. We ignore the typed question for v1 —
+      // tools take a file, not a question.
+      this._pickerOpen.set(true);
+      return;
+    }
+    this.chat.submit(question);
+  }
+
+  closePicker(): void {
+    this._pickerOpen.set(false);
+  }
+
+  async onToolPick(toolId: string): Promise<void> {
+    const file = this._attachedFile();
+    if (!file) {
+      this._pickerOpen.set(false);
+      return;
+    }
+    const tool = this._availableTools().find((t) => t.id === toolId) ?? null;
+    this._pickerOpen.set(false);
+    this._docToolError.set(null);
+    this._docToolRunning.set(true);
+    // Cancelled on a new chat, a thread switch or leaving the page (see the
+    // constructor, onSidebarClick and ngOnDestroy): polling then stops with
+    // "analysis interrupted".
+    const job = { conversation: this.conversation(), abort: new AbortController() };
+    this.docToolJob = job;
+    try {
+      const ack = await this.documentTools.submit(file, toolId);
+      this._currentJobId.set(ack.jobId);
+      const status = await this.documentTools.pollJob(ack.jobId, job.abort.signal);
+      if (job.conversation !== this.conversation()) {
+        // The conversation changed after the last poll: same as a cancel.
+        throw new DocumentToolsError(0, 'aborted');
+      }
+      if (status.status === 'error' || !status.result) {
+        // The service's own reason is English free text: logged, not shown.
+        if (status.error) {
+          console.warn('[documents] analysis failed:', status.error);
+        }
+        this._docToolError.set(i18nText('errors.documents.failed'));
+        return;
+      }
+      this.appendDocumentToolResultMessage(file, tool, status.result);
+    } catch (err) {
+      this._docToolError.set(this.describeDocToolError(err));
+    } finally {
+      this.docToolJob = null;
+      this._currentJobId.set(null);
+      this._docToolRunning.set(false);
+      this._attachedFile.set(null);
+    }
+  }
+
+  /** Shows `snippet` in the citation panel. */
+  private openCitation(snippet: Snippet): void {
+    this.activeSnippet.set(snippet);
+  }
+
+  /** The thread sidebar, which is the drawer on the mobile layout. */
+  private drawer(): HTMLElement | null {
+    return this.host.nativeElement.querySelector<HTMLElement>('pl-thread-sidebar');
+  }
+
+  /** Remembers who had focus (the menu button), then focuses the drawer's first control. */
+  private focusIntoDrawer(): void {
+    const drawer = this.drawer();
+    if (!drawer || drawer.contains(this.document.activeElement)) {
+      return;
+    }
+    this.drawerTrigger = currentFocus(this.document);
+    focusableWithin(drawer)[0]?.focus();
+  }
+
+  /** Hands focus back to the menu button, if it is still in the closed drawer. */
+  private focusOutOfDrawer(): void {
+    const trigger = this.drawerTrigger;
+    this.drawerTrigger = null;
+    const drawer = this.drawer();
+    if (drawer) {
+      restoreFocus(trigger, drawer);
+    }
+  }
+
+  /** Stops polling the running document-tool job, if there is one. */
+  private cancelDocumentJob(): void {
+    this.docToolJob?.abort.abort();
+  }
+
+  private appendDocumentToolResultMessage(
+    file: File,
+    tool: DocumentTool | null,
+    result: NonNullable<Awaited<ReturnType<DocumentToolsService['pollJob']>>['result']>,
+  ): void {
+    const id =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `msg-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    const message: ChatMessage = {
+      id,
+      role: 'assistant',
+      content: '',
+      createdAt: Date.now(),
+      kind: 'document-tool-result',
+      documentToolResult: result,
+      ...(tool ? { documentToolLabel: tool.label } : {}),
+      documentFileName: file.name,
+    };
+    this.chat.appendDocumentToolMessage(message);
+  }
+
+  private async ensureToolsLoaded(): Promise<void> {
+    if (this.toolsLoaded) {
+      return;
+    }
+    try {
+      const tools = await this.documentTools.listTools();
+      this._availableTools.set(tools);
+      this.toolsLoaded = true;
+    } catch (err) {
+      this._docToolError.set(
+        this.describeDocToolError(err, i18nText('errors.documents.toolsUnavailable')),
+      );
+    }
+  }
+
+  /**
+   * The text for a failed document-tool call: a policy 403 (reported by
+   * DocumentToolsService, so the capabilities load again and the picker
+   * goes), the API's error code or HTTP status, or the poll ending early.
+   */
+  private describeDocToolError(err: unknown, fallback?: I18nText): I18nText {
+    if (err instanceof AccessDeniedError) {
+      return accessDeniedText(err.body);
+    }
+    if (err instanceof DocumentToolsError && err.status === 0) {
+      return i18nText(
+        err.message === 'aborted' ? 'errors.documents.aborted' : 'errors.documents.timeout',
+      );
+    }
+    if (err instanceof DocumentToolsError) {
+      return errorText(err);
+    }
+    return fallback ?? errorText(err);
+  }
+}

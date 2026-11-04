@@ -1,0 +1,296 @@
+# Filesystem agent configuration: a complete, runnable example.
+#
+# Copy this file to config.yaml (gitignored) and adjust it, or point
+# POLDER_FILESYSTEM_CONFIG at your own file. Load order: --config, then
+# POLDER_FILESYSTEM_CONFIG, then config.yaml, then this file (with a warning).
+#
+# Secrets and host-specific values are ${ENV_VAR} references. An unset variable
+# without a default (${VAR:-default}) stops the process at startup.
+# Relative paths resolve against the directory of this file.
+
+# Language of the status page and the classifier prompt: en or nl
+# (locales/<language>/ in the package). The answer synthesis uses it too.
+language: "en"
+
+pipeline:
+  name: "Polder filesystem agent"         # title of the status page
+
+# --- Source roots: add or remove entries here, no code changes needed ---------
+# key is a stable identifier stored in the database (files.root_key); never
+# rename it for an existing root. Optional per-root "exclude": root-relative
+# fnmatch patterns (case-insensitive on Windows) matched against the FULL
+# relative path, so a bare "archive" only matches a direct child of the root;
+# use "*archive*" for nested folders. An excluded folder is skipped with its
+# whole subtree, and files indexed earlier under it leave the index on the next
+# run.
+sources:
+  roots:
+    - key: "finance"
+      path: "./sample-data/finance"
+      enabled: true
+    - key: "hr"
+      path: "./sample-data/hr"
+      enabled: true
+      exclude: ["*salary*"]
+    - key: "engineering"
+      path: "./sample-data/engineering"
+      enabled: true
+      exclude: ["node_modules", "*.git"]
+  # File and folder NAME patterns skipped under every root (fnmatch).
+  exclude_patterns:
+    - "~$*"                               # Office lock files
+    - "*.tmp"
+    - "Thumbs.db"
+    - "$RECYCLE.BIN"
+    - "System Volume Information"
+    # File names that say they hold credentials do not belong in a searchable
+    # index. Keep this list narrow: broad patterns such as "*secret*" or
+    # "*key*" also remove legitimate documentation ("keyboard layout.docx").
+    # Excluding works retroactively: indexed files become 'missing' on the
+    # next run; their text stays in the database until
+    # polder-filesystem-purge-full-text runs.
+    - "*password*"
+    - "*passwd*"
+    - "*credential*"
+    - "*apikey*"
+    - "*api-key*"
+    - "*.pfx"                             # certificate + private key
+    - "*.p12"
+    - "*.kdbx"                            # KeePass database
+    - "*.ppk"                             # PuTTY private key
+    - "confCons*"                         # remote-desktop manager connection files (stored credentials)
+  follow_symlinks: false                  # avoid junction/symlink loops on network shares
+  max_file_size_mb: 100                   # larger files are kept as status 'oversized', not parsed
+
+# --- Domain taxonomy: shard key, classification, and query routing -----------
+# Each domain is one vector-index shard. Keywords serve both the classifier's
+# pre-pass and query-to-shard routing. Copy domains.example.yaml to
+# domains.yaml (gitignored) and point known_file at it to customize.
+domains:
+  fallback_domain: "GENERAL"              # low-confidence classifications land here
+  known_file: "domains.example.yaml"      # taxonomy file, relative to this file
+
+routing:
+  fallback_all_domains: true              # no keyword match in the query -> search all shards
+
+# --- Parsers: which extensions are processed ----------------------------------
+# Parser VERSIONS live in code (pipeline/versioning.py); this section only
+# toggles and tunes the parsers.
+parsers:
+  extensions:
+    pdf:
+      enabled: true
+      max_pages: 2000
+    docx:
+      enabled: true
+    xlsx:
+      enabled: true
+      max_rows_per_sheet: 10000
+    doc:
+      enabled: true                       # needs parsers.libreoffice_path
+      method: "libreoffice"
+    xls:
+      enabled: true
+      method: "libreoffice"
+      max_rows_per_sheet: 10000
+    # Structured formats are flattened structure-aware (processor/structured.py)
+    # instead of indexed as raw text: a Node-RED flow becomes one block per node
+    # with wires resolved to the target node's name. Every value comes verbatim
+    # from the source; no LLM is involved.
+    json:
+      enabled: true
+      block_max_chars: 900                # roughly the embedding model's max_seq_length
+      max_depth: 20
+      max_records: 5000
+      max_value_chars: 400
+      max_bytes_mb: 20
+    xml:
+      enabled: true
+      block_max_chars: 900
+      max_depth: 20
+      max_records: 5000
+      max_value_chars: 400
+      max_bytes_mb: 20
+      # Allowlist of "<root key>\<relative path>" fnmatch patterns. Empty means
+      # NO restriction; set it when most XML on the share is machine output
+      # (exports, build trees). A pattern that matches nothing logs a warning
+      # on every run.
+      include_globs: []
+    xsl:
+      enabled: true                       # XSL is XML: same parser
+      block_max_chars: 900
+      max_bytes_mb: 20
+    xslt:
+      enabled: true
+      block_max_chars: 900
+      max_bytes_mb: 20
+    html:
+      enabled: true
+      block_max_chars: 900
+      max_bytes_mb: 20
+    htm:
+      enabled: true
+      block_max_chars: 900
+      max_bytes_mb: 20
+  # LibreOffice headless pre-converts legacy .doc/.xls to OOXML. A bare name is
+  # looked up on PATH; use an absolute path otherwise. Empty turns the legacy
+  # parsers off (set doc/xls enabled: false as well).
+  libreoffice_path: "soffice"
+  # Secret redaction runs on every parser's output before the text is stored,
+  # classified, or embedded. It reliably catches machine-shaped secrets (PEM
+  # blocks, JWTs, connection strings, labeled key/value pairs); it does NOT
+  # catch a password written in prose far from its label. Exclude such files
+  # with sources.exclude_patterns. The tuned default patterns live in code
+  # (config.py, RedactionConfig); changing them here alters full_text without
+  # a version bump, so re-parse afterwards.
+  redaction:
+    enabled: true
+    placeholder: "******"
+    log_hits: true                        # counts only, never the match itself
+  min_file_size_bytes: 128                # skip near-empty files
+  max_concurrent_parse: 4                 # parallel parse worker processes (hashing + OCR)
+  # OCR fallback for image-only documents (scans, screenshots, vector PDFs).
+  # Needs the Tesseract binary and the traineddata for each language. Without
+  # the binary OCR is skipped with one warning per run.
+  ocr:
+    enabled: true
+    engine: "tesseract"                   # currently only tesseract
+    tesseract_path: ""                    # "" = look up on PATH
+    languages: ["eng"]                    # Tesseract language codes, e.g. ["eng", "deu"]
+    max_pages: 10                         # OCR at most the first N pages of a PDF
+    max_images: 20                        # OCR at most N embedded images per docx/xlsx
+    dpi: 300                              # render resolution for PDF pages
+    timeout_s: 60                         # per page or image
+    min_chars: 25                         # shorter OCR output counts as empty
+    # Optional second pass with an Ollama vision model for images where
+    # Tesseract finds almost nothing. Enabling it changes full_text, which
+    # calls for a PARSER_VERSIONS bump and a re-ingest.
+    vlm_enabled: false
+    vlm_host: "http://127.0.0.1:11434"
+    vlm_model: "qwen3-vl:8b"
+    vlm_min_tesseract_chars: 32           # shorter Tesseract text triggers the VLM
+    vlm_timeout_s: 120                    # per image
+    vlm_description_language: "English"   # language of the VLM's short image description
+
+# --- Embedded images -----------------------------------------------------------
+# Raster images inside PDF/DOCX/XLSX files go to a content-addressed store
+# (<dir>/<sha256[:2]>/<sha256>.<ext>) and get a marker in full_text at their
+# position, so the OCR text is embedded in place and clients can show the
+# images that belong to a citation (GET /media/{media_id}). The store can be
+# rebuilt from the source files. The filters keep decoration (bullets, logos,
+# spacers) out; they do not judge content.
+media:
+  dir: "data/media"
+  min_bytes: 5120                         # smaller = decoration
+  max_bytes: 10485760                     # 10 MB
+  max_pixels: 80000000                    # decode ceiling (width x height); 0 disables it
+  min_dimensions: 64                      # width AND height must reach this
+  allowed_ext: ["png", "jpg", "jpeg", "gif", "webp"]
+  max_per_doc: 20                         # harvest cap per document
+  max_per_doc_pdf: 40                     # PDF override of max_per_doc; 0 = no override
+  page_render_fallback: true              # render PDF pages that have no text and no image
+  max_per_source: 4                       # images[] cap per chunk in /search and /ask
+  # An image referenced by MORE than this many documents is house style (a
+  # logo, a letterhead) and is dropped from answers. Applied at query time, so
+  # changing it needs a restart, not a re-ingest. 0 disables the filter.
+  boilerplate_ref_threshold: 20
+
+# --- Domain classification -------------------------------------------------------
+classifier:
+  backend: "ollama"                       # currently only ollama
+  ollama_host: "http://127.0.0.1:11434"
+  model: "qwen3:14b"                      # pull it once: ollama pull qwen3:14b
+  temperature: 0.1
+  max_tokens: 384                         # headroom above the JSON answer; thinking is disabled
+  confidence_threshold: 0.6               # below -> fallback_domain
+  max_concurrent_classify: 2              # keep <= OLLAMA_NUM_PARALLEL on the Ollama host
+  excerpt_chars: 3000                     # content excerpt sent to the LLM
+  keyword_pre_pass: true                  # cheap keyword/path match before any LLM call
+  num_ctx: 8192                           # explicit context window; 0 = Ollama's default
+  # Pin `domain` to the taxonomy keys with a JSON schema, so the model cannot
+  # answer with a key outside the taxonomy. suggested_new_domain stays free.
+  structured_output: true
+
+# Suggestions for domains outside the taxonomy, to review after a run.
+potential_domains:
+  enabled: true
+  log_file: "logs/potential-domains.log"  # JSONL: ts, file, suggested_domain, confidence, rationale
+  summary_file: "logs/potential-domains.csv"  # one row per unique suggestion; "" disables
+
+# --- Scheduling ------------------------------------------------------------------
+# Manual runs are always available: polder-filesystem-pipeline and POST /api/run.
+schedule:
+  enabled: false                          # true = run the pipeline on the cron below
+  cron: "0 1 * * *"                       # daily at 01:00 (5-field cron)
+  run_on_startup: false
+
+# --- Storage ---------------------------------------------------------------------
+storage:
+  database_path: "data/filesystem.db"
+  keep_previous_generations: 1            # rollback depth: current + 1 older generation
+
+# --- Embeddings and FAISS shards ---------------------------------------------------
+embeddings:
+  model: "BAAI/bge-m3"
+  device: "auto"                          # auto | mps | cuda | cpu
+  max_seq_length: 384
+  batch_size: 32
+  chunk_max_chars: 2000
+  chunk_overlap_chars: 200
+  chunk_pack_chars: 1200            # merge short paragraphs (checklists, lists) up to ~300 tokens; 0 = off
+  index_dir: "data"                       # shards: <index_prefix>_<DOMAIN>.faiss + metadata JSON
+  index_prefix: "fsdocs"
+  embed_in_pipeline: false                # keep false: embedding runs in the rebuild subprocess
+  # Shared embedding server for query encoding. Empty = load the model
+  # in-process (needs the local-embeddings extra).
+  service_url: "http://127.0.0.1:8010"
+  # Also send corpus embedding (the shard rebuild) to that server, for example
+  # to use its GPU. It changes which engine produces the stored vectors, so
+  # verify parity with the local model before turning it on.
+  service_for_rebuild: false
+
+# --- Answer synthesis (/ask) -------------------------------------------------------
+research:
+  enabled: true
+  qa_backend: "auto"                      # auto -> the inference server when qa_inference_url is set
+  qa_inference_url: "http://127.0.0.1:8005"   # OpenAI-compatible inference server
+  qa_inference_timeout_s: 120.0
+  top_k: 5
+  max_new_tokens: 300
+  chunk_char_limit: 700
+  auto_rebuild_index_after_pipeline: true
+  max_concurrent_research: 1
+
+# --- Search behavior -------------------------------------------------------------
+search:
+  recency_boost:
+    enabled: true                         # recent documents score slightly higher
+    weight: 0.1                           # max bonus for a brand-new document (multiplicative)
+    half_life_days: 365                   # the bonus halves per year of document age
+
+# --- Source links in hits -----------------------------------------------------------
+links:
+  style: "file-uri"                       # file-uri | unc | drive
+  # Optional drive-letter-to-UNC mapping, so links also work for users and
+  # service accounts without the drive mapping, for example
+  # { "S:": "\\\\files.example.test\\share" }.
+  drive_to_unc: {}
+  # Optional server-path-to-share mapping, so users see the share path they know instead of
+  # the server's directory layout, for example
+  # { "/srv/shares/finance": "\\\\files.example.test\\finance" }. The longest prefix wins.
+  path_map: {}
+
+# --- Server ----------------------------------------------------------------------------
+server:
+  host: "127.0.0.1"                       # loopback only; expose through the API gateway
+  port: 7777
+  # Key for POST /api/run and /api/rebuild-index (X-API-Key header). Empty disables both
+  # endpoints; the pipeline CLI works without it.
+  api_key: "${POLDER_FILESYSTEM_API_KEY:-}"
+
+logging:
+  level: "INFO"
+  format: "json"                          # json | text (file handler; the console is always text)
+  file: "logs/filesystem.log"
+  max_bytes: 10485760
+  backup_count: 5

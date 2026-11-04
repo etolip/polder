@@ -1,0 +1,138 @@
+"""Tests for ``eval/run_eval.py`` against a mocked fusion service (no model, no network)."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+from pytest_httpx import HTTPXMock
+
+from polder_fusion.prompt import abstain_phrase
+
+_RUNNER_PATH = Path(__file__).resolve().parent.parent / "eval" / "run_eval.py"
+_BASE = "http://127.0.0.1:8001"
+
+
+@pytest.fixture(scope="module")
+def runner() -> ModuleType:
+    """Load the runner script as a module (it is a script, not part of the package)."""
+    spec = importlib.util.spec_from_file_location("fusion_run_eval", _RUNNER_PATH)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    # Dataclasses resolve their module through sys.modules while the class is created.
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _item(item_id: str, category: str, *, abstain: bool, must_cite: list[str]) -> dict[str, Any]:
+    return {
+        "id": item_id,
+        "question": "Q?",
+        "category": category,
+        "answerable": not abstain,
+        "snippets": [
+            {
+                "id": "wiki-1",
+                "source": "wiki",
+                "title": "t",
+                "url": "https://example.invalid/1",
+                "score": 0.9,
+                "text": "a",
+            },
+            {
+                "id": "issues-1",
+                "source": "issues",
+                "title": "t",
+                "url": "https://example.invalid/2",
+                "score": 0.8,
+                "text": "b",
+            },
+        ],
+        "expected": {"abstain": abstain, "must_cite": must_cite, "forbidden_substrings": ["[x-9]"]},
+    }
+
+
+def test_multi_source_coherence_uses_the_snippet_sources(runner: ModuleType) -> None:
+    item = _item("q-1", "multi-source", abstain=False, must_cite=["wiki-1", "issues-1"])
+    one = {"answer": "A [wiki-1].", "citations": [{"snippetId": "wiki-1", "positions": [2]}]}
+    both = {
+        "answer": "A [wiki-1] [issues-1].",
+        "citations": [
+            {"snippetId": "wiki-1", "positions": [2]},
+            {"snippetId": "issues-1", "positions": [11]},
+        ],
+    }
+    partial = runner._evaluate_item(item, one, 1.0, "No information found in the sources.")
+    assert partial.multi_source_required_sources == ["issues", "wiki"]
+    assert partial.multi_source_ok is False
+    assert runner._evaluate_item(item, both, 1.0, "x").multi_source_ok is True
+
+
+def test_abstention_is_detected_by_the_given_phrase(runner: ModuleType) -> None:
+    """The dataset language picks the phrase: an English phrase never matches a Dutch answer."""
+    item = _item("q-2", "abstain-edge", abstain=True, must_cite=[])
+    response = {"answer": abstain_phrase("nl"), "citations": []}
+    nl_result = runner._evaluate_item(item, response, 1.0, abstain_phrase("nl"))
+    en_result = runner._evaluate_item(item, response, 1.0, abstain_phrase("en"))
+    assert nl_result.abstain_observed
+    assert nl_result.citation_ok
+    assert not en_result.abstain_observed
+
+
+def test_run_passes_and_writes_a_report(
+    runner: ModuleType, httpx_mock: HTTPXMock, tmp_path: Path
+) -> None:
+    dataset = tmp_path / "dataset.yaml"
+    dataset.write_text(
+        json.dumps(
+            {
+                "language": "en",
+                "items": [
+                    _item("q-1", "wiki", abstain=False, must_cite=["wiki-1"]),
+                    _item("q-2", "abstain-edge", abstain=True, must_cite=[]),
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    httpx_mock.add_response(url=f"{_BASE}/healthz", json={"status": "ok"})
+    httpx_mock.add_response(
+        url=f"{_BASE}/synthesize",
+        json={"answer": "A [wiki-1].", "citations": [{"snippetId": "wiki-1", "positions": [2]}]},
+    )
+    httpx_mock.add_response(
+        url=f"{_BASE}/synthesize",
+        json={"answer": "No information found in the sources.", "citations": []},
+    )
+    output = tmp_path / "last-run.json"
+
+    code = runner.run(dataset, f"{_BASE}/synthesize", output, 5.0, 0.8, 0.8)
+
+    assert code == 0
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["language"] == "en"
+    assert report["summary"]["abstain_rate"] == 1.0
+    assert report["summary"]["citation_correctness"] == 1.0
+
+
+def test_run_fails_fast_when_the_service_is_down(
+    runner: ModuleType, httpx_mock: HTTPXMock, tmp_path: Path
+) -> None:
+    dataset = tmp_path / "dataset.yaml"
+    dataset.write_text(json.dumps({"items": [_item("q-1", "wiki", abstain=False, must_cite=[])]}))
+    httpx_mock.add_response(url=f"{_BASE}/healthz", status_code=503)
+    assert runner.run(dataset, f"{_BASE}/synthesize", tmp_path / "out.json", 5.0, 0.8, 0.8) == 1
+
+
+def test_default_endpoint_follows_the_settings(
+    runner: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("POLDER_FUSION_PORT", "9301")
+    assert runner._default_endpoint() == "http://127.0.0.1:9301/synthesize"

@@ -1,0 +1,41 @@
+# Synthetic example for tools/eval-media.py. Copy it to eval/media-questions.yaml (keep that copy out of git)
+# and replace the entries with questions from your own corpus. The identifiers below
+# (page ids, issue keys, file paths) are made up and match nothing real.
+#
+# Format: see eval/README.md.
+questions:
+  # Confluence: `expected.doc` is a page id (exact) or a title fragment (case-insensitive).
+  - id: confluence-onboarding-checklist
+    source: confluence
+    question: "Which steps are in the onboarding checklist for a new team member?"
+    expected:
+      doc: "1002"
+      image: "onboarding-checklist"
+    note: "The checklist page embeds a screenshot of the intranet start page."
+
+  # Jira: `expected.doc` is an exact issue key (case-insensitive).
+  - id: jira-login-error-screenshot
+    source: jira
+    question: "What does the error dialog look like when a login fails after a password reset?"
+    expected:
+      doc: "DEMO-123"
+      image: ["login-error", "reset-dialog"]
+    note: "Both screenshots are attached to the issue; every listed fragment must be present."
+
+  # Filesystem: `expected.doc` is a path fragment; / and \ are treated the same.
+  - id: filesystem-printer-setup
+    source: filesystem
+    question: "How do I connect the label printer in the warehouse to a new workstation?"
+    expected:
+      doc: "it-guides/label-printer-setup.pdf"
+    note: "No image name given: R2 passes when the hit carries any image."
+
+  # A template entry is skipped, so half-filled placeholders never block a run.
+  - id: template-confluence
+    template: true
+    source: confluence
+    question: "PLACEHOLDER: a question whose answer sits in a screenshot"
+    expected:
+      doc: "PLACEHOLDER: page id or title fragment"
+      image: "PLACEHOLDER: file name fragment"
+    note: "Source: https://wiki.example.test/pages/viewpage.action?pageId=0"

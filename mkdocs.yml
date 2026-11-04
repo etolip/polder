@@ -7,6 +7,8 @@ copyright: Copyright 2026 The Polder Authors. Licensed under Apache-2.0.
 
 theme:
   name: material
+  logo: brand/polder-mark.svg
+  favicon: brand/polder-favicon.svg
   features:
     - navigation.sections
     - navigation.top
@@ -27,6 +29,11 @@ theme:
 nav:
   - Home: index.md
   - Roadmap: roadmap.md
+  - Brand: brand/README.md
+  - Operations:
+      - Deployment: deployment.md
+      - Process supervisor: operations/run-all.md
+      - Maintenance: operations/maintenance.md
   - Architecture:
       - Overview: architecture/overview.md
   - Decisions (ADRs):

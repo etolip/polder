@@ -1,0 +1,539 @@
+"""FAISS index manager — per-DOMAIN sharded variant for the filesystem agent.
+
+Each domain gets its own FAISS shard:
+
+    data/fsdocs_finance.faiss  + fsdocs_meta_finance.json
+    data/fsdocs_hr.faiss       + fsdocs_meta_hr.json
+    ...
+
+Metadata (de)serialization goes through the shared polder_sdk.metadata (JSON,
+numpy-aware) instead of an inline re-implementation.
+
+Chunks carry an optional ``images`` list: add_documents scans each chunk for
+the ``[afbeelding: name — …]`` image markers the parsers wrote into full_text
+and resolves those names against the document's ``_images_by_name`` map. The
+mapping is marker-based on purpose — a document-level fallback would attach
+every screenshot in a 60-page manual to every one of its chunks.
+
+Rebuilds are reconstruct-based: ``rebuild_from`` reads the vectors of every
+unchanged chunk straight out of the previous shard and only embeds the chunks
+of documents whose text actually changed. Each record carries an explicit
+``doc_key`` (the file's abspath) so that attribution is a lookup rather than an
+assumption.
+"""
+
+import json
+import logging
+import re
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import faiss
+import numpy as np
+from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
+from tqdm import tqdm  # type: ignore[import-untyped, unused-ignore]
+
+from polder_agent_filesystem.config import EmbeddingsConfig
+from polder_agent_filesystem.rag.embedder import get_corpus_embedder
+
+# Legacy import shim from the pre-package layout: put the agent root on sys.path.
+_REPO_ROOT = str(Path(__file__).resolve().parents[3])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+from polder_sdk.chunking import chunk_paragraphs  # noqa: E402
+from polder_sdk.metadata import (  # noqa: E402
+    SHARD_METADATA_FORMAT_VERSION,
+    load_shard_metadata,
+    save_shard_metadata,
+)
+from polder_sdk.shard_reuse import (  # noqa: E402
+    RebuildStats,
+    assemble_shard,
+    build_reuse_pool,
+    plan_reuse,
+    stamp_doc_keys,
+)
+
+logger = logging.getLogger("filesystem.rag.index")
+
+# Emit a progress log line at most once per this many seconds during
+# embedding — keeps piped/JSON logs informative without flooding them.
+_PROGRESS_LOG_INTERVAL_S = 60.0
+
+# Image marker: "[afbeelding: <name>.png — <first 200 characters of OCR>]".
+# The OCR half is optional (no Tesseract, or an image without readable text).
+# The marker keyword is written by the parsers (processor/parser_registry.py)
+# and is part of the stored full_text format, so it must match them exactly.
+_IMAGE_MARKER_RE = re.compile(r"\[afbeelding: (?P<name>[^\n\]]+?)(?: — [^\]]*)?\]")
+
+# Fallback cap when no media config is threaded in (search-side IndexManagers
+# never add documents); rebuild_index.py passes media.max_per_source.
+_DEFAULT_MAX_IMAGES_PER_CHUNK = 4
+
+
+def _public_metadata(metadata: dict) -> dict:
+    """Drop build-time keys: '_'-prefixed fields never reach a shard."""
+    return {k: v for k, v in metadata.items() if not k.startswith("_")}
+
+
+def doc_key_for_record(record: dict) -> str | None:
+    """Attribute one chunk record to its source file.
+
+    The absolute path is this agent's document identity: the database keys
+    files on it and it survives a re-parse unchanged. Records without one
+    (hand-written fixtures, pre-abspath shards) stay unattributed and are
+    therefore never reused.
+    """
+    abspath = str(record.get("abspath") or "").strip()
+    return f"file:{abspath}" if abspath else None
+
+
+def _images_for_chunk(text: str, images_by_name: dict, cap: int) -> list[dict]:
+    """Resolve the image markers in one chunk to its image descriptors (deduped)."""
+    out: list[dict] = []
+    seen: set[str] = set()
+    for match in _IMAGE_MARKER_RE.finditer(text):
+        info = images_by_name.get(match.group("name").strip())
+        if not info:
+            continue
+        media_id = info.get("media_id", "")
+        if media_id in seen:
+            continue
+        seen.add(media_id)
+        out.append(info)
+        if len(out) >= cap:
+            break
+    return out
+
+
+def _fmt_duration(seconds: float) -> str:
+    """Render a duration as a compact '1h05m' / '9m30s' / '45s' string."""
+    seconds = int(seconds)
+    if seconds >= 3600:
+        return f"{seconds // 3600}h{(seconds % 3600) // 60:02d}m"
+    if seconds >= 60:
+        return f"{seconds // 60}m{seconds % 60:02d}s"
+    return f"{seconds}s"
+
+
+def _shard_paths(config: EmbeddingsConfig, domain: str) -> tuple[Path, Path]:
+    """Compute the (faiss, json) path pair for one domain shard."""
+    index_dir = Path(config.index_dir)
+    prefix = config.index_prefix
+    return (
+        index_dir / f"{prefix}_{domain}.faiss",
+        index_dir / f"{prefix}_meta_{domain}.json",
+    )
+
+
+@retry(
+    retry=retry_if_exception_type(PermissionError),
+    stop=stop_after_attempt(3),
+    wait=wait_exponential(multiplier=0.1, min=0.1, max=0.5),
+    reraise=True,
+)
+def _replace_shard_file(tmp_path: Path, real_path: Path) -> None:
+    """Path.replace() with a short retry for a Windows-only race.
+
+    A concurrent reader (search.py's shard cache, or another process) can
+    transiently hold ``real_path`` open; on Windows that makes replace-over-
+    an-open-file raise PermissionError (POSIX rename-over-open-file always
+    succeeds silently, so this has no POSIX equivalent to worry about).
+    """
+    tmp_path.replace(real_path)
+
+
+class IndexManager:
+    """Manages a FAISS IndexFlatIP for ONE domain."""
+
+    def __init__(
+        self,
+        config: EmbeddingsConfig,
+        domain: str,
+        max_images_per_chunk: int = _DEFAULT_MAX_IMAGES_PER_CHUNK,
+    ):
+        if not domain:
+            raise ValueError("IndexManager requires a non-empty domain")
+        self.config = config
+        self.domain = domain
+        self.max_images_per_chunk = max(0, max_images_per_chunk)
+        self.index_path, self.meta_path = _shard_paths(config, domain)
+        # Resolved on first use — see the `embedder` property.
+        self._embedder: Any = None
+        # A faiss.Index once loaded (see _ensure_loaded); typed loosely because
+        # the index is read from disk and only its FAISS methods are used.
+        self._index: Any = None
+        self._metadata: list[dict] = []
+        self._metadata_format: int = SHARD_METADATA_FORMAT_VERSION
+        # Filled by rebuild_from()/add_documents_incremental(); rebuild_index.py
+        # reads it for the 'N reused / M newly embedded' log line.
+        self.last_rebuild_stats = RebuildStats()
+
+    @property
+    def embedder(self):
+        """Encoder for this shard's text, resolved on first use.
+
+        Local sentence-transformers by default; the shared embedding-server
+        only when `embeddings.service_for_rebuild` is on and the server is
+        usable (opt-in, see get_corpus_embedder). Lazy on purpose:
+        constructing an IndexManager must cost neither a model load nor an
+        HTTP health probe, so embedding-free paths such as
+        `rebuild_index.py --migrate-metadata` touch neither. The decision
+        itself is cached per process, not per shard.
+        """
+        if self._embedder is None:
+            self._embedder = get_corpus_embedder(self.config)
+        return self._embedder
+
+    @embedder.setter
+    def embedder(self, value) -> None:
+        """Injection point for tests that stub the encoder out."""
+        self._embedder = value
+
+    def _ensure_loaded(self) -> None:
+        if self._index is not None:
+            return
+        if self.index_path.exists():
+            logger.info("[%s] Loading shard: %s", self.domain, self.index_path)
+            self._index = faiss.read_index(str(self.index_path))
+            shard_meta = load_shard_metadata(self.meta_path)
+            self._metadata = shard_meta.records
+            self._metadata_format = shard_meta.format_version
+            if self._index.ntotal != len(self._metadata):
+                logger.warning(
+                    "[%s] Shard desync: index has %d vectors but metadata has "
+                    "%d entries — index and metadata were written inconsistently",
+                    self.domain,
+                    self._index.ntotal,
+                    len(self._metadata),
+                )
+        else:
+            logger.info("[%s] Creating new empty shard", self.domain)
+            self._index = faiss.IndexFlatIP(self.embedder.dimension)
+            self._metadata = []
+            self._metadata_format = SHARD_METADATA_FORMAT_VERSION
+
+    def save(self) -> None:
+        """Persist index + metadata, swapping them into place atomically.
+
+        Writes to temp files first and only replaces the real shard files
+        once both are fully written on disk — a crash or kill at any point
+        during the (potentially long) embedding run leaves the previous
+        on-disk shard completely untouched, instead of missing or half
+        written. Metadata is swapped in before the index so search.py's
+        shard cache (which invalidates purely on the .faiss file's mtime)
+        never observes new metadata paired with a stale index.
+        """
+        self._ensure_loaded()
+        self.index_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_index = self.index_path.with_name(self.index_path.name + ".tmp")
+        tmp_meta = self.meta_path.with_name(self.meta_path.name + ".tmp")
+        try:
+            faiss.write_index(self._index, str(tmp_index))
+            save_shard_metadata(self._metadata, tmp_meta)
+            _replace_shard_file(tmp_meta, self.meta_path)
+            _replace_shard_file(tmp_index, self.index_path)
+        finally:
+            for tmp in (tmp_index, tmp_meta):
+                tmp.unlink(missing_ok=True)
+        self._metadata_format = SHARD_METADATA_FORMAT_VERSION
+        logger.info("[%s] Saved shard (%d vectors)", self.domain, self._index.ntotal)
+
+    def _build_chunks(
+        self,
+        documents: list[dict],
+    ) -> tuple[list[str], list[dict], list[str | None]]:
+        """Turn documents into (chunk texts, chunk records, document keys).
+
+        The three lists stay index-aligned; every later step permutes them
+        together so vectors and metadata can never drift apart.
+        """
+        chunks: list[str] = []
+        chunk_meta: list[dict] = []
+        doc_keys: list[str | None] = []
+
+        for doc in documents:
+            title = doc["title"]
+            text = doc["text"]
+            base_meta = _public_metadata(doc.get("metadata", {}))
+            images_by_name = doc.get("_images_by_name") or {}
+            # Split, don't truncate: `para[:max_chars]` used to drop the tail
+            # of every long paragraph instead of making it a second chunk.
+            paragraphs = chunk_paragraphs(
+                text,
+                self.config.chunk_max_chars,
+                getattr(self.config, "chunk_overlap_chars", 0) or 0,
+                getattr(self.config, "chunk_pack_chars", 0) or 0,
+            )
+            doc_key = doc_key_for_record(base_meta)
+            for i, para in enumerate(paragraphs):
+                chunk_text = f"### {title}\n\n{para}"
+                meta = {
+                    **base_meta,
+                    "title": title,
+                    "chunk_index": i,
+                    "chunk": chunk_text,
+                }
+                if doc_key:
+                    meta["doc_key"] = doc_key
+                if images_by_name and self.max_images_per_chunk:
+                    images = _images_for_chunk(para, images_by_name, self.max_images_per_chunk)
+                    if images:
+                        meta["images"] = images
+                chunks.append(chunk_text)
+                chunk_meta.append(meta)
+                doc_keys.append(doc_key)
+
+        # Length-sort so each batch pads to a similar ceiling instead of the
+        # longest chunk in an arbitrary mix — a large CPU-time win when
+        # paragraph lengths vary. Per-text embeddings are unaffected; FAISS
+        # insertion order carries no meaning (chunk/meta stay paired).
+        order = sorted(range(len(chunks)), key=lambda i: len(chunks[i]))
+        return (
+            [chunks[i] for i in order],
+            [chunk_meta[i] for i in order],
+            [doc_keys[i] for i in order],
+        )
+
+    def add_documents(self, documents: list[dict]) -> RebuildStats:
+        """Chunk, embed and add documents.
+
+        Each document: {'title': str, 'text': str, 'metadata': dict} plus an
+        optional build-time '_images_by_name' map that turns the
+        image markers inside a chunk into that chunk's ``images`` metadata.
+        Underscore-prefixed keys never reach the shard.
+        """
+        self._ensure_loaded()
+        chunks, chunk_meta, doc_keys = self._build_chunks(documents)
+        return self._add_prepared(
+            chunks, chunk_meta, doc_keys, pool=None, n_documents=len(documents)
+        )
+
+    def _add_prepared(
+        self,
+        chunks: list[str],
+        chunk_meta: list[dict],
+        doc_keys: list[str | None],
+        pool,
+        n_documents: int,
+    ) -> RebuildStats:
+        """Append prepared chunks, reusing previous vectors where the plan allows."""
+        total = len(chunks)
+        if not total:
+            stats = RebuildStats(unattributed_records=pool.unattributed_records if pool else 0)
+            self.last_rebuild_stats = stats
+            return stats
+
+        batch_size = self.config.batch_size
+        plan = plan_reuse(chunks, doc_keys, pool)
+        n_reuse = sum(1 for row in plan if row >= 0)
+        n_embed = total - n_reuse
+        n_batches = (n_embed + batch_size - 1) // batch_size
+        logger.info(
+            "[%s] %d chunks from %d documents: %d reused / %d newly embedded (%d batches of %d)",
+            self.domain,
+            total,
+            n_documents,
+            n_reuse,
+            n_embed,
+            n_batches,
+            batch_size,
+        )
+
+        started = time.monotonic()
+        state = {"done": 0, "last_log": started}
+
+        def _add(vectors: np.ndarray, metas: list[dict]) -> None:
+            self._index.add(vectors)
+            self._metadata.extend(metas)
+
+        # disable=None: live bar on a TTY, silent when piped — piped runs get
+        # the periodic ETA log lines below instead. The bar counts the chunks
+        # that are genuinely embedded; reused vectors are effectively free.
+        with tqdm(
+            total=n_embed,
+            desc=f"[{self.domain}] embedding",
+            unit="chunk",
+            mininterval=1.0,
+            disable=None,
+        ) as pbar:
+
+            def _progress(n: int) -> None:
+                pbar.update(n)
+                state["done"] += n
+                done = state["done"]
+                now = time.monotonic()
+                if done < n_embed and now - state["last_log"] >= _PROGRESS_LOG_INTERVAL_S:
+                    rate = done / (now - started)
+                    eta = (n_embed - done) / rate if rate > 0 else 0.0
+                    logger.info(
+                        "[%s] Embedding progress: %d/%d chunks (%.0f%%) — elapsed %s, ETA %s",
+                        self.domain,
+                        done,
+                        n_embed,
+                        100.0 * done / n_embed,
+                        _fmt_duration(now - started),
+                        _fmt_duration(eta),
+                    )
+                    state["last_log"] = now
+
+            stats = assemble_shard(
+                chunks=chunks,
+                metas=chunk_meta,
+                plan=plan,
+                pool=pool,
+                dimension=self.embedder.dimension,
+                batch_size=batch_size,
+                embed=lambda batch: self.embedder.embed(batch, show_progress_bar=False),
+                add=_add,
+                on_embed_progress=_progress,
+            )
+
+        logger.info(
+            "[%s] Added %d chunks from %d documents in %s (%s)",
+            self.domain,
+            total,
+            n_documents,
+            _fmt_duration(time.monotonic() - started),
+            stats.as_log_fragment(),
+        )
+        self.last_rebuild_stats = stats
+        return stats
+
+    def add_documents_incremental(self, documents: list[dict]) -> int:
+        """Append-only: add documents without wiping the shard."""
+        self._ensure_loaded()
+        before = self._index.ntotal
+        self.add_documents(documents)
+        added = self._index.ntotal - before
+        logger.info(
+            "[%s] Incremental: +%d vectors (total %d)", self.domain, added, self._index.ntotal
+        )
+        return self._index.ntotal
+
+    def _reuse_pool(self):
+        """Build the reuse pool from the shard currently on disk.
+
+        Returns None when reuse is not provably safe; the reason is logged so
+        an operator can see why a rebuild fell back to a full embed.
+        """
+        try:
+            self._ensure_loaded()
+        except Exception as exc:  # a corrupt shard must not abort the rebuild
+            logger.warning(
+                "[%s] Previous shard unreadable (%s) — everything is re-embedded", self.domain, exc
+            )
+            self._index = faiss.IndexFlatIP(self.embedder.dimension)
+            self._metadata = []
+            self._metadata_format = SHARD_METADATA_FORMAT_VERSION
+            return None, f"previous shard unreadable: {exc}"
+        pool, reason = build_reuse_pool(
+            index=self._index,
+            records=self._metadata,
+            doc_key_fn=doc_key_for_record,
+            dimension=self.embedder.dimension,
+            format_version=self._metadata_format,
+        )
+        if pool is None:
+            logger.info(
+                "[%s] No vector reuse possible: %s — everything is re-embedded", self.domain, reason
+            )
+        elif pool.unattributed_records:
+            logger.warning(
+                "[%s] %d of the %d metadata records cannot be attributed to a "
+                "document — those documents are re-embedded",
+                self.domain,
+                pool.unattributed_records,
+                len(self._metadata),
+            )
+        return pool, reason
+
+    def rebuild_from(self, documents: list[dict]) -> int:
+        """Replace this shard's contents, reusing every unchanged vector.
+
+        An IndexFlat stores its vectors verbatim, so every chunk whose document
+        key and text are unchanged is read back out of the previous shard with
+        ``reconstruct`` instead of being embedded again. Only the
+        chunks of changed or new documents cost model time.
+
+        Only resets in-memory state — the on-disk shard is left untouched
+        until save() swaps in the newly built one. Do not skip save(): the
+        old shard remains authoritative on disk until it does.
+        """
+        pool, reason = self._reuse_pool()
+        chunks, chunk_meta, doc_keys = self._build_chunks(documents)
+
+        self._index = faiss.IndexFlatIP(self.embedder.dimension)
+        self._metadata = []
+        stats = self._add_prepared(
+            chunks, chunk_meta, doc_keys, pool=pool, n_documents=len(documents)
+        )
+        stats.fallback_reason = reason
+        logger.info(
+            "[%s] Rebuilt shard: %d documents, %d vectors (%s)",
+            self.domain,
+            len(documents),
+            self._index.ntotal,
+            stats.as_log_fragment(),
+        )
+        return self._index.ntotal
+
+    def migrate_metadata_format(self) -> tuple[bool, str]:
+        """One-time, embedding-free sidecar upgrade to format 2.
+
+        Reads the existing sidecar, stamps every record with its ``doc_key``
+        and rewrites it in the envelope format. The FAISS index is never
+        touched and no model is loaded, so this is safe to run on a live host.
+
+        Returns:
+            ``(changed, message)`` — the message is meant for the log.
+        """
+        if not self.meta_path.exists():
+            return False, "no metadata sidecar present"
+        try:
+            shard_meta = load_shard_metadata(self.meta_path)
+        except (ValueError, json.JSONDecodeError) as exc:
+            return False, f"sidecar unreadable: {exc}"
+
+        records, attributed = stamp_doc_keys(shard_meta.records, doc_key_for_record)
+        already_current = shard_meta.format_version == SHARD_METADATA_FORMAT_VERSION and all(
+            a.get("doc_key") == b.get("doc_key")
+            for a, b in zip(shard_meta.records, records, strict=True)
+        )
+        if already_current:
+            return False, (
+                f"already in format {SHARD_METADATA_FORMAT_VERSION} "
+                f"({attributed}/{len(records)} records attributed)"
+            )
+
+        tmp_meta = self.meta_path.with_name(self.meta_path.name + ".tmp")
+        try:
+            save_shard_metadata(records, tmp_meta)
+            _replace_shard_file(tmp_meta, self.meta_path)
+        finally:
+            tmp_meta.unlink(missing_ok=True)
+        return True, (
+            f"format {shard_meta.format_version} -> "
+            f"{SHARD_METADATA_FORMAT_VERSION}, {attributed}/{len(records)} "
+            "records attributed"
+        )
+
+    def search_with_embedded_query(self, q_emb: np.ndarray, k: int = 5) -> list[dict]:
+        """Search with a pre-embedded query vector."""
+        self._ensure_loaded()
+        if self._index.ntotal == 0:
+            return []
+        dists, idxs = self._index.search(q_emb, min(k, self._index.ntotal))
+        results = []
+        for score, idx in zip(dists[0], idxs[0], strict=True):
+            if idx < 0 or idx >= len(self._metadata):
+                continue
+            results.append({**self._metadata[idx], "score": float(score)})
+        return results
+
+    @property
+    def total_vectors(self) -> int:
+        self._ensure_loaded()
+        return self._index.ntotal

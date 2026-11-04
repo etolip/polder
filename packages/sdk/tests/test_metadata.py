@@ -1,0 +1,108 @@
+"""Unit tests for the versioned shard metadata sidecar."""
+
+from __future__ import annotations
+
+import json
+import pickle
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from polder_sdk.metadata import (
+    LEGACY_SHARD_METADATA_FORMAT_VERSION,
+    SHARD_METADATA_FORMAT_VERSION,
+    load_metadata,
+    load_shard_metadata,
+    save_metadata,
+    save_shard_metadata,
+)
+
+RECORDS = [{"doc_key": "a", "chunk_index": 0, "chunk": "first"}]
+
+
+def test_shard_round_trip_writes_current_version(tmp_path: Path) -> None:
+    path = tmp_path / "shard" / "meta.json"
+    save_shard_metadata(RECORDS, path)
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload == {"format_version": SHARD_METADATA_FORMAT_VERSION, "records": RECORDS}
+    shard = load_shard_metadata(path)
+    assert shard.records == RECORDS
+    assert shard.format_version == SHARD_METADATA_FORMAT_VERSION
+
+
+def test_explicit_format_version_is_stamped(tmp_path: Path) -> None:
+    path = tmp_path / "meta.json"
+    save_shard_metadata(RECORDS, path, format_version=2)
+    assert load_shard_metadata(path).format_version == 2
+
+
+def test_bare_list_reads_as_legacy_format(tmp_path: Path) -> None:
+    path = tmp_path / "meta.json"
+    save_metadata(RECORDS, path)
+
+    assert json.loads(path.read_text(encoding="utf-8")) == RECORDS
+    shard = load_shard_metadata(path)
+    assert shard.format_version == LEGACY_SHARD_METADATA_FORMAT_VERSION
+    assert shard.records == RECORDS
+
+
+def test_load_metadata_is_format_agnostic(tmp_path: Path) -> None:
+    save_metadata(RECORDS, tmp_path / "legacy.json")
+    save_shard_metadata(RECORDS, tmp_path / "envelope.json")
+    assert load_metadata(tmp_path / "legacy.json") == RECORDS
+    assert load_metadata(tmp_path / "envelope.json") == RECORDS
+
+
+def test_missing_file_yields_empty_current_format(tmp_path: Path) -> None:
+    shard = load_shard_metadata(tmp_path / "absent.json")
+    assert shard.records == []
+    assert shard.format_version == SHARD_METADATA_FORMAT_VERSION
+
+
+@pytest.mark.parametrize(
+    "payload", [{"records": []}, {"format_version": 3}, {"format_version": "3", "records": []}, 42]
+)
+def test_unrecognized_payload_raises(tmp_path: Path, payload: object) -> None:
+    path = tmp_path / "meta.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="unrecognized metadata sidecar format"):
+        load_shard_metadata(path)
+
+
+def test_invalid_json_raises(tmp_path: Path) -> None:
+    path = tmp_path / "meta.json"
+    path.write_text("{not json", encoding="utf-8")
+    with pytest.raises(json.JSONDecodeError):
+        load_shard_metadata(path)
+
+
+def test_pkl_path_maps_to_json(tmp_path: Path) -> None:
+    save_shard_metadata(RECORDS, tmp_path / "meta.pkl")
+    assert (tmp_path / "meta.json").exists()
+    assert not (tmp_path / "meta.pkl").exists()
+    assert load_metadata(tmp_path / "meta.pkl") == RECORDS
+
+
+def test_numpy_values_are_serialized(tmp_path: Path) -> None:
+    path = tmp_path / "meta.json"
+    record = {"i": np.int64(3), "f": np.float32(0.5), "v": np.array([1, 2])}
+    save_shard_metadata([record], path)
+    assert load_metadata(path) == [{"i": 3, "f": 0.5, "v": [1, 2]}]
+
+
+def test_unsupported_values_still_raise(tmp_path: Path) -> None:
+    with pytest.raises(TypeError):
+        save_metadata([{"x": object()}], tmp_path / "meta.json")
+
+
+def test_legacy_pickle_is_migrated_once(tmp_path: Path) -> None:
+    pkl = tmp_path / "meta.pkl"
+    pkl.write_bytes(pickle.dumps(RECORDS))
+
+    shard = load_shard_metadata(tmp_path / "meta.json")
+    assert shard.records == RECORDS
+    assert shard.format_version == LEGACY_SHARD_METADATA_FORMAT_VERSION
+    assert not pkl.exists()
+    assert json.loads((tmp_path / "meta.json").read_text(encoding="utf-8")) == RECORDS

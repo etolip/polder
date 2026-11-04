@@ -1,0 +1,415 @@
+/**
+ * ChatStreamService — orchestrates the streaming /api/chat/stream flow.
+ *
+ *   1. resolve or create a thread and persist the user message
+ *   2. emit `gateway.start`
+ *   3. fan out the question across the RAG agents in parallel — exactly the
+ *      sources the controller resolved against the user's access
+ *      (`ctx.sources`) — forwarding each `agent.<source>.fetching` and
+ *      `agent.<source>.done|skipped` transition as it happens
+ *   4. emit `fusion.start` with the total snippet count
+ *   5. if 0 snippets: emit the `no_results` fallback answer and a `done`
+ *      carrying `answerCode: 'no_results'`, persist the assistant message and
+ *      complete
+ *   6. otherwise: open the streaming POST to the fusion service's /synthesize/stream,
+ *      emit `fusion.streaming` once, forward each token, accumulate them, then
+ *      transform the terminal `done` chunk into a DoneEvent enriched with
+ *      full meta + the persisted thread + messageId
+ *   7. on any unrecoverable error: emit a fatal `error` event and complete
+ *
+ * A fusion failure AFTER tokens arrived (timeout, stalled model, fusion-side
+ * exception) is not fatal: the partial answer is persisted with
+ * `interrupted: true` and the stream ends with a regular `done` carrying the
+ * same flag. Reporting "fusion unavailable" there would be wrong — the model
+ * was answering — and made the web app throw away text the user had just read.
+ *
+ * Cancellation: the returned Observable owns a single AbortController. Its
+ * teardown (triggered by SSE client disconnect) calls abort(), which fans
+ * out to the agent fetches and the fusion stream. Whatever assistant
+ * content was produced up to that point is still persisted, marked
+ * `interrupted`, so a reload shows it as a partial answer.
+ */
+
+import { Injectable, Logger } from '@nestjs/common';
+import { Observable } from 'rxjs';
+import type {
+  AgentSource,
+  AskRequest,
+  Citation,
+  DoneEvent,
+  Snippet,
+  StreamEvent,
+} from '@polder-ai/shared-types';
+
+import { NO_RESULTS_ANSWER, NO_RESULTS_ANSWER_CODE } from '../ask/ask.service';
+import { GatewayService } from '../gateway/gateway.service';
+import { FusionService } from '../fusion/fusion.service';
+import { RerankService } from '../rerank/rerank.service';
+import { ThreadRelevanceService } from '../threads/thread-relevance.service';
+import { ThreadsService } from '../threads/threads.service';
+
+export interface ChatStreamContext {
+  /** When omitted, persistence is skipped (legacy / test path). */
+  userId?: string;
+  /**
+   * The agents the fan-out queries: the controller's
+   * AccessPolicyService.resolveSources() result (roles and permissions).
+   * Takes precedence over `req.sources`, which is only the fallback of the
+   * legacy / test path.
+   */
+  sources?: AgentSource[];
+}
+
+@Injectable()
+export class ChatStreamService {
+  private readonly logger = new Logger(ChatStreamService.name);
+
+  constructor(
+    private readonly gateway: GatewayService,
+    private readonly fusion: FusionService,
+    private readonly rerank: RerankService,
+    private readonly threads: ThreadsService,
+    private readonly threadRelevance: ThreadRelevanceService,
+  ) {}
+
+  stream(req: AskRequest, requestId: string, ctx: ChatStreamContext = {}): Observable<StreamEvent> {
+    return new Observable<StreamEvent>((subscriber) => {
+      const start = Date.now();
+      const controller = new AbortController();
+
+      const latencies: Partial<Record<AgentSource, number | null>> = {};
+      const errors: Partial<Record<AgentSource, string>> = {};
+      const snippets: Snippet[] = [];
+
+      // Accumulator for the assistant tokens — used both to emit the final
+      // DoneEvent and to persist the assistant message (full or partial).
+      const assistantBuf: string[] = [];
+
+      let cancelled = false;
+      let alreadyPersistedAssistant = false;
+      let fusionSub: { unsubscribe(): void } | null = null;
+      let resolvedThreadId: string | undefined;
+      let threadSummary: string | undefined;
+
+      const persistAssistantOnce = (
+        content: string,
+        citations: Citation[],
+        capturedSnippets: Snippet[],
+        interrupted = false,
+      ): Promise<string | undefined> => {
+        if (alreadyPersistedAssistant || !resolvedThreadId) {
+          return Promise.resolve(undefined);
+        }
+        alreadyPersistedAssistant = true;
+        return this.threads
+          .persistMessage({
+            threadId: resolvedThreadId,
+            role: 'assistant',
+            content,
+            citations,
+            snippets: capturedSnippets,
+            interrupted,
+          })
+          .then((row) => row.id)
+          .catch((err: unknown) => {
+            const message = err instanceof Error ? err.message : String(err);
+            this.logger.warn(`failed to persist assistant message: ${message}`);
+            return undefined;
+          });
+      };
+
+      // Async setup: resolve thread + persist user message before kicking
+      // off the gateway. Errors here surface as a fatal error event.
+      // When no userId is bound (legacy/test path) we skip persistence and
+      // dispatch synchronously so existing test harnesses can drive the
+      // gateway Subject in the same tick as subscribe().
+      const userId = ctx.userId;
+      const runSetup = async (): Promise<void> => {
+        if (!userId) return;
+        if (req.threadId) {
+          await this.threads.getOwned(userId, req.threadId);
+          resolvedThreadId = req.threadId;
+          threadSummary = await this.threads.buildThreadSummary(resolvedThreadId);
+        } else {
+          const created = await this.threads.create(userId, this.threads.deriveTitle(req.question));
+          resolvedThreadId = created.id;
+        }
+        await this.threads.persistMessage({
+          threadId: resolvedThreadId,
+          role: 'user',
+          content: req.question,
+        });
+      };
+
+      const onSetupReady = (): void => {
+        if (cancelled) return;
+
+        // 1) gateway.start
+        subscriber.next({ type: 'phase', phase: 'gateway.start', meta: {} });
+
+        // 2) Fan out across the granted agents.
+        const fanOutSub = this.gateway
+          .fanOutObservable(req.question, {
+            sources: ctx.sources ?? req.sources,
+            topK: req.topK,
+            requestId,
+            signal: controller.signal,
+          })
+          .subscribe({
+            next: (evt) => {
+              const meta: Record<string, string | number> = {};
+              if (evt.phase.endsWith('.done')) {
+                if (evt.snippets) {
+                  snippets.push(...evt.snippets);
+                  meta['snippetCount'] = evt.snippets.length;
+                }
+                if (typeof evt.latencyMs === 'number') {
+                  latencies[evt.source] = evt.latencyMs;
+                  meta['latencyMs'] = evt.latencyMs;
+                }
+              } else if (evt.phase.endsWith('.skipped')) {
+                latencies[evt.source] = null;
+                if (evt.error) {
+                  errors[evt.source] = evt.error;
+                  meta['reason'] = evt.error;
+                }
+                if (typeof evt.latencyMs === 'number') {
+                  meta['latencyMs'] = evt.latencyMs;
+                }
+              }
+              subscriber.next({ type: 'phase', phase: evt.phase, meta });
+            },
+            complete: () => {
+              if (cancelled) return;
+              // 3a) Re-rank the union of fan-out snippets through the
+              // cross-encoder rerank service before handing them to
+              // fusion. Failures fall back to the raw fan-out order so
+              // the chat flow is never blocked by a degraded reranker.
+              void this.rerank
+                .rerank(req.question, snippets, {
+                  requestId,
+                  signal: controller.signal,
+                })
+                .then((rerankOutcome) => {
+                  if (cancelled) return;
+                  // Replace the snippets buffer in place so the rest of
+                  // the pipeline (fusion call, persistence, DoneEvent
+                  // payload) sees the rerankered ordering.
+                  snippets.splice(0, snippets.length, ...rerankOutcome.snippets);
+
+                  // 3b) fusion.start (after rerank so snippetCount reflects
+                  // the post-rerank top-K).
+                  subscriber.next({
+                    type: 'phase',
+                    phase: 'fusion.start',
+                    meta: { snippetCount: snippets.length },
+                  });
+                  void runFusion();
+                });
+            },
+            error: (err: unknown) => {
+              if (cancelled) return;
+              const message = err instanceof Error ? err.message : String(err);
+              this.logger.error(`gateway fan-out failed: ${message}`);
+              subscriber.next({ type: 'error', source: 'fatal', code: 'stream_failed', message });
+              subscriber.complete();
+            },
+          });
+
+        // Wire teardown to unsubscribe the inner observable so cancellation
+        // bubbles down to abort() above.
+        subscriber.add(() => {
+          fanOutSub.unsubscribe();
+        });
+
+        const runFusion = async (): Promise<void> => {
+          // 4) Zero-snippets fallback: emit a non-fatal gateway-sourced
+          // error first so the web app can show a "no sources reached"
+          // treatment, then the fallback answer and a regular done
+          // event (with answerCode) so existing flows still complete.
+          if (snippets.length === 0) {
+            subscriber.next({
+              type: 'error',
+              source: 'gateway',
+              code: 'no_sources_reached',
+              message: 'No sources reached: every agent failed or returned nothing.',
+            });
+            subscriber.next({ type: 'token', text: NO_RESULTS_ANSWER });
+            void persistAssistantOnce(NO_RESULTS_ANSWER, [], []).then((messageId) => {
+              const done: DoneEvent = {
+                type: 'done',
+                citations: [],
+                snippets: [],
+                meta: this.assembleMeta(requestId, start, latencies, errors, 0),
+                answerCode: NO_RESULTS_ANSWER_CODE,
+              };
+              if (resolvedThreadId && messageId) {
+                done.thread = { threadId: resolvedThreadId, messageId };
+              }
+              subscriber.next(done);
+              subscriber.complete();
+            });
+            return;
+          }
+
+          // 5) Open fusion stream.
+          const fusionStart = Date.now();
+          let fusionStreamingEmitted = false;
+          let citations: Citation[] = [];
+          let invalidCitations: string[] | undefined;
+          // Set when fusion fails after tokens arrived — see header.
+          let interrupted = false;
+
+          const finishFusion = (): void => {
+            const fusionLatencyMs = Date.now() - fusionStart;
+            const accumulated = assistantBuf.join('');
+            void persistAssistantOnce(accumulated, citations, snippets, interrupted).then(
+              (messageId) => {
+                const done: DoneEvent = {
+                  type: 'done',
+                  citations,
+                  snippets,
+                  meta: this.assembleMeta(requestId, start, latencies, errors, fusionLatencyMs),
+                };
+                if (invalidCitations && invalidCitations.length > 0) {
+                  done.invalidCitations = invalidCitations;
+                }
+                if (interrupted) {
+                  done.interrupted = true;
+                }
+                if (resolvedThreadId && messageId) {
+                  done.thread = { threadId: resolvedThreadId, messageId };
+                }
+                subscriber.next(done);
+                subscriber.complete();
+              },
+            );
+          };
+
+          // Semantic relevance gate: drops the
+          // threadSummary when the cross-encoder considers it
+          // off-topic relative to the current question; default
+          // threshold 0 keeps existing behavior.
+          const filteredSummary = await this.threadRelevance.filter(
+            req.question,
+            threadSummary,
+            requestId,
+          );
+
+          fusionSub = this.fusion
+            .synthesizeStream(req.question, snippets, requestId, filteredSummary, controller.signal)
+            .subscribe({
+              next: (chunk) => {
+                if (chunk.type === 'token') {
+                  if (!fusionStreamingEmitted) {
+                    fusionStreamingEmitted = true;
+                    subscriber.next({ type: 'phase', phase: 'fusion.streaming', meta: {} });
+                  }
+                  if (typeof chunk.text === 'string' && chunk.text.length > 0) {
+                    assistantBuf.push(chunk.text);
+                    subscriber.next({ type: 'token', text: chunk.text });
+                  }
+                } else if (chunk.type === 'done') {
+                  citations = chunk.citations ?? [];
+                  invalidCitations = chunk.invalidCitations;
+                } else if (chunk.type === 'error') {
+                  const message = chunk.message ?? 'fusion service error';
+                  if (assistantBuf.length > 0) {
+                    // The fusion service failed mid-answer; it closes the
+                    // stream next and `complete` finishes as partial.
+                    this.logger.warn(`fusion stream interrupted mid-answer: ${message}`);
+                    interrupted = true;
+                  } else {
+                    subscriber.next({
+                      type: 'error',
+                      source: 'fusion',
+                      code: 'fusion_error',
+                      message,
+                    });
+                  }
+                }
+              },
+              error: (err: unknown) => {
+                if (cancelled) return;
+                const message = err instanceof Error ? err.message : String(err);
+                if (assistantBuf.length > 0) {
+                  this.logger.warn(
+                    `fusion stream interrupted after ${assistantBuf.length} token chunk(s): ${message}`,
+                  );
+                  interrupted = true;
+                  finishFusion();
+                  return;
+                }
+                this.logger.warn(`fusion stream failed: ${message}`);
+                // Route fusion connection/HTTP errors through
+                // source 'fusion' (the stream ends here). The web app
+                // shows a dedicated "fusion service unreachable"
+                // treatment for this code.
+                subscriber.next({
+                  type: 'error',
+                  source: 'fusion',
+                  code: 'fusion_unavailable',
+                  message,
+                });
+                subscriber.complete();
+              },
+              complete: () => {
+                if (cancelled) return;
+                finishFusion();
+              },
+            });
+        };
+      };
+
+      if (userId) {
+        runSetup()
+          .then(onSetupReady)
+          .catch((err: unknown) => {
+            if (cancelled) return;
+            const message = err instanceof Error ? err.message : String(err);
+            this.logger.warn(`chat-stream setup failed: ${message}`);
+            subscriber.next({ type: 'error', source: 'fatal', code: 'stream_failed', message });
+            subscriber.complete();
+          });
+      } else {
+        onSetupReady();
+      }
+
+      // Teardown — fires on client disconnect or upstream completion.
+      return () => {
+        cancelled = true;
+        controller.abort();
+        fusionSub?.unsubscribe();
+        // Best-effort partial persistence on cancel: only when we have a
+        // thread bound and have not yet persisted the assistant message.
+        if (resolvedThreadId && !alreadyPersistedAssistant) {
+          const partial = assistantBuf.join('');
+          if (partial.length > 0) {
+            void persistAssistantOnce(partial, [], snippets, true);
+          }
+        }
+      };
+    });
+  }
+
+  private assembleMeta(
+    requestId: string,
+    startMs: number,
+    latencies: Partial<Record<AgentSource, number | null>>,
+    errors: Partial<Record<AgentSource, string>>,
+    fusionLatencyMs: number,
+  ): DoneEvent['meta'] {
+    const meta: DoneEvent['meta'] = {
+      requestId,
+      durationMs: Date.now() - startMs,
+      agentLatencies: latencies,
+      fusionLatencyMs,
+    };
+    if (Object.keys(errors).length > 0) {
+      meta.agentErrors = errors;
+    }
+    return meta;
+  }
+}
+
+export const CHAT_STREAM_NO_RESULTS_ANSWER = NO_RESULTS_ANSWER;

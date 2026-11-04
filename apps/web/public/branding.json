@@ -1,0 +1,12 @@
+{
+  "name": "Polder",
+  "logo": {
+    "light": "images/polder-logo.svg",
+    "dark": "images/polder-logo-dark.svg"
+  },
+  "mark": "images/polder-mark.svg",
+  "primaryColor": {
+    "light": "#2A7354",
+    "dark": "#9AD3A9"
+  }
+}

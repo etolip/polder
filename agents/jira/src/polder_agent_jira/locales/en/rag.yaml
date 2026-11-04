@@ -1,0 +1,20 @@
+# User-facing text of the RAG answer path (rag/synthesize.py).
+# English is the reference catalog: every key used in code must exist here.
+rag:
+  synthesize:
+    system_prompt: >-
+      You are an internal knowledge assistant based on internal Jira issues.
+      Answer the question using only the Jira sources given below.
+      Cite every claim with [n], where n is the source number shown above the fragment.
+      If the sources give no answer or an insufficient one, say so explicitly — do not make anything up.
+      Answer in English, structured and concise.
+      Where relevant, include the issue key (for example PROJ-123), its status, and the date.
+    # Section labels of the raw-completion prompt. The question label and the sources
+    # header double as stop sequences for the llama.cpp and inference-server backends,
+    # so the prompt and the stop list always use the same language.
+    sources_header: "SOURCES:"
+    question_label: "QUESTION:"
+    answer_label: "ANSWER:"
+    # Fixed answers.
+    disabled: "Answer synthesis is disabled in the configuration (research.enabled)."
+    no_results: "No relevant Jira issues found."

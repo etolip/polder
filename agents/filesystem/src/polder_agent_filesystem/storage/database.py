@@ -1,0 +1,749 @@
+"""SQLite storage layer for the filesystem agent.
+
+Conventions:
+- WAL mode, shared connection guarded by a threading.Lock
+- idempotent migrations via PRAGMA table_info introspection
+- ``embedded_text_hash = NULL`` is the "dirty, needs re-embed" sentinel
+- one previous generation per file is archived in ``file_versions`` for rollback
+
+Schema overview:
+    files             — one row per discovered file: content state + all version axes
+    file_versions     — previous generation(s) per file (rollback depth from config)
+    potential_domains — LLM-suggested domains outside the configured taxonomy
+    pipeline_runs     — run administration with partition counters
+    media             — one row per harvested image (PK = sha256 of the bytes)
+    media_refs        — which file an image came from (ref_kind 'file', ref_id abspath)
+"""
+
+import hashlib
+import logging
+import sqlite3
+import threading
+from collections.abc import Iterable
+from datetime import UTC, datetime
+from pathlib import Path
+
+logger = logging.getLogger("filesystem.storage")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS files (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    root_key TEXT NOT NULL,
+    relpath TEXT NOT NULL,
+    abspath TEXT NOT NULL UNIQUE,
+    extension TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    mtime REAL NOT NULL DEFAULT 0,
+    file_created REAL,
+    content_hash TEXT,
+    full_text TEXT,
+    text_hash TEXT,
+    parser_version INTEGER,
+    parsed_at TEXT,
+    domain TEXT,
+    prev_domain TEXT,
+    domain_confidence REAL,
+    classification_version INTEGER,
+    classification_input_hash TEXT,
+    classified_at TEXT,
+    embedding_version INTEGER,
+    embedded_text_hash TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    error_message TEXT,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS file_versions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    full_text TEXT,
+    text_hash TEXT,
+    domain TEXT,
+    domain_confidence REAL,
+    parser_version INTEGER,
+    classification_version INTEGER,
+    archived_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS potential_domains (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
+    suggested_domain TEXT NOT NULL,
+    confidence REAL,
+    rationale TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pipeline_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    status TEXT NOT NULL DEFAULT 'running',
+    files_scanned INTEGER DEFAULT 0,
+    files_new INTEGER DEFAULT 0,
+    files_changed INTEGER DEFAULT 0,
+    files_resumed INTEGER DEFAULT 0,
+    files_skipped INTEGER DEFAULT 0,
+    files_missing INTEGER DEFAULT 0,
+    files_failed INTEGER DEFAULT 0,
+    error_message TEXT
+);
+
+-- Harvested embedded images. The bytes live in the content-addressed
+-- store on disk (polder_sdk.mediastore, data/media/); these
+-- tables only carry the bookkeeping, so a media_id is stable across re-ingests
+-- and an image shared by ten documents is stored once with ten refs.
+CREATE TABLE IF NOT EXISTS media (
+    media_id  TEXT PRIMARY KEY,   -- sha256 of the image bytes
+    ext       TEXT NOT NULL,
+    mime      TEXT NOT NULL,
+    byte_size INTEGER NOT NULL,
+    width INTEGER, height INTEGER,
+    ocr_text  TEXT NOT NULL DEFAULT '',
+    caption   TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS media_refs (
+    media_id  TEXT NOT NULL,
+    ref_kind  TEXT NOT NULL,   -- 'file' for this agent ('page'/'issue' elsewhere)
+    ref_id    TEXT NOT NULL,   -- abspath of the document the image came from
+    file_name TEXT NOT NULL,
+    position  INTEGER,
+    UNIQUE(media_id, ref_kind, ref_id, file_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_media_refs_ref ON media_refs(ref_kind, ref_id);
+
+CREATE INDEX IF NOT EXISTS idx_files_root ON files(root_key);
+CREATE INDEX IF NOT EXISTS idx_files_domain ON files(domain, status);
+CREATE INDEX IF NOT EXISTS idx_files_embed ON files(embedding_version, domain);
+CREATE INDEX IF NOT EXISTS idx_versions_file ON file_versions(file_id, archived_at);
+CREATE INDEX IF NOT EXISTS idx_potential_domain ON potential_domains(suggested_domain);
+"""
+
+
+# SQLite's default SQLITE_MAX_VARIABLE_NUMBER is 999 on older builds; stay
+# under it when expanding an IN (...) list instead of assuming a modern one.
+_MAX_SQL_VARIABLES = 900
+
+
+def _now_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def compute_text_hash(text: str) -> str:
+    """SHA256 of extracted text — re-embed trigger on change."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def compute_file_hash(path: str | Path, chunk_size: int = 1 << 20) -> str:
+    """SHA256 of raw file bytes — content-change detection."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(chunk_size):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class Database:
+    """SQLite wrapper. Thread-safe via a single lock-guarded connection."""
+
+    def __init__(self, db_path: str | Path):
+        self.db_path = str(db_path)
+        self.read_only = False
+        self._conn: sqlite3.Connection | None = None
+        self._lock = threading.Lock()
+
+    def initialize(self, read_only: bool = False) -> None:
+        """Open the database, creating and migrating the schema.
+
+        With ``read_only=True`` the file is opened through a
+        ``file:...?mode=ro`` URI and BOTH the schema script and the migrations
+        are skipped, so nothing is written — not even the journal-mode pragma.
+        That is what --dry-run uses: producing a partition report must leave
+        the database file byte-identical, however large it is (a rewrite would
+        dirty backups, file sync, or version control that tracks the file).
+
+        Caveat: SQLite reads a WAL database read-only only when the -shm/-wal
+        pair is either absent (cleanly closed) or accessible. A database left
+        behind by a killed pipeline can therefore refuse to open here; that is
+        an honest error rather than a silent recovery write.
+        """
+        self.read_only = read_only
+        if read_only:
+            if self.db_path == ":memory:":
+                raise ValueError(
+                    "read_only makes no sense for an in-memory database: "
+                    "it would be empty and unwritable"
+                )
+            # as_uri() percent-encodes spaces and '#'/'?' in the path, which a
+            # hand-built "file:" + path string silently mis-parses.
+            uri = Path(self.db_path).resolve().as_uri() + "?mode=ro"
+            self._conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+            logger.info("Database opened read-only: %s", self.db_path)
+            return
+        if self.db_path != ":memory:":
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA foreign_keys=ON")
+            self._conn.executescript(SCHEMA)
+            self._run_migrations()
+            self._conn.commit()
+        logger.info("Database initialized: %s", self.db_path)
+
+    @property
+    def _connection(self) -> sqlite3.Connection:
+        """The open connection; fails clearly before initialize() or after close()."""
+        if self._conn is None:
+            raise RuntimeError(f"database {self.db_path} is not open; call initialize() first")
+        return self._conn
+
+    def _run_migrations(self) -> None:
+        """Idempotent column additions for databases created by older code."""
+        conn = self._connection
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(files)")}
+        if "file_created" not in cols:
+            conn.execute("ALTER TABLE files ADD COLUMN file_created REAL")
+            logger.info("Migration: added files.file_created")
+
+    def close(self) -> None:
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+
+    def _execute(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:
+        with self._lock:
+            conn = self._connection
+            cur = conn.execute(sql, params)
+            conn.commit()
+            return cur
+
+    def _query(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._connection.execute(sql, params).fetchall()
+
+    # --- Partition support -------------------------------------------------
+
+    def get_files_index(self) -> dict[str, dict]:
+        """Bulk-load partition state for all files, keyed by abspath."""
+        rows = self._query(
+            "SELECT id, abspath, root_key, extension, size_bytes, mtime, file_created, "
+            "content_hash, parser_version, classification_version, domain, status FROM files"
+        )
+        return {r["abspath"]: dict(r) for r in rows}
+
+    # --- File lifecycle -----------------------------------------------------
+
+    def insert_file(self, sf, content_hash: str, status: str = "active") -> int:
+        """Insert a newly discovered file (no text/classification yet)."""
+        now = _now_iso()
+        cur = self._execute(
+            "INSERT INTO files (root_key, relpath, abspath, extension, size_bytes, "
+            "mtime, file_created, content_hash, status, first_seen_at, last_seen_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                sf.root_key,
+                sf.relpath,
+                sf.abspath,
+                sf.extension,
+                sf.size_bytes,
+                sf.mtime,
+                sf.created,
+                content_hash,
+                status,
+                now,
+                now,
+            ),
+        )
+        assert cur.lastrowid is not None  # always set after a successful INSERT
+        return cur.lastrowid
+
+    def mark_oversized(self, file_id: int, message: str, sf=None) -> None:
+        """Flag a file the scanner found but deliberately did not parse.
+
+        Distinct from 'error' (a parse that genuinely failed) and from
+        'missing' (a file that left the corpus): an oversized file is present
+        and healthy, we simply chose not to read it. Keeping its own status
+        makes 'what did we skip for size?' a query instead of a log grep, so
+        raising the cap later is an informed decision. full_text is cleared so
+        a file that GREW past the cap stops answering from stale text.
+        """
+        if sf is not None:
+            self._execute(
+                "UPDATE files SET status = 'oversized', error_message = ?, "
+                "full_text = NULL, text_hash = NULL, embedded_text_hash = NULL, "
+                "size_bytes = ?, mtime = ?, last_seen_at = ? WHERE id = ?",
+                (message[:1000], sf.size_bytes, sf.mtime, _now_iso(), file_id),
+            )
+        else:
+            self._execute(
+                "UPDATE files SET status = 'oversized', error_message = ?, "
+                "full_text = NULL, text_hash = NULL, embedded_text_hash = NULL, "
+                "last_seen_at = ? WHERE id = ?",
+                (message[:1000], _now_iso(), file_id),
+            )
+
+    def touch_file(self, file_id: int, mtime: float) -> None:
+        """Refresh last_seen/mtime for an unchanged file (touch-only edit)."""
+        self._execute(
+            "UPDATE files SET last_seen_at = ?, mtime = ?, status = 'active' WHERE id = ?",
+            (_now_iso(), mtime, file_id),
+        )
+
+    def set_file_created(self, file_id: int, created: float) -> None:
+        """Backfill the creation timestamp for rows from pre-migration runs."""
+        self._execute(
+            "UPDATE files SET file_created = ? WHERE id = ?",
+            (created, file_id),
+        )
+
+    def archive_generation(self, file_id: int, keep: int = 1) -> None:
+        """Copy the current parse/classify state into file_versions.
+
+        Keeps at most ``keep`` previous generations per file (older rows are
+        pruned). Called BEFORE overwriting a file's text or classification.
+        """
+        row = self._query(
+            "SELECT full_text, text_hash, domain, domain_confidence, parser_version, "
+            "classification_version FROM files WHERE id = ?",
+            (file_id,),
+        )
+        if not row or row[0]["full_text"] is None:
+            return  # nothing processed yet — nothing to archive
+        r = row[0]
+        self._execute(
+            "INSERT INTO file_versions (file_id, full_text, text_hash, domain, "
+            "domain_confidence, parser_version, classification_version, archived_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                file_id,
+                r["full_text"],
+                r["text_hash"],
+                r["domain"],
+                r["domain_confidence"],
+                r["parser_version"],
+                r["classification_version"],
+                _now_iso(),
+            ),
+        )
+        self._execute(
+            "DELETE FROM file_versions WHERE file_id = ? AND id NOT IN ("
+            "  SELECT id FROM file_versions WHERE file_id = ? "
+            "  ORDER BY archived_at DESC, id DESC LIMIT ?)",
+            (file_id, file_id, keep),
+        )
+
+    def update_after_parse(
+        self,
+        file_id: int,
+        full_text: str,
+        parser_version: int,
+        size_bytes: int,
+        mtime: float,
+        content_hash: str,
+    ) -> None:
+        """Store parse output; nulls the embed sentinel so re-embed triggers."""
+        self._execute(
+            "UPDATE files SET full_text = ?, text_hash = ?, parser_version = ?, "
+            "parsed_at = ?, size_bytes = ?, mtime = ?, content_hash = ?, "
+            "embedded_text_hash = NULL, status = 'active', error_message = NULL, "
+            "last_seen_at = ? WHERE id = ?",
+            (
+                full_text,
+                compute_text_hash(full_text),
+                parser_version,
+                _now_iso(),
+                size_bytes,
+                mtime,
+                content_hash,
+                _now_iso(),
+                file_id,
+            ),
+        )
+
+    def update_after_classify(self, file_id: int, result, classification_version: int) -> None:
+        """Store classification output; tracks the old domain for shard cleanup.
+
+        On a domain move the embed sentinel is nulled too (mirrors
+        rollback_file): prev_domain only flags the OLD shard for cleanup,
+        while a NULL embedded_text_hash is what makes the NEW domain show up
+        in get_domains_needing_embedding / get_files_to_embed_for_domain.
+        Without it a moved file's chunks silently end up in no shard at all
+        once finalize_domain_rebuild clears prev_domain.
+        """
+        old = self._query("SELECT domain FROM files WHERE id = ?", (file_id,))
+        old_domain = old[0]["domain"] if old else None
+        prev = old_domain if (old_domain and old_domain != result.domain) else None
+        self._execute(
+            "UPDATE files SET domain = ?, prev_domain = COALESCE(?, prev_domain), "
+            "domain_confidence = ?, classification_version = ?, "
+            "classification_input_hash = ?, classified_at = ?, "
+            "embedded_text_hash = CASE WHEN ? THEN NULL ELSE embedded_text_hash END "
+            "WHERE id = ?",
+            (
+                result.domain,
+                prev,
+                result.confidence,
+                classification_version,
+                result.input_hash,
+                _now_iso(),
+                1 if prev else 0,
+                file_id,
+            ),
+        )
+
+    def mark_error(self, file_id: int, message: str) -> None:
+        self._execute(
+            "UPDATE files SET status = 'error', error_message = ? WHERE id = ?",
+            (message[:1000], file_id),
+        )
+
+    def mark_missing(self, root_key: str, seen_abspaths: set[str]) -> list[str]:
+        """Mark active rows of a root not present in this scan as missing.
+
+        Returns the affected domains (their shards contain stale chunks).
+        """
+        rows = self._query(
+            "SELECT id, abspath, domain FROM files "
+            "WHERE root_key = ? AND status IN ('active', 'error', 'oversized')",
+            (root_key,),
+        )
+        affected: set[str] = set()
+        for r in rows:
+            if r["abspath"] not in seen_abspaths:
+                self._execute(
+                    "UPDATE files SET status = 'missing' WHERE id = ?",
+                    (r["id"],),
+                )
+                if r["domain"]:
+                    affected.add(r["domain"])
+        return sorted(affected)
+
+    def get_classification_cache(self, file_id: int) -> tuple[str | None, str | None, float | None]:
+        """Return (input_hash, domain, confidence) for the LLM classification cache."""
+        rows = self._query(
+            "SELECT classification_input_hash, domain, domain_confidence FROM files WHERE id = ?",
+            (file_id,),
+        )
+        if not rows:
+            return None, None, None
+        r = rows[0]
+        return r["classification_input_hash"], r["domain"], r["domain_confidence"]
+
+    def get_full_text(self, file_id: int) -> str | None:
+        rows = self._query("SELECT full_text FROM files WHERE id = ?", (file_id,))
+        return rows[0]["full_text"] if rows else None
+
+    # --- Media (harvested embedded images) ------------------------------------
+
+    def upsert_media_for_file(self, abspath: str, items: list[dict]) -> None:
+        """Store the images harvested from one file and re-point its refs.
+
+        Called from the main process after a successful parse: the worker
+        already wrote the bytes (idempotent on sha256), this only records them.
+        Refs for this file are REPLACED, so a document that lost an image
+        between two runs stops claiming it — the media row itself stays, it may
+        still be referenced by other documents.
+        """
+        with self._lock:
+            conn = self._connection
+            conn.execute(
+                "DELETE FROM media_refs WHERE ref_kind = 'file' AND ref_id = ?",
+                (abspath,),
+            )
+            now = _now_iso()
+            for item in items:
+                media_id = item.get("media_id")
+                if not media_id:
+                    continue
+                # COALESCE on the existing row: a second document harvesting the
+                # same image must not blank an ocr_text/caption already there.
+                conn.execute(
+                    "INSERT INTO media (media_id, ext, mime, byte_size, width, "
+                    "height, ocr_text, caption, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, '', ?) "
+                    "ON CONFLICT(media_id) DO UPDATE SET "
+                    "  ocr_text = CASE WHEN excluded.ocr_text != '' "
+                    "                  THEN excluded.ocr_text ELSE media.ocr_text END, "
+                    "  width = COALESCE(excluded.width, media.width), "
+                    "  height = COALESCE(excluded.height, media.height)",
+                    (
+                        media_id,
+                        item.get("ext", ""),
+                        item.get("mime", ""),
+                        int(item.get("byte_size") or 0),
+                        item.get("width"),
+                        item.get("height"),
+                        item.get("ocr_text") or "",
+                        now,
+                    ),
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO media_refs (media_id, ref_kind, ref_id, "
+                    "file_name, position) VALUES (?, 'file', ?, ?, ?)",
+                    (media_id, abspath, item.get("file_name", ""), item.get("position")),
+                )
+            conn.commit()
+
+    def get_media_for_file(self, abspath: str) -> list[dict]:
+        """Images harvested from one file, in document order."""
+        rows = self._query(
+            "SELECT m.media_id, m.ext, m.mime, m.byte_size, m.width, m.height, "
+            "       m.ocr_text, m.caption, r.file_name, r.position "
+            "FROM media_refs r JOIN media m ON m.media_id = r.media_id "
+            "WHERE r.ref_kind = 'file' AND r.ref_id = ? "
+            "ORDER BY r.position, r.file_name",
+            (abspath,),
+        )
+        return [dict(r) for r in rows]
+
+    def get_media(self, media_id: str) -> dict | None:
+        """One media row by id (the /media endpoint's content-type source)."""
+        rows = self._query("SELECT * FROM media WHERE media_id = ?", (media_id,))
+        return dict(rows[0]) if rows else None
+
+    def count_media_refs(self, media_ids: Iterable[str]) -> dict[str, int]:
+        """How many distinct sources reference each of these images.
+
+        Set-shaped on purpose (rather than one id per call): the boilerplate
+        filter runs on the way out of every /search and /ask,
+        and one query per image would put ~20 round trips in the latency path
+        of each answer. Ids without a single ref are simply absent from the
+        result, so the caller reads a missing key as 0.
+        """
+        ids = [m for m in dict.fromkeys(media_ids) if m]
+        counts: dict[str, int] = {}
+        for start in range(0, len(ids), _MAX_SQL_VARIABLES):
+            batch = ids[start : start + _MAX_SQL_VARIABLES]
+            placeholders = ",".join("?" * len(batch))
+            rows = self._query(
+                "SELECT media_id, COUNT(DISTINCT ref_kind || '|' || ref_id) AS n "
+                f"FROM media_refs WHERE media_id IN ({placeholders}) "
+                "GROUP BY media_id",
+                tuple(batch),
+            )
+            counts.update({r["media_id"]: int(r["n"]) for r in rows})
+        return counts
+
+    # --- Embedding / shard support -------------------------------------------
+
+    def get_files_to_embed_for_domain(self, domain: str, target_version: int) -> list[dict]:
+        rows = self._query(
+            "SELECT * FROM files WHERE domain = ? AND status = 'active' "
+            "AND full_text IS NOT NULL AND full_text != '' "
+            "AND (embedding_version IS NULL OR embedding_version < ? "
+            "     OR embedded_text_hash IS NULL)",
+            (domain, target_version),
+        )
+        return [dict(r) for r in rows]
+
+    def get_files_with_text_for_domain(self, domain: str) -> list[dict]:
+        rows = self._query(
+            "SELECT * FROM files WHERE domain = ? AND status = 'active' "
+            "AND full_text IS NOT NULL AND full_text != ''",
+            (domain,),
+        )
+        return [dict(r) for r in rows]
+
+    def get_domains_needing_embedding(self, target_version: int) -> list[str]:
+        """Domains whose shard is stale: dirty files, moved files, or removals."""
+        dirty = self._query(
+            "SELECT DISTINCT domain FROM files WHERE domain IS NOT NULL "
+            "AND status = 'active' AND full_text IS NOT NULL AND full_text != '' "
+            "AND (embedding_version IS NULL OR embedding_version < ? "
+            "     OR embedded_text_hash IS NULL)",
+            (target_version,),
+        )
+        moved = self._query(
+            "SELECT DISTINCT prev_domain AS domain FROM files WHERE prev_domain IS NOT NULL"
+        )
+        removed = self._query(
+            "SELECT DISTINCT domain FROM files WHERE status = 'missing' "
+            "AND domain IS NOT NULL AND embedding_version IS NOT NULL"
+        )
+        domains = (
+            {r["domain"] for r in dirty}
+            | {r["domain"] for r in moved}
+            | {r["domain"] for r in removed}
+        )
+        return sorted(d for d in domains if d)
+
+    def domain_needs_full_rebuild(self, domain: str, target_version: int) -> bool:
+        """Full rebuild needed when chunks must be REMOVED from the shard
+        (text change, file moved to another domain, file deleted) — FAISS
+        IndexFlatIP has no point-delete."""
+        rows = self._query(
+            "SELECT 1 FROM files WHERE domain = ? AND status = 'active' "
+            "AND embedding_version IS NOT NULL AND embedded_text_hash IS NULL LIMIT 1",
+            (domain,),
+        )
+        if rows:
+            return True
+        rows = self._query(
+            "SELECT 1 FROM files WHERE prev_domain = ? LIMIT 1",
+            (domain,),
+        )
+        if rows:
+            return True
+        rows = self._query(
+            "SELECT 1 FROM files WHERE domain = ? AND status = 'missing' "
+            "AND embedding_version IS NOT NULL LIMIT 1",
+            (domain,),
+        )
+        if rows:
+            return True
+        rows = self._query(
+            "SELECT 1 FROM files WHERE domain = ? AND status = 'active' "
+            "AND embedding_version IS NOT NULL AND embedding_version < ? LIMIT 1",
+            (domain, target_version),
+        )
+        return bool(rows)
+
+    def mark_embedded(self, file_id: int, version: int, text_hash: str) -> None:
+        self._execute(
+            "UPDATE files SET embedding_version = ?, embedded_text_hash = ? WHERE id = ?",
+            (version, text_hash, file_id),
+        )
+
+    def finalize_domain_rebuild(self, domain: str) -> None:
+        """Clear move/removal markers after a successful full shard rebuild."""
+        self._execute(
+            "UPDATE files SET prev_domain = NULL WHERE prev_domain = ?",
+            (domain,),
+        )
+        self._execute(
+            "UPDATE files SET embedding_version = NULL, embedded_text_hash = NULL "
+            "WHERE domain = ? AND status = 'missing'",
+            (domain,),
+        )
+
+    # --- Rollback -------------------------------------------------------------
+
+    def rollback_file(self, file_id: int) -> bool:
+        """Restore the newest archived generation for one file.
+
+        Returns True when a generation was restored. The restored row gets a
+        NULL embed sentinel so the shard rebuild picks it up; when the domain
+        differs, prev_domain is set so the now-stale shard is rebuilt too.
+        """
+        gens = self._query(
+            "SELECT * FROM file_versions WHERE file_id = ? "
+            "ORDER BY archived_at DESC, id DESC LIMIT 1",
+            (file_id,),
+        )
+        if not gens:
+            return False
+        g = gens[0]
+        cur = self._query("SELECT domain FROM files WHERE id = ?", (file_id,))
+        cur_domain = cur[0]["domain"] if cur else None
+        prev = cur_domain if (cur_domain and cur_domain != g["domain"]) else None
+        self._execute(
+            "UPDATE files SET full_text = ?, text_hash = ?, domain = ?, "
+            "prev_domain = COALESCE(?, prev_domain), domain_confidence = ?, "
+            "parser_version = ?, classification_version = ?, "
+            "embedded_text_hash = NULL WHERE id = ?",
+            (
+                g["full_text"],
+                g["text_hash"],
+                g["domain"],
+                prev,
+                g["domain_confidence"],
+                g["parser_version"],
+                g["classification_version"],
+                file_id,
+            ),
+        )
+        self._execute("DELETE FROM file_versions WHERE id = ?", (g["id"],))
+        return True
+
+    def find_file_ids(
+        self, extension: str | None = None, domain: str | None = None, abspath: str | None = None
+    ) -> list[int]:
+        sql = "SELECT id FROM files WHERE 1=1"
+        params: list = []
+        if extension:
+            sql += " AND extension = ?"
+            params.append(extension.lower().lstrip("."))
+        if domain:
+            sql += " AND domain = ?"
+            params.append(domain)
+        if abspath:
+            sql += " AND abspath = ?"
+            params.append(abspath)
+        return [r["id"] for r in self._query(sql, tuple(params))]
+
+    # --- Potential domains ------------------------------------------------------
+
+    def add_potential_domain(
+        self, file_id: int | None, suggested: str, confidence: float | None, rationale: str
+    ) -> None:
+        self._execute(
+            "INSERT INTO potential_domains (file_id, suggested_domain, confidence, "
+            "rationale, created_at) VALUES (?, ?, ?, ?, ?)",
+            (file_id, suggested, confidence, rationale[:500], _now_iso()),
+        )
+
+    def get_potential_domains_summary(self) -> list[dict]:
+        rows = self._query(
+            "SELECT suggested_domain, COUNT(*) AS count, AVG(confidence) AS avg_confidence "
+            "FROM potential_domains GROUP BY suggested_domain ORDER BY count DESC"
+        )
+        return [dict(r) for r in rows]
+
+    # --- Pipeline runs --------------------------------------------------------------
+
+    def start_run(self) -> int:
+        cur = self._execute(
+            "INSERT INTO pipeline_runs (started_at, status) VALUES (?, 'running')",
+            (_now_iso(),),
+        )
+        assert cur.lastrowid is not None  # always set after a successful INSERT
+        return cur.lastrowid
+
+    def finish_run(self, run_id: int, result) -> None:
+        self._execute(
+            "UPDATE pipeline_runs SET finished_at = ?, status = ?, files_scanned = ?, "
+            "files_new = ?, files_changed = ?, files_resumed = ?, files_skipped = ?, "
+            "files_missing = ?, files_failed = ?, error_message = ? WHERE id = ?",
+            (
+                _now_iso(),
+                result.status,
+                result.files_scanned,
+                result.files_new,
+                result.files_changed,
+                result.files_resumed,
+                result.files_skipped,
+                result.files_missing,
+                result.files_failed,
+                result.error_message or None,
+                run_id,
+            ),
+        )
+
+    def get_last_run(self) -> dict | None:
+        rows = self._query("SELECT * FROM pipeline_runs ORDER BY id DESC LIMIT 1")
+        return dict(rows[0]) if rows else None
+
+    def get_stats(self) -> dict:
+        by_domain = self._query(
+            "SELECT domain, COUNT(*) AS files FROM files "
+            "WHERE status = 'active' GROUP BY domain ORDER BY files DESC"
+        )
+        totals = self._query(
+            "SELECT COUNT(*) AS total, "
+            "SUM(CASE WHEN status = 'missing' THEN 1 ELSE 0 END) AS missing, "
+            "SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS errors "
+            "FROM files"
+        )
+        return {
+            "by_domain": [dict(r) for r in by_domain],
+            "total": totals[0]["total"] if totals else 0,
+            "missing": totals[0]["missing"] or 0 if totals else 0,
+            "errors": totals[0]["errors"] or 0 if totals else 0,
+        }

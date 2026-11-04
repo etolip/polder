@@ -1,0 +1,110 @@
+{
+  "unknown": "Er ging iets mis. Probeer het opnieuw.",
+  "network": "De server is niet bereikbaar. Controleer de verbinding en probeer het opnieuw.",
+  "server": "De server liep tegen een probleem aan. Probeer het zo opnieuw.",
+  "rate_limited": "Te veel verzoeken in korte tijd. Wacht even en probeer het opnieuw.",
+  "api": {
+    "invalid_request": "Het verzoek was onvolledig of ongeldig.",
+    "thread_not_found": "Dit gesprek bestaat niet meer.",
+    "access_policy_unavailable": "De toegangsinstellingen zijn nu niet te lezen. Probeer het zo opnieuw.",
+    "document_tool_missing": "Kies een analyse voor het document.",
+    "document_file_missing": "Het bestand is leeg of ontbreekt. Kies een ander bestand.",
+    "document_too_large": "Het bestand is te groot.",
+    "document_type_not_allowed": "Dit bestandstype wordt niet ondersteund.",
+    "document_content_mismatch": "De inhoud van het bestand past niet bij het bestandstype.",
+    "document_job_id_invalid": "Deze analyse is niet te vinden.",
+    "document_service_unavailable": "De documentdienst is niet bereikbaar. Probeer het later opnieuw.",
+    "document_service_rejected": "De documentdienst weigerde het verzoek.",
+    "document_service_error": "De documentdienst liep tegen een probleem aan. Probeer het later opnieuw.",
+    "media_invalid_request": "Deze afbeelding kan niet worden getoond.",
+    "media_not_found": "Deze afbeelding bestaat niet meer.",
+    "media_source_unavailable": "De bron van deze afbeelding is nu niet bereikbaar.",
+    "media_source_rejected": "De bron van deze afbeelding stuurde iets dat geen afbeelding is."
+  },
+  "access": {
+    "no_access_role": "Je hebt geen toegang meer.",
+    "feature_not_granted": "Je rol geeft geen toegang tot {{ feature }}. Vraag de beheerder om toegang.",
+    "feature_not_granted_any": "Je rol geeft geen toegang tot deze functie. Vraag de beheerder om toegang.",
+    "source_not_granted": "Je rol geeft geen toegang tot de bron {{ source }}. Vraag de beheerder om toegang.",
+    "source_not_granted_any": "Je rol geeft geen toegang tot deze bron. Vraag de beheerder om toegang.",
+    "ask_not_granted": "Je rol geeft geen toegang tot vragen stellen. Vraag de beheerder om toegang.",
+    "ask_not_granted_documents": "Je rol geeft geen toegang tot vragen stellen. Documentanalyse werkt alleen samen met vragen stellen. Vraag de beheerder om toegang.",
+    "ask_unavailable": "Vragen stellen kan nu niet: voor je rol zijn op dit moment geen bronnen beschikbaar. Vraag de beheerder om hulp.",
+    "ask_unavailable_documents": "Vragen stellen kan nu niet: voor je rol zijn op dit moment geen bronnen beschikbaar. Documentanalyse werkt alleen samen met vragen stellen. Vraag de beheerder om hulp."
+  },
+  "auth": {
+    "callback": {
+      "forbidden": {
+        "title": "Je hebt geen toegang tot {{ product }}",
+        "body": "Je account heeft nog geen toegang tot {{ product }}. Vraag de beheerder om toegang."
+      },
+      "failed": {
+        "title": "Aanmelden is niet gelukt",
+        "body": "Er ging iets mis bij het aanmelden. Probeer het opnieuw."
+      },
+      "cancelled": {
+        "title": "Aanmelden geannuleerd",
+        "body": "Het aanmelden is geannuleerd. Log in om verder te gaan."
+      }
+    },
+    "session": {
+      "session_missing": {
+        "title": "Inloggen vereist",
+        "body": "Log in om verder te gaan."
+      },
+      "session_invalid": {
+        "title": "Je sessie is verlopen",
+        "body": "Log opnieuw in om verder te gaan."
+      },
+      "session_outdated": {
+        "title": "Je toegang is gewijzigd",
+        "body": "Je toegangsinstellingen zijn gewijzigd. Log opnieuw in om verder te gaan."
+      }
+    },
+    "forbidden": {
+      "group_required": "Je account is geen lid van de groep die hiervoor nodig is. Vraag de beheerder om toegang.",
+      "admin_not_configured": "Beheer is op deze server niet ingericht."
+    }
+  },
+  "stream": {
+    "no_sources_reached": "Geen van de bronnen was bereikbaar.",
+    "fusion_error": "Het antwoordmodel meldde een fout.",
+    "fusion_unavailable": "Het lokale antwoordmodel is niet beschikbaar.",
+    "stream_failed": "Er ging iets mis bij het antwoorden. Probeer het opnieuw."
+  },
+  "answer": {
+    "no_results": "In de gekoppelde bronnen is geen relevante informatie gevonden. Probeer je vraag anders te formuleren."
+  },
+  "admin": {
+    "invalid": "De gegevens voldoen niet aan de regels.",
+    "immutable": "Dit deel van een systeemrol kan niet worden gewijzigd.",
+    "duplicate": "Deze naam is al in gebruik.",
+    "version_conflict": "De rol is intussen gewijzigd. Laad hem opnieuw.",
+    "not_found": "Deze rol bestaat niet meer.",
+    "system_role": "Een systeemrol kan niet worden verwijderd.",
+    "too_many_roles": "Er kunnen maximaal {{ max }} eigen rollen zijn.",
+    "too_large": "Het importbestand is te groot (maximaal {{ maxKb }} kB).",
+    "field": "{{ message }} (veld: {{ field }})"
+  },
+  "chat": {
+    "agentSkipped": "Bron {{ source }} overgeslagen.",
+    "allFailed": {
+      "title": "Geen antwoord beschikbaar",
+      "body": "Alle bronnen werden overgeslagen of gaven een fout. Probeer het zo opnieuw."
+    },
+    "fusionUnavailable": {
+      "body": "Het antwoordmodel reageert niet. Een beheerder kan controleren of de fusion-service draait."
+    },
+    "fatal": {
+      "body": "De vraag is niet beantwoord. Probeer het opnieuw."
+    }
+  },
+  "documents": {
+    "onlyPdf": "Alleen PDF-bestanden worden ondersteund. Kies een ander bestand.",
+    "tooLarge": "Het bestand is te groot (maximaal {{ maxMb }} MB).",
+    "failed": "De documentanalyse is mislukt.",
+    "aborted": "De documentanalyse is onderbroken.",
+    "timeout": "De documentdienst reageerde niet op tijd.",
+    "toolsUnavailable": "Het overzicht van analyses is niet beschikbaar."
+  }
+}

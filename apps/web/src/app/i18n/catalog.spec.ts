@@ -1,0 +1,105 @@
+/**
+ * The translation catalogs (`public/i18n/<lang>/<area>.json`):
+ *   - every language has exactly the same keys in every area, so a Dutch
+ *     translation can never be missing (or left over);
+ *   - no text is empty, and a translation uses the same `{{ params }}` as
+ *     its English original;
+ *   - every API message code (shared-types) has its text under `errors.*`,
+ *     and every agent source and access feature a display name.
+ */
+
+import {
+  ACCESS_DENIED_CODES,
+  ACCESS_FEATURES,
+  AGENT_SOURCES,
+  ANSWER_CODES,
+  API_ERROR_CODES,
+  AUTH_CALLBACK_ERRORS,
+  AUTH_FORBIDDEN_CODES,
+  SESSION_ERROR_CODES,
+  STREAM_ERROR_CODES,
+} from '@polder-ai/shared-types';
+
+import { CATALOG_FILES, TRANSLATIONS } from '../../testing/i18n-testing';
+import { ADMIN_ERROR_CODES } from '../services/admin-access.service';
+import { AVAILABLE_LANGS, I18N_AREAS } from './i18n.config';
+
+type Tree = Record<string, unknown>;
+
+/** Every leaf of `tree` as `[dotted.key, value]`. */
+function leaves(tree: Tree, prefix = ''): [string, unknown][] {
+  return Object.entries(tree).flatMap(([name, value]) => {
+    const key = prefix ? `${prefix}.${name}` : name;
+    return value !== null && typeof value === 'object' && !Array.isArray(value)
+      ? leaves(value as Tree, key)
+      : [[key, value] as [string, unknown]];
+  });
+}
+
+function params(text: string): string[] {
+  return [...text.matchAll(/\{\{\s*([\w.]+)\s*\}\}/g)].map((m) => m[1]!).sort();
+}
+
+function lookup(lang: 'en' | 'nl', key: string): unknown {
+  return key
+    .split('.')
+    .reduce<unknown>((node, part) => (node as Tree | undefined)?.[part], TRANSLATIONS[lang]);
+}
+
+describe('translation catalogs', () => {
+  for (const area of I18N_AREAS) {
+    it(`${area}: every language has the same keys, all non-empty strings`, () => {
+      const english = new Map(leaves(CATALOG_FILES.en[area] as Tree));
+      for (const lang of AVAILABLE_LANGS) {
+        const entries = leaves(CATALOG_FILES[lang][area] as Tree);
+        expect(entries.map(([key]) => key).sort(), `${lang}/${area}.json keys`).toEqual(
+          [...english.keys()].sort(),
+        );
+        for (const [key, value] of entries) {
+          expect(
+            typeof value === 'string' && value.trim() !== '',
+            `${lang}/${area}.json ${key}`,
+          ).toBe(true);
+          expect(params(value as string), `${lang}/${area}.json ${key} params`).toEqual(
+            params(english.get(key) as string),
+          );
+        }
+      }
+    });
+  }
+
+  const codeKeys: [string, string[]][] = [
+    ['errors.api', [...API_ERROR_CODES]],
+    ['errors.access', [...ACCESS_DENIED_CODES]],
+    ['errors.stream', [...STREAM_ERROR_CODES]],
+    ['errors.answer', [...ANSWER_CODES]],
+    ['errors.admin', [...ADMIN_ERROR_CODES]],
+    ['errors.auth.forbidden', [...AUTH_FORBIDDEN_CODES]],
+    ['common.sources', [...AGENT_SOURCES]],
+    ['common.features', [...ACCESS_FEATURES]],
+  ];
+  for (const [prefix, codes] of codeKeys) {
+    it(`has a text for every code under ${prefix}`, () => {
+      for (const lang of AVAILABLE_LANGS) {
+        for (const code of codes) {
+          expect(typeof lookup(lang, `${prefix}.${code}`), `${lang} ${prefix}.${code}`).toBe(
+            'string',
+          );
+        }
+      }
+    });
+  }
+
+  it('has a title and a body for every sign-in callback and session code', () => {
+    const prefixes = [
+      ...AUTH_CALLBACK_ERRORS.map((code) => `errors.auth.callback.${code}`),
+      ...SESSION_ERROR_CODES.map((code) => `errors.auth.session.${code}`),
+    ];
+    for (const lang of AVAILABLE_LANGS) {
+      for (const prefix of prefixes) {
+        expect(typeof lookup(lang, `${prefix}.title`), `${lang} ${prefix}.title`).toBe('string');
+        expect(typeof lookup(lang, `${prefix}.body`), `${lang} ${prefix}.body`).toBe('string');
+      }
+    }
+  });
+});

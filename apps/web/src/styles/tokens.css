@@ -1,0 +1,138 @@
+/*
+ * Polder design tokens.
+ *
+ * Light is the default; dark applies with [data-theme="dark"] on <html>
+ * (set before first paint by the inline script in index.html, then by
+ * ThemeService). Components only use the semantic tokens below, never
+ * colour values of their own.
+ *
+ * Brand palette (docs/brand/README.md): polder green is the primary, field
+ * green the deeper shade, dike green the light accent, water for
+ * information, sand the warm accent, ink the text colour on light.
+ *
+ * Contrast (WCAG 2.2 AA), measured on --pl-bg / --pl-bg-muted / --pl-hover
+ * of the same theme:
+ *   - text tokens (--pl-fg, --pl-fg-muted, --pl-accent, --pl-success,
+ *     --pl-danger, --pl-accent-special-text, --pl-code-*) clear 4.5:1;
+ *   - text on a fill (--pl-on-accent, --pl-on-danger, --pl-on-success,
+ *     --pl-accent-special-on) clears 4.5:1 on that fill;
+ *   - graphic tokens (--pl-focus-ring, --pl-accent-special) clear 3:1.
+ *
+ * Operators can override the primary colour at runtime (public/branding.json,
+ * see BrandingService): it sets --pl-brand-accent-light/-dark and the
+ * matching --pl-brand-on-accent-light/-dark on <html>, which the accent
+ * tokens below prefer over their defaults.
+ */
+
+:root {
+  color-scheme: light;
+
+  /* Brand constants: the palette itself, the same in both themes. */
+  --pl-color-polder: #2e7d5b;
+  --pl-color-field: #215f45;
+  --pl-color-dike: #9ad3a9;
+  --pl-color-water: #bfe6f2;
+  --pl-color-sand: #f3e3b5;
+  --pl-color-ink: #1e3d31;
+
+  /* Surfaces and text: neutrals with a hint of green. Ink on them is
+     10.0-11.4:1; the muted text 5.6-6.4:1. */
+  --pl-bg: #fafbf8;
+  --pl-bg-muted: #f1f4ef;
+  --pl-hover: #e8ede6;
+  --pl-border: #d9e1d6;
+  --pl-fg: var(--pl-color-ink);
+  --pl-fg-muted: #4d6158;
+
+  /*
+   * Primary: links, citation markers, primary buttons. The polder green,
+   * deepened a little (#2a7354) so link text clears 4.5:1 on all three
+   * light surfaces (4.8-5.5:1; the brand hex is 4.2:1 on --pl-hover). White
+   * on it is 5.7:1.
+   */
+  --pl-accent: var(--pl-brand-accent-light, #2a7354);
+  --pl-on-accent: var(--pl-brand-on-accent-light, #ffffff);
+  /* Keyboard focus ring (global.css): the primary, 4.8-5.5:1 here. The
+     light dike green would be 1.6:1 on light surfaces, so it is the ring
+     colour of the dark theme only. */
+  --pl-focus-ring: var(--pl-accent);
+
+  /* Live status and "ok" (send button, admin dots, hints): field green,
+     6.4-7.3:1; white on it 7.6:1. */
+  --pl-accent-green: var(--pl-color-field);
+  --pl-success: var(--pl-accent-green);
+  --pl-on-success: #ffffff;
+
+  /* Errors and destructive actions (5.5-6.3:1; white on it 6.5:1). */
+  --pl-danger: #b3261e;
+  --pl-on-danger: #ffffff;
+
+  /* Information surfaces (citations, hints): a water tint; ink on it 10.4:1. */
+  --pl-info-bg: #e3f3f9;
+
+  /*
+   * Warm accent for calm warnings (offline banner, low-confidence badge,
+   * notices). The names are historic; the colour is sand-amber:
+   *   --pl-accent-special: fills, rules and dots; a graphic colour, never
+   *     text (3.2-3.7:1);
+   *   --pl-accent-special-text: amber text (5.5-6.3:1);
+   *   --pl-accent-special-on: text on an amber fill (4.9:1);
+   *   --pl-accent-special-bg: a sand tint behind a notice (ink 10.7:1,
+   *     amber text 5.9:1);
+   *   --pl-accent-special-border: a decorative hairline, never the only cue.
+   */
+  --pl-accent-special: #a87a12;
+  --pl-accent-special-text: #7a5810;
+  --pl-accent-special-on: #1a1307;
+  --pl-accent-special-bg: #fbf3dc;
+  --pl-accent-special-border: #ead7a0;
+
+  /* Syntax highlighting in code blocks (global.css), on --pl-bg-muted:
+     keyword 5.8:1, string 6.8:1, number 5.9:1; comments use --pl-fg-muted. */
+  --pl-code-keyword: #2f5f9e;
+  --pl-code-string: var(--pl-color-field);
+  --pl-code-number: #8a4f0a;
+
+  --pl-radius: 8px;
+  --pl-font-body: 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  /* Both families are self-hosted, see fonts.css. */
+  --pl-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  /* Deep field-green neutrals. Text 12.5-15.0:1, muted text 7.2-8.7:1. */
+  --pl-bg: #111a16;
+  --pl-bg-muted: #17221d;
+  --pl-hover: #1e2b25;
+  --pl-border: #2b3b33;
+  --pl-fg: #e6eee9;
+  --pl-fg-muted: #a8bab0;
+
+  /* Dike green on dark (8.6-10.4:1); fills carry ink (6.9:1). */
+  --pl-accent: var(--pl-brand-accent-dark, var(--pl-color-dike));
+  --pl-on-accent: var(--pl-brand-on-accent-dark, var(--pl-color-ink));
+  --pl-focus-ring: var(--pl-accent);
+
+  --pl-accent-green: var(--pl-color-dike);
+  --pl-success: var(--pl-accent-green);
+  --pl-on-success: var(--pl-color-ink);
+
+  --pl-danger: #f37168;
+  --pl-on-danger: #111a16;
+
+  --pl-info-bg: #1b2e33;
+
+  /* Light sand-amber on dark (8.5-10.3:1); fills carry dark text (10.3:1). */
+  --pl-accent-special: #e3c26b;
+  --pl-accent-special-text: #e3c26b;
+  --pl-accent-special-on: #111a16;
+  --pl-accent-special-bg: #29261a;
+  --pl-accent-special-border: #4a4426;
+
+  /* On --pl-bg-muted: keyword 12.3:1, string 9.6:1, number 12.8:1. */
+  --pl-code-keyword: var(--pl-color-water);
+  --pl-code-string: var(--pl-color-dike);
+  --pl-code-number: var(--pl-color-sand);
+}

@@ -1,0 +1,205 @@
+"""Recursive filesystem scanner for the configured source roots.
+
+Network-share friendly: the scan itself only stats files (os.scandir gives
+stat info for free); content hashing happens later and only for files whose
+size/mtime fast-path says they may have changed.
+
+Notes:
+- symlinks/junctions are not followed by default (loop prevention)
+- per-entry errors are logged and skipped; an unreachable ROOT raises, so a
+  temporarily unmounted share never mass-marks its files as missing
+"""
+
+import fnmatch
+import logging
+import os
+from pathlib import Path, PurePath
+
+from polder_agent_filesystem.config import SourceRootConfig, SourcesConfig
+from polder_agent_filesystem.storage.models import ScannedFile
+
+logger = logging.getLogger("filesystem.fetcher")
+
+
+class RootUnavailableError(RuntimeError):
+    """Raised when a configured (enabled) source root cannot be reached."""
+
+
+def _is_excluded(name: str, patterns: list[str]) -> bool:
+    return any(fnmatch.fnmatch(name, pat) for pat in patterns)
+
+
+def _creation_time(st: os.stat_result) -> float | None:
+    """Filesystem creation time: st_birthtime where available (Windows,
+    macOS, some BSDs); on Windows st_ctime is also creation time. POSIX
+    without birthtime -> None (st_ctime means inode-change there)."""
+    birth = getattr(st, "st_birthtime", None)
+    if birth:
+        return float(birth)
+    if os.name == "nt":
+        return float(st.st_ctime)
+    return None
+
+
+def scan_root(
+    root: SourceRootConfig,
+    sources: SourcesConfig,
+    allowed_extensions: set[str],
+    min_file_size_bytes: int = 0,
+    *,
+    include_globs: dict[str, list[str]] | None = None,
+    glob_hits: dict[str, int] | None = None,
+) -> list[ScannedFile]:
+    """Walk one source root and return all candidate files.
+
+    ``include_globs`` maps an extension to an allowlist of fnmatch patterns
+    against ``"<root_key>\\<relpath>"``. An extension absent from the mapping
+    (or mapped to an empty list) is unrestricted. Filtering happens here rather
+    than at parse time so a rejected file never becomes a database row, an
+    LLM classification call, or a chunk in a shard.
+    """
+    root_path = Path(root.path)
+    if not root_path.is_dir():
+        raise RootUnavailableError(f"Source root '{root.key}' is not reachable: {root.path}")
+
+    max_bytes = sources.max_file_size_mb * 1024 * 1024
+    root_str = str(root_path)
+    results: list[ScannedFile] = []
+    stack: list[str] = [root_str]
+    include_globs = include_globs or {}
+    skipped_by_glob: dict[str, int] = {}
+    kept_by_glob: dict[str, int] = {}
+    oversized = 0
+
+    while stack:
+        current = stack.pop()
+        try:
+            entries = os.scandir(current)
+        except OSError as e:
+            logger.warning("Cannot list %s: %s", current, e)
+            continue
+        with entries:
+            for entry in entries:
+                name = entry.name
+                if _is_excluded(name, sources.exclude_patterns):
+                    continue
+                # Per-root excludes match the root-relative path (fnmatch,
+                # case-insensitive on Windows); an excluded dir is pruned
+                # before descending, so its whole subtree is skipped.
+                if root.exclude and _is_excluded(
+                    os.path.relpath(entry.path, root_str), root.exclude
+                ):
+                    logger.info("[%s] excluded by root config: %s", root.key, entry.path)
+                    continue
+                try:
+                    if entry.is_dir(follow_symlinks=sources.follow_symlinks):
+                        stack.append(entry.path)
+                        continue
+                    if not entry.is_file(follow_symlinks=sources.follow_symlinks):
+                        continue
+                    ext = PurePath(name).suffix.lower().lstrip(".")
+                    if ext not in allowed_extensions:
+                        continue
+                    globs = include_globs.get(ext)
+                    if globs:
+                        probe = f"{root.key}\\{os.path.relpath(entry.path, root_str)}"
+                        matched = next((g for g in globs if _is_excluded(probe, [g])), None)
+                        if matched is None:
+                            skipped_by_glob[ext] = skipped_by_glob.get(ext, 0) + 1
+                            continue
+                        kept_by_glob[ext] = kept_by_glob.get(ext, 0) + 1
+                        if glob_hits is not None:
+                            glob_hits[matched] = glob_hits.get(matched, 0) + 1
+                    st = entry.stat(follow_symlinks=sources.follow_symlinks)
+                except OSError as e:
+                    logger.warning("Cannot stat %s: %s", entry.path, e)
+                    continue
+                if st.st_size < min_file_size_bytes:
+                    continue
+                # An oversized file is RETURNED, not dropped: the orchestrator
+                # gives it a row with status='oversized' so it stays visible
+                # and can be reconsidered later. Dropping it here would make it
+                # indistinguishable from a deleted file (it would go 'missing')
+                # and it would disappear from every count.
+                skip_reason = None
+                if st.st_size > max_bytes:
+                    skip_reason = (
+                        f"oversized: {st.st_size / 1024 / 1024:.1f} MB "
+                        f"> sources.max_file_size_mb="
+                        f"{sources.max_file_size_mb}"
+                    )
+                    oversized += 1
+                abspath = os.path.abspath(entry.path)
+                results.append(
+                    ScannedFile(
+                        root_key=root.key,
+                        abspath=abspath,
+                        relpath=os.path.relpath(abspath, str(root_path)),
+                        extension=ext,
+                        size_bytes=st.st_size,
+                        mtime=st.st_mtime,
+                        created=_creation_time(st),
+                        skip_reason=skip_reason,
+                    )
+                )
+    # One aggregate line per extension, never one per file: a nightly run over
+    # a few hundred filtered files would otherwise bury everything else.
+    for ext, n in sorted(skipped_by_glob.items()):
+        logger.info(
+            "[%s] %s: %d candidate(s) skipped by parsers.extensions.%s.include_globs, %d kept",
+            root.key,
+            ext,
+            n,
+            ext,
+            kept_by_glob.get(ext, 0),
+        )
+
+    if oversized:
+        logger.info(
+            "[%s] %d file(s) over sources.max_file_size_mb=%d, "
+            "kept as status='oversized' rather than dropped",
+            root.key,
+            oversized,
+            sources.max_file_size_mb,
+        )
+    logger.info("[%s] scanned %d candidate files under %s", root.key, len(results), root.path)
+    return results
+
+
+def scan_all_roots(
+    sources: SourcesConfig,
+    allowed_extensions: set[str],
+    min_file_size_bytes: int = 0,
+    *,
+    include_globs: dict[str, list[str]] | None = None,
+) -> dict[str, list[ScannedFile]]:
+    """Scan every enabled root. Returns {root_key: [ScannedFile, ...]}."""
+    out: dict[str, list[ScannedFile]] = {}
+    glob_hits: dict[str, int] = {}
+    for root in sources.roots:
+        if not root.enabled:
+            logger.info("[%s] disabled, skipped", root.key)
+            continue
+        out[root.key] = scan_root(
+            root,
+            sources,
+            allowed_extensions,
+            min_file_size_bytes,
+            include_globs=include_globs,
+            glob_hits=glob_hits,
+        )
+
+    # A glob that matches nothing is almost always a renamed or moved folder.
+    # Silence there would mean a whole category quietly stops being indexed,
+    # which is the known cost of an allowlist, so say it out loud.
+    for ext, globs in (include_globs or {}).items():
+        for g in globs:
+            if not glob_hits.get(g):
+                logger.warning(
+                    "include_glob matched no files: "
+                    "parsers.extensions.%s.include_globs[%r]; "
+                    "renamed or moved folder?",
+                    ext,
+                    g,
+                )
+    return out

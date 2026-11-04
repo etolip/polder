@@ -1,0 +1,25 @@
+# Agent manifest (draft). The schema follows the agent contract draft in
+# docs/architecture/overview.md and may change before v0.1.
+id: jira
+version: 0.1.0a1
+display_name: Jira issues
+description: >-
+  Indexes Jira Server system XML backups (issues, comments, attachments with OCR, links,
+  and status transitions) into one vector shard per project and answers search and ask
+  requests over HTTP.
+capabilities: [search, ask, ingest, media]
+shard_unit: project
+# Default of server.port in config.example.yaml; the server binds to loopback only.
+port: 9999
+# Served by server/app.py. The other endpoints are still unversioned (/search, /ask,
+# /media/{media_id}) until the v1 HTTP contract lands.
+health: /healthz
+entrypoints:
+  server: polder_agent_jira.cli.run_server:main
+  ingest: polder_agent_jira.cli.run_pipeline:main
+  rebuild_index: polder_agent_jira.cli.rebuild_index:main
+# No JSON schema yet: the example is the reference configuration. Load order: --config,
+# POLDER_JIRA_CONFIG, agents/jira/config.yaml, then this example.
+config_example: config.example.yaml
+config_env: POLDER_JIRA_CONFIG
+languages: [en, nl]

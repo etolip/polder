@@ -1,0 +1,446 @@
+"""Pipeline orchestrator: scan -> partition -> parse -> classify -> store.
+
+Partition discipline: every scanned file lands in exactly one bucket (new /
+changed / resume / skipped) and database rows that were not seen in the scan
+become missing. Version columns are only advanced AFTER the corresponding step
+succeeded, so a mid-run crash auto-resumes on the next run.
+
+Embedding never runs here: the index rebuild (``cli/rebuild_index.py``) is
+spawned as a subprocess by the caller (the pipeline command, the scheduler, or
+the /api/rebuild-index endpoint).
+"""
+
+import logging
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from dataclasses import dataclass, field
+from functools import partial
+from pathlib import Path
+
+from polder_agent_filesystem.classifier.domain_classifier import DomainClassifier
+from polder_agent_filesystem.config import MediaConfig, ParsersConfig, Settings
+from polder_agent_filesystem.fetcher.filesystem_fetcher import scan_all_roots
+from polder_agent_filesystem.logging_config import init_worker_logging, start_worker_log_listener
+from polder_agent_filesystem.pipeline.versioning import (
+    CLASSIFICATION_VERSION,
+    is_from_newer_version,
+    needs_reclassify,
+    needs_reparse,
+    parser_version_for,
+)
+from polder_agent_filesystem.processor.parser_registry import (
+    EmptyContentError,
+    OversizedError,
+    ParseError,
+    extract_document,
+)
+from polder_agent_filesystem.storage.database import Database, compute_file_hash
+from polder_agent_filesystem.storage.models import MediaCounters, PipelineRunResult, ScannedFile
+
+logger = logging.getLogger("filesystem.pipeline")
+
+
+@dataclass
+class _WorkItem:
+    """One file that needs (re)processing this run."""
+
+    scanned: ScannedFile
+    file_id: int | None = None  # None until inserted
+    reason: str = "new"  # new | changed | resume_parse | resume_classify
+    content_hash: str = ""
+    needs_parse: bool = True
+    needs_classify: bool = True
+    full_text: str | None = None
+
+
+@dataclass
+class PartitionResult:
+    work: list[_WorkItem] = field(default_factory=list)
+    skipped: int = 0
+    scanned: int = 0
+
+
+def _parse_worker(
+    task: tuple[str, str, str],
+    parsers: ParsersConfig,
+    media_cfg: MediaConfig | None = None,
+) -> tuple[str | None, str | None, str | None, str, list[dict], MediaCounters]:
+    """Hash + parse one file in a worker process; no database access here.
+
+    Module-level (not a method) so it pickles for ProcessPoolExecutor;
+    processes rather than threads because PyMuPDF is not thread-safe and
+    OCR is CPU-bound. Returns (content_hash, full_text, error_tag, message,
+    media, media_counters) with error_tag in {None, "hash_error", "empty",
+    "oversized", "parse_error"}.
+
+    The worker writes harvested image BYTES itself (the MediaStore is
+    content-addressed and idempotent, so concurrent workers cannot collide)
+    and returns only the row-shaped metadata: the single DB connection lives
+    in the main process, which does the media/media_refs upsert.
+
+    The counters ride back on that same path rather than being written
+    from the worker: a worker has no database and no shared state, and a log
+    line per image would drown the run. They are created HERE, before parsing,
+    so a document that harvests images and then fails to yield text still
+    reports what its harvest did.
+    """
+    abspath, extension, existing_hash = task
+    counters = MediaCounters()
+    try:
+        content_hash = existing_hash or compute_file_hash(abspath)
+    except OSError as e:
+        return None, None, "hash_error", str(e), [], counters
+    try:
+        parsed = extract_document(abspath, extension, parsers, media_cfg, counters)
+    except OversizedError as e:
+        return content_hash, None, "oversized", str(e), [], counters
+    except EmptyContentError as e:
+        return content_hash, None, "empty", str(e), [], counters
+    except ParseError as e:
+        return content_hash, None, "parse_error", str(e), [], counters
+    except Exception as e:  # unexpected/unpicklable: never abort the phase
+        return content_hash, None, "parse_error", f"{type(e).__name__}: {e}", [], counters
+    return content_hash, parsed.text, None, "", parsed.media, counters
+
+
+class PipelineOrchestrator:
+    """Coordinates one full pipeline run."""
+
+    def __init__(self, settings: Settings, db: Database, classifier=None):
+        self.settings = settings
+        self.db = db
+        self._classifier = classifier
+
+    def _get_classifier(self) -> DomainClassifier:
+        if self._classifier is None:
+            self._classifier = DomainClassifier(self.settings, self.db)
+        return self._classifier
+
+    # --- Partition ------------------------------------------------------------
+
+    def partition(self, dry_run: bool = False) -> tuple[PartitionResult, PipelineRunResult]:
+        """Scan all roots and decide per file: new/changed/resume/skip.
+
+        With dry_run=True this is READ-ONLY: no row is inserted, updated or
+        marked missing. Counts are still exact.
+        """
+        result = PipelineRunResult()
+        allowed = set(self.settings.parsers.enabled_extensions())
+        include_globs = {
+            ext: cfg.include_globs
+            for ext, cfg in self.settings.parsers.extensions.items()
+            if cfg.enabled and cfg.include_globs
+        }
+        scans = scan_all_roots(
+            self.settings.sources,
+            allowed,
+            self.settings.parsers.min_file_size_bytes,
+            include_globs=include_globs,
+        )
+
+        db_index = self.db.get_files_index()
+        part = PartitionResult()
+
+        for root_key, files in scans.items():
+            seen: set[str] = set()
+            for sf in files:
+                part.scanned += 1
+                seen.add(sf.abspath)
+                row = db_index.get(sf.abspath)
+
+                # Present and healthy, but deliberately not parsed (too big).
+                # It gets its own row and status so it stays queryable and the
+                # cap can be revisited later; it is in `seen`, so it is never
+                # confused with a deleted file.
+                if sf.skip_reason:
+                    result.files_oversized += 1
+                    if not dry_run:
+                        if row is None:
+                            self.db.insert_file(sf, "", status="oversized")
+                        elif row["status"] != "oversized":
+                            self.db.mark_oversized(row["id"], sf.skip_reason, sf)
+                            # It had text in a shard; that shard is stale now.
+                            if row.get("domain") and row["domain"] not in result.domains_touched:
+                                result.domains_touched.append(row["domain"])
+                    continue
+
+                if row is None:
+                    # Hash is computed lazily at insert time, which keeps the
+                    # partition (and --dry-run) cheap on network shares.
+                    part.work.append(_WorkItem(scanned=sf, reason="new"))
+                    continue
+
+                # Backfill creation date for rows from pre-migration runs
+                if row.get("file_created") is None and sf.created and not dry_run:
+                    self.db.set_file_created(row["id"], sf.created)
+
+                # Fast path: size+mtime unchanged -> content unchanged
+                content_changed = False
+                if sf.size_bytes != row["size_bytes"] or sf.mtime != row["mtime"]:
+                    new_hash = compute_file_hash(sf.abspath)
+                    if new_hash != row["content_hash"]:
+                        content_changed = True
+                    elif not dry_run:
+                        self.db.touch_file(row["id"], sf.mtime)
+
+                if content_changed:
+                    part.work.append(
+                        _WorkItem(
+                            scanned=sf,
+                            file_id=row["id"],
+                            reason="changed",
+                            content_hash=new_hash,
+                        )
+                    )
+                    continue
+
+                if is_from_newer_version(
+                    row["parser_version"], sf.extension, row["classification_version"]
+                ):
+                    logger.warning(
+                        "Skipping %s: stored versions newer than code "
+                        "(downgrade/rolled-back deploy?)",
+                        sf.abspath,
+                    )
+                    part.skipped += 1
+                    continue
+
+                if needs_reparse(row["parser_version"], sf.extension):
+                    part.work.append(
+                        _WorkItem(
+                            scanned=sf,
+                            file_id=row["id"],
+                            reason="resume_parse",
+                            content_hash=row["content_hash"] or "",
+                        )
+                    )
+                elif needs_reclassify(row["classification_version"]):
+                    part.work.append(
+                        _WorkItem(
+                            scanned=sf,
+                            file_id=row["id"],
+                            reason="resume_classify",
+                            content_hash=row["content_hash"] or "",
+                            needs_parse=False,
+                        )
+                    )
+                else:
+                    part.skipped += 1
+
+            missing_count = sum(
+                1
+                for p, r in db_index.items()
+                if r["root_key"] == root_key
+                and p not in seen
+                and r["status"] in ("active", "error", "oversized")
+            )
+            result.files_missing += missing_count
+            if not dry_run:
+                # mark_missing WRITES. It used to run here unconditionally, so
+                # --dry-run silently mutated the database it claimed only to
+                # inspect, and a second dry-run reported different counts than
+                # the first.
+                for d in self.db.mark_missing(root_key, seen):
+                    if d not in result.domains_touched:
+                        result.domains_touched.append(d)
+            else:
+                for p, r in db_index.items():
+                    if (
+                        r["root_key"] == root_key
+                        and p not in seen
+                        and r["status"] in ("active", "error", "oversized")
+                        and r.get("domain")
+                        and r["domain"] not in result.domains_touched
+                    ):
+                        result.domains_touched.append(r["domain"])
+
+        result.files_scanned = part.scanned
+        result.files_skipped = part.skipped
+        result.files_new = sum(1 for w in part.work if w.reason == "new")
+        result.files_changed = sum(1 for w in part.work if w.reason == "changed")
+        result.files_resumed = sum(
+            1 for w in part.work if w.reason in ("resume_parse", "resume_classify")
+        )
+        return part, result
+
+    # --- Run ---------------------------------------------------------------------
+
+    def run(self, dry_run: bool = False) -> PipelineRunResult:
+        # A dry-run writes NOTHING, run administration included: the
+        # database may well be opened read-only, and a report that mutates the
+        # thing it reports on is not a report. Cost: a dry-run does not prove
+        # that the database is writable.
+        run_id = None if dry_run else self.db.start_run()
+        keep = self.settings.storage.keep_previous_generations
+        try:
+            part, result = self.partition(dry_run=dry_run)
+        except Exception as e:
+            logger.error("Scan failed: %s", e, exc_info=True)
+            failed = PipelineRunResult(status="failed", error_message=str(e))
+            if run_id is not None:
+                self.db.finish_run(run_id, failed)
+            return failed
+
+        logger.info(result.partition_line())
+
+        if dry_run:
+            result.status = "dry-run"
+            return result
+
+        # Parse phase: hashing is network-I/O bound and the OCR fallback is
+        # CPU-bound, so files go through a worker pool (processes, not
+        # threads: PyMuPDF is not thread-safe). Workers never touch the database;
+        # all writes happen on the main thread, in submission order, so the
+        # resume discipline is identical to the old sequential loop.
+        for item in part.work:
+            if item.needs_parse or item.file_id is None:
+                continue
+            item.full_text = self.db.get_full_text(item.file_id)
+            if not item.full_text:
+                # Text missing despite resume_classify: degrade to a full parse.
+                item.needs_parse = True
+
+        to_parse = [w for w in part.work if w.needs_parse]
+        total_parse = len(to_parse)
+        max_workers = max(1, self.settings.parsers.max_concurrent_parse)
+        logger.info(
+            "Parse phase: %d files to hash/parse (concurrency %d)", total_parse, max_workers
+        )
+        worker = partial(
+            _parse_worker, parsers=self.settings.parsers, media_cfg=self.settings.media
+        )
+        tasks = [(w.scanned.abspath, w.scanned.extension, w.content_hash) for w in to_parse]
+
+        def _consume(results) -> None:
+            for i, (item, res) in enumerate(zip(to_parse, results, strict=True), start=1):
+                content_hash, text, tag, msg, media, media_stats = res
+                # Merge before any `continue`: a file that failed to yield text
+                # may still have harvested (or dropped) images.
+                result.media.merge(media_stats)
+                if i % 50 == 0 or i == total_parse:
+                    logger.info("Parse: %d/%d (failed: %d)", i, total_parse, result.files_failed)
+                sf = item.scanned
+                if tag == "hash_error":
+                    logger.warning("Cannot hash %s: %s", sf.relpath, msg)
+                    result.files_failed += 1
+                    continue
+                item.content_hash = content_hash
+                if item.file_id is None:
+                    item.file_id = self.db.insert_file(sf, content_hash)
+                if tag == "oversized":
+                    # Not a failure: the file is fine, we chose not to read it.
+                    # Its own status keeps it queryable instead of hiding among
+                    # genuine parse errors.
+                    logger.info("Parse skipped [%s]: %s", sf.relpath, msg)
+                    self.db.mark_oversized(item.file_id, msg)
+                    result.files_oversized += 1
+                    continue
+                if tag == "empty":
+                    # Expected outcome for scans/blank documents, not a real
+                    # failure, so keep it out of WARNING-level noise.
+                    logger.info("Parse skipped [%s]: %s", sf.relpath, msg)
+                    self.db.mark_error(item.file_id, msg)
+                    result.files_failed += 1
+                    continue
+                if tag == "parse_error":
+                    logger.warning("Parse failed [%s]: %s", sf.relpath, msg)
+                    self.db.mark_error(item.file_id, msg)
+                    result.files_failed += 1
+                    continue
+                if item.reason in ("changed", "resume_parse"):
+                    self.db.archive_generation(item.file_id, keep=keep)
+                self.db.update_after_parse(
+                    item.file_id,
+                    text,
+                    parser_version_for(sf.extension),
+                    sf.size_bytes,
+                    sf.mtime,
+                    item.content_hash,
+                )
+                # Refs are rewritten on every successful parse (also with an
+                # empty list), so a document that lost its screenshots stops
+                # claiming them the moment its text no longer marks them.
+                self.db.upsert_media_for_file(sf.abspath, media)
+                item.full_text = text
+
+        if max_workers > 1 and total_parse > 1:
+            # Workers ship their log records back over a queue; the listener
+            # replays them through the main-process handlers (file + console).
+            manager, log_queue, listener = start_worker_log_listener()
+            try:
+                with ProcessPoolExecutor(
+                    max_workers=max_workers,
+                    initializer=init_worker_logging,
+                    initargs=(log_queue, self.settings.logging.level),
+                ) as parse_pool:
+                    _consume(parse_pool.map(worker, tasks, chunksize=4))
+            finally:
+                listener.stop()
+                manager.shutdown()
+        else:
+            _consume(map(worker, tasks))
+
+        # Classify phase (parallel: LLM-bound, Ollama handles concurrency)
+        to_classify = [w for w in part.work if w.full_text]
+        if to_classify:
+            classifier = self._get_classifier()
+            max_workers = max(1, self.settings.classifier.max_concurrent_classify)
+            total_cls = len(to_classify)
+            logger.info("Classify phase: %d files (concurrency %d)", total_cls, max_workers)
+            method_counts: dict[str, int] = {}
+
+            def _classify(item: _WorkItem):
+                sf = item.scanned
+                # Set by the parse phase or the resume path for every item here.
+                assert item.file_id is not None
+                assert item.full_text is not None
+                return item, classifier.classify_file(
+                    item.file_id,
+                    sf.relpath,
+                    Path(sf.abspath).name,
+                    item.full_text,
+                )
+
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                for i, (item, cls_result) in enumerate(pool.map(_classify, to_classify), start=1):
+                    if item.reason == "resume_classify":
+                        self.db.archive_generation(item.file_id, keep=keep)
+                    self.db.update_after_classify(item.file_id, cls_result, CLASSIFICATION_VERSION)
+                    if cls_result.domain not in result.domains_touched:
+                        result.domains_touched.append(cls_result.domain)
+                    key = "cached" if cls_result.cached else cls_result.method
+                    method_counts[key] = method_counts.get(key, 0) + 1
+                    # confidence is float | None: the model does not always
+                    # fill the field in usably, and "%.2f" on None would make
+                    # logging drop the whole line with a TypeError.
+                    conf = (
+                        "n/a" if cls_result.confidence is None else f"{cls_result.confidence:.2f}"
+                    )
+                    logger.info(
+                        "Classify %d/%d [%s] %s -> %s (%s)",
+                        i,
+                        total_cls,
+                        key,
+                        item.scanned.relpath,
+                        cls_result.domain,
+                        conf,
+                    )
+                    if i % 50 == 0 or i == total_cls:
+                        logger.info("Classify: %d/%d %s", i, total_cls, method_counts)
+
+            # How much repairing _resolve_key had to do on the keys this model
+            # emitted. A quality signal that needs no gold labels; see log_resolve_stats().
+            classifier.log_resolve_stats()
+
+        result.status = "done"
+        assert run_id is not None  # only a dry-run has no run row, and it returned above
+        self.db.finish_run(run_id, result)
+        # One media line per run, always, also when it is all zeroes:
+        # "0 harvested" after a run that parsed hundreds of PDFs is exactly the
+        # signal that goes unnoticed without it.
+        logger.info(result.media.summary_line())
+        logger.info(
+            "Pipeline done: %s | domains touched: %s",
+            result.partition_line(),
+            result.domains_touched,
+        )
+        return result

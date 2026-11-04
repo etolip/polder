@@ -7,12 +7,69 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.0-alpha.1] - 2026-11-04
+
+First pre-release. All v0.1 components are in place and the quickstart was verified end to
+end on macOS (Apple Silicon) with the `cpu-16gb` profile. Not yet done for v0.1.0: the agent
+contract and registry, generic OpenID Connect, document-level access control, guardrails, tracing,
+and evaluation sets per agent (see the roadmap).
+
 ### Added
 
 - Repository skeleton: Apache-2.0 license, governance and contribution guides, Gitflow branch model.
-- `polder-sdk` Python package with strict `${VAR}` environment reference resolution.
-- `@polder-ai/shared-types` TypeScript package with the draft v1 search hit contract.
 - Public-hygiene check that blocks private IP addresses, non-example email addresses, and Windows
   drive paths from being committed.
 - GitHub Actions workflows for CI (Python, TypeScript, docs, hygiene) and security scanning.
-- Documentation site (MkDocs Material) with the architecture overview and initial ADRs.
+- Documentation site (MkDocs Material) with the architecture overview, operations guides, and ADRs.
+- Polder brand: logo, favicon, palette, and usage guide.
+- `polder-sdk`: strict `${VAR}` environment references, system profile overlays, device
+  detection, OpenAI-compatible inference and embedding clients (optional model name), VLM OCR
+  with a configurable description language, chunking, document context, retrieval boosts,
+  language detection, shard metadata and incremental shard reuse, media store,
+  decompression-bomb guard, `locale` message catalogs, `platform_config` for the shared
+  `polder.yaml`, and `net.require_loopback`.
+- `polder-agent-filesystem`: file-share agent (PDF, Office, HTML, text, structured files, images
+  with OCR) with domain sharding, secret redaction, scheduled ingestion, and search/ask endpoints.
+  PyMuPDF is an opt-in extra (`pdf-fallback-agpl`) because of its AGPL license.
+- `polder-agent-confluence`: wiki-export agent (Confluence XML/ZIP, PDF spaces, loose files, optional
+  REST sync) with per-space shards, media, and OCR.
+- `polder-agent-jira`: issue-tracker backup agent (Jira XML) with per-project shards, attachments,
+  and OCR.
+- `polder-fusion`, `polder-rerank`, `polder-document-tools`: platform services for grounded answer
+  fusion with citation validation, cross-encoder reranking, and on-demand document tools (first tool:
+  country of origin and dispatch from PDFs). Configuration lives in the root `polder.example.yaml`.
+- `@polder-ai/api`: NestJS API gateway with streaming chat, persisted threads, role-based access to
+  sources with audit log, OIDC sign-in through a BFF session, an anonymous single-user mode on
+  loopback, and stable error and answer codes.
+- `@polder-ai/web`: Angular web app for chat and administration, in English and Dutch, with light
+  and dark themes and operator branding through `public/branding.json`.
+- `@polder-ai/shared-types`: API contracts and the draft agent HTTP contract.
+- Operator tooling: `tools/setup.py` bootstrap (uv, pnpm, llama.cpp, models per profile),
+  `setup-llama.py` with SHA256-pinned llama.cpp release downloads (no vendored binaries),
+  `download-models.py` with a license per model and opt-in for restricted licenses, and the
+  `run-all.py` process supervisor with a single service-type table.
+- System profiles `cpu-16gb`, `strix-halo-128gb`, and `apple-silicon-36gb`, plus a
+  `profiles/community/` convention; every committed profile is validated in CI.
+- Maintenance tools (config snapshots, embedding parity, DB checkpoints, media pruning and stats,
+  media evals, pipeline runner) that discover agents from their `agent.yaml`.
+- Deploy templates: a hardened systemd unit for the inference tiers and Windows scheduled-task
+  scripts.
+- Paragraph packing (`embeddings.chunk_pack_chars`, on in the example configs): short paragraphs
+  such as checklist lines are merged into one chunk, so a procedure is retrieved as a whole.
+- `links.path_map` in the file-share agent: show users the share path instead of the server's
+  directory layout.
+
+### Security
+
+- Fusion escapes retrieved snippets, the user question, and the previous answer before they reach
+  the prompt, so none of them can close its prompt envelope.
+- Internal services refuse to start on a non-loopback host.
+- The agents' status pages escape every interpolated value, and jira search runs off the event
+  loop.
+- The file-share agent's admin endpoints (`/api/run`, `/api/rebuild-index`) are disabled when no
+  API key is configured.
+- The API checks the id_token nonce, requires a session secret of at least 32 characters, and
+  allows anonymous mode only on loopback.
+
+[Unreleased]: https://github.com/polder-ai/polder/compare/v0.1.0-alpha.1...develop
+[0.1.0-alpha.1]: https://github.com/polder-ai/polder/releases/tag/v0.1.0-alpha.1

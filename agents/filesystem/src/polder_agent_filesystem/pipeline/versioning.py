@@ -1,0 +1,217 @@
+"""Pipeline versioning for the filesystem agent.
+
+Three independent version axes drive selective reprocessing:
+
+- ``PARSER_VERSIONS[ext]``: bump when the parser for that extension changes
+  how ``full_text`` comes out. Triggers re-parse + re-classify + re-embed for
+  files with that extension only.
+- ``CLASSIFICATION_VERSION``: bump when the domain taxonomy, the prompt, or the
+  classifier model changes the domain outcome. Triggers re-classify only
+  (``full_text`` is reused, parsing is skipped).
+- ``EMBEDDING_VERSION`` lives in ``rag/versioning.py`` (same pattern).
+
+Do NOT bump for: server/UI changes, logging, scheduler tweaks, retry tuning,
+refactors that leave output identical, or test-only changes.
+
+Every bump MUST add a dated entry to the matching ``*_HISTORY`` dict. The
+entries up to the public release are condensed from the agent's pre-release
+history; the version numbers are kept so existing databases stay comparable.
+"""
+
+# Shared history text: one change bumped every pre-existing extension at once,
+# because redaction hooks the extract_text choke point that all of them pass
+# through. Bumping only the extensions where a credential was *found* would
+# reason from file names to a conclusion about content, and would make the
+# corpus-wide claim silently untrue.
+_REDACTION_BUMP = (
+    "2026-07-15 — secret redaction at the extract_text choke point "
+    "(processor/redaction.py): machine-shaped secrets (PEM blocks, JWTs, "
+    "connection strings, labeled key/value pairs including prose separators) "
+    "are replaced with ****** in full_text. Known limits, pinned as tests in "
+    "tests/test_redaction.py: a password in prose far from its label, and a "
+    "spreadsheet column whose header sits on another row, are NOT caught; those "
+    "rely on sources.exclude_patterns instead."
+)
+
+# Shared history text: one change altered full_text for the three OOXML/PDF
+# parsers at once. .doc/.xls were not bumped at the time because their output
+# stayed byte-identical; see _LEGACY_MEDIA_BUMP below.
+_MEDIA_HARVEST_BUMP = (
+    "2026-08-11 — embedded image harvesting. Raster images inside the document "
+    "are always harvested (previously only OCR'd in the zero-text fallback): the "
+    "bytes go to the content-addressed media store (media.dir) and full_text "
+    "gains an image marker with the first OCR characters at the position of the "
+    "image, appended to that page's block for PDFs and as trailing blocks for "
+    "docx/xlsx. The embedder sees the OCR content in place, and index_manager "
+    "maps the markers to per-chunk images[] metadata so a client can show the "
+    "screenshots that belong to a citation. Harvest filters live in the media: "
+    "configuration section."
+)
+
+# Shared history text: everything that moved full_text for this agent in that
+# round landed in ONE bump on purpose, because every bump costs a re-ingest.
+_RELEVANCE_CAP_BUMP = (
+    "2026-08-12 — relevance-based image selection and a page-render fallback. "
+    "The harvest cap no longer keeps the first N images in document order: every "
+    "image that passes the filters becomes a candidate, and the cap keeps images "
+    "WITH OCR text before images without, then by area descending, spread over "
+    "at most ceil(cap / pages_with_images) per page (relaxed when that would "
+    "leave the cap unfilled). The cap is per extension: media.max_per_doc, with "
+    "media.max_per_doc_pdf overriding it for PDFs. Markers stay in DOCUMENT "
+    "order in full_text; only the choice of surviving images is ranked, and PDF "
+    "image names are numbered over the selected set. A PDF page with neither a "
+    "text layer nor an extractable image (CCITT/JBIG2 scans that "
+    "page.get_images() never surfaces) is rendered whole (grayscale, "
+    "parsers.ocr.dpi, at most 4000 px on the longest side) and harvested as a "
+    "page image under the same filters and cap. Switchable through "
+    "media.page_render_fallback."
+)
+
+# Shared history text: .doc/.xls gain images for the FIRST time. Their v2
+# output carried no markers at all, so every one of them re-parses.
+_LEGACY_MEDIA_BUMP = (
+    "2026-08-12 — image harvesting for legacy .doc/.xls: parse_legacy_office "
+    "routes the media config into the .docx/.xlsx that LibreOffice produces, so "
+    "these files gain image markers and media store entries, with the same "
+    "selection as their OOXML equivalents (see the pdf/docx/xlsx v4 entry)."
+)
+
+# Version per file extension: bump the single extension whose parser changed.
+PARSER_VERSIONS: dict[str, int] = {
+    "pdf": 4,
+    "docx": 4,
+    "xlsx": 4,
+    "doc": 3,
+    "xls": 3,
+    "json": 1,
+    "xml": 1,
+    "xsl": 1,
+    "xslt": 1,
+    "html": 1,
+    "htm": 1,
+}
+
+PARSER_VERSION_HISTORY: dict[str, dict[int, str]] = {
+    "pdf": {
+        1: "2026-07-08 — initial pypdf extractor (page-prefixed text)",
+        2: _REDACTION_BUMP,
+        3: _MEDIA_HARVEST_BUMP,
+        4: _RELEVANCE_CAP_BUMP,
+    },
+    "docx": {
+        1: "2026-07-08 — initial python-docx extractor (paragraphs + tables)",
+        2: _REDACTION_BUMP,
+        3: _MEDIA_HARVEST_BUMP,
+        4: _RELEVANCE_CAP_BUMP,
+    },
+    "xlsx": {
+        1: "2026-07-08 — initial openpyxl extractor (read-only, per-sheet rows)",
+        2: _REDACTION_BUMP,
+        3: _MEDIA_HARVEST_BUMP,
+        4: _RELEVANCE_CAP_BUMP,
+    },
+    "doc": {
+        1: "2026-07-08 — initial LibreOffice headless pre-conversion (optional)",
+        2: _REDACTION_BUMP,
+        3: _LEGACY_MEDIA_BUMP,
+    },
+    "xls": {
+        1: "2026-07-08 — initial LibreOffice headless pre-conversion (optional)",
+        2: _REDACTION_BUMP,
+        3: _LEGACY_MEDIA_BUMP,
+    },
+    "json": {
+        1: "2026-07-15 — initial structure-aware flattener (structured.py): shape "
+        "detection for Node-RED flows and OpenAPI/Swagger, generic leaf-path "
+        "fallback, JSONL fallback, blocks packed under block_max_chars"
+    },
+    "xml": {
+        1: "2026-07-15 — initial structure-aware flattener via defusedxml (XML "
+        "normalized to the same node model as JSON: @attributes, #text, repeated "
+        "siblings as lists); refuses remote-desktop connection-manager credential stores"
+    },
+    "xsl": {1: "2026-07-15 — same parser as xml (XSL is XML)"},
+    "xslt": {1: "2026-07-15 — same parser as xml (XSLT is XML)"},
+    "html": {
+        1: "2026-07-15 — initial BeautifulSoup text extractor (script/style "
+        "stripped, headings kept as [h1..h4] section markers)"
+    },
+    "htm": {1: "2026-07-15 — same parser as html"},
+}
+
+# Bump when the domain taxonomy, the prompt, or the classifier model changes the outcome.
+CLASSIFICATION_VERSION: int = 11
+
+CLASSIFICATION_VERSION_HISTORY: dict[int, str] = {
+    1: "2026-07-08 — initial domain taxonomy with a keyword pre-pass and Ollama "
+    "JSON classification",
+    2: "2026-07-09 — taxonomy extended from recurring potential-domain suggestions",
+    3: "2026-07-10 — taxonomy extended from recurring potential-domain suggestions",
+    4: "2026-07-10 — taxonomy extended (suggestions consolidated into domains with "
+    "substring-safe, anchored keywords and path hints); the suggested_new_domain "
+    "example in the prompt no longer names existing keys",
+    5: "2026-07-14 — taxonomy extended; taxonomy moved from the main configuration "
+    "to a separate file (domains.known_file, a content-identical move); path hints "
+    "anchored so a domain folder also matches as the FIRST path segment",
+    6: "2026-07-14 — taxonomy extended and keywords refined from the potential-domains backlog",
+    7: "2026-07-15 — taxonomy extended; segment-anchored path hints so a specific "
+    "sub-folder hint takes precedence over a broader folder hint (path hints also "
+    "match file names, so bare terms are avoided)",
+    8: "2026-07-21 — LLM key canonicalization: emitted keys resolve through "
+    "punctuation-insensitive normalization plus a conservative fuzzy match "
+    "(>= 6 chars, ratio >= 0.9), and a 'suggested new domain' that resolves to an "
+    "existing key is adopted instead of logged when the domain field is unusable "
+    "or the fallback. The review CSV header is rewritten when the file exists but "
+    "is empty (a cleared 0-byte CSV silently broke DictReader dedup)",
+    9: "2026-07-21 — sub-folder path-hint precedence extended to resolve a "
+    "structural tie between two folder hints",
+    10: "2026-08-25 — classifier.structured_output: `domain` is pinned to the "
+    "taxonomy enum through an Ollama JSON schema instead of free-form "
+    'format="json" with fuzzy repair afterwards. In the same bump, because it '
+    "shares the re-classification: classifier.num_ctx is sent explicitly, and "
+    "_compute_input_hash includes the format, so toggling the flag no longer "
+    "yields a silent cache hit. suggested_new_domain stays deliberately "
+    "unconstrained, otherwise the taxonomy could never grow",
+    11: "2026-08-26 — follow-up to the v10 enum, which moved the noise to the two "
+    "fields that stayed free (Ollama enforces only the TYPE of a field under "
+    "structured output, never a numeric range). (a) confidence: _parse_confidence "
+    "accepts only a finite value in (0, 1] and returns None otherwise; the "
+    "confidence gate only applies to a filled-in value, and "
+    "ClassificationResult.confidence became float | None. (b) "
+    "_is_plausible_domain_key keeps prompt placeholders, field names, JSON "
+    "fragments, and file-name pieces out of the potential-domains backlog. (c) a "
+    "suggestion that is already a KEYWORD of an existing domain adopts that "
+    "domain instead of filling the backlog",
+}
+
+
+def parser_version_for(extension: str) -> int:
+    """Current parser version for an extension (0 when unknown)."""
+    return PARSER_VERSIONS.get(extension.lower().lstrip("."), 0)
+
+
+def needs_reparse(stored_version: int | None, extension: str) -> bool:
+    """True when the stored parser version is missing or older than current."""
+    if stored_version is None:
+        return True
+    return stored_version < parser_version_for(extension)
+
+
+def needs_reclassify(stored_version: int | None) -> bool:
+    """True when the stored classification version is missing or older."""
+    if stored_version is None:
+        return True
+    return stored_version < CLASSIFICATION_VERSION
+
+
+def is_from_newer_version(
+    stored_parser: int | None, extension: str, stored_classification: int | None
+) -> bool:
+    """True when stored versions exceed the current code versions.
+
+    Signals a downgrade / rolled-back deploy; such files are skipped with a
+    warning rather than silently reprocessed with older logic.
+    """
+    if stored_parser is not None and stored_parser > parser_version_for(extension):
+        return True
+    return stored_classification is not None and stored_classification > CLASSIFICATION_VERSION

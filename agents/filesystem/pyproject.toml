@@ -1,0 +1,60 @@
+[project]
+name = "polder-agent-filesystem"
+version = "0.1.0a1"
+description = "Polder agent that indexes file shares (PDF, Office, HTML, text, images) for retrieval."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+authors = [{ name = "The Polder Authors" }]
+classifiers = [
+  "Development Status :: 2 - Pre-Alpha",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+  "polder-sdk[media]",
+  "apscheduler>=3.10,<4.0",
+  "beautifulsoup4>=4.12",
+  "cryptography>=42",
+  "defusedxml>=0.7",
+  "faiss-cpu>=1.8",
+  "fastapi>=0.115",
+  "httpx>=0.27",
+  "numpy>=1.26",
+  "openpyxl>=3.1",
+  "pydantic>=2.0",
+  "pypdf>=4.0",
+  "python-docx>=1.0",
+  "python-json-logger>=2.0",
+  "pyyaml>=6.0",
+  "tenacity>=8.0",
+  "tqdm>=4.66",
+  "uvicorn>=0.30",
+]
+
+[project.optional-dependencies]
+# In-process embeddings (otherwise the shared embedding server is used).
+local-embeddings = ["sentence-transformers>=3.0", "torch>=2.4"]
+# OCR for scanned PDFs and images (also needs the Tesseract binary).
+ocr = ["pytesseract>=0.3.13"]
+# Domain classifier through a local Ollama server.
+classifier = ["ollama>=0.3"]
+# Fallback PDF text extraction. PyMuPDF is AGPL-3.0 licensed: installing this extra makes
+# the combined work subject to the AGPL. It is never installed by default.
+pdf-fallback-agpl = ["pymupdf>=1.24"]
+
+[project.scripts]
+polder-filesystem-server = "polder_agent_filesystem.cli.run_server:main"
+polder-filesystem-pipeline = "polder_agent_filesystem.cli.run_pipeline:main"
+polder-filesystem-rebuild-index = "polder_agent_filesystem.cli.rebuild_index:main"
+polder-filesystem-purge-full-text = "polder_agent_filesystem.cli.purge_full_text:main"
+
+[project.urls]
+Homepage = "https://github.com/polder-ai/polder"
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/polder_agent_filesystem"]

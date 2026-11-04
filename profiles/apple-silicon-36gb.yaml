@@ -1,0 +1,66 @@
+# apple-silicon-36gb: an Apple Silicon laptop with 36 GB unified memory.
+#
+# Role: ingest. This machine builds indexes (agent pipelines and shard
+# rebuilds) and serves no questions. Copy the finished shards to the serving
+# machine.
+#
+# GPU work runs on Metal:
+#   * Embeddings run in-process through sentence-transformers on MPS
+#     (embeddings.device "auto" resolves to mps; the SDK caps the batch at 16
+#     there). No shared embedding server is needed, so service_url is emptied.
+#   * Ollama (Metal) runs the filesystem classifier and, when enabled, the
+#     vision-model OCR pass.
+#   * llama.cpp (the macOS arm64 build, Metal) is installed by
+#     tools/setup-llama.py for ad-hoc servers. MLX-based runners that expose an
+#     OpenAI-compatible endpoint also work for experiments; Polder does not
+#     configure them.
+#
+# Unified memory is shared with macOS and the apps you run: the 14B classifier
+# (about 9 GB) plus bge-m3 in-process fits in 36 GB; larger models need a
+# profile for a larger machine.
+
+profile:
+  id: apple-silicon-36gb
+  role: ingest
+  description: "Apple Silicon (M-series Pro or Max), 36 GB unified memory, macOS"
+  match:
+    platform: Darwin
+    cpu_contains: "Apple"
+  expect:
+    unified_memory_gb_min: 32
+
+  llama:
+    backend: metal
+  ollama:
+    host: "http://127.0.0.1:11434"
+    # Keep Ollama's parallelism conservative on unified memory.
+    num_parallel_hint: 2
+  setup:
+    # classifier = the Ollama client; local-models / local-embeddings = torch
+    # and sentence-transformers for in-process embeddings.
+    extras: [classifier, local-models, local-embeddings]
+
+components:
+  filesystem:
+    embeddings:
+      # In-process on MPS instead of the shared embedding server.
+      service_url: ""
+    research:
+      # No inference tier on an ingest machine.
+      qa_inference_url: ""
+
+  confluence:
+    embeddings:
+      service_url: ""
+    research:
+      qa_inference_url: ""
+
+  jira:
+    embeddings:
+      service_url: ""
+    research:
+      qa_inference_url: ""
+
+# No published measurements for this hardware class yet. See profiles/README.md
+# to contribute yours.
+measured: {}

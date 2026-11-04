@@ -1,0 +1,965 @@
+/**
+ * Tests for the config validator and loader.
+ *
+ * Most tests drive `validate()` against a complete config as js-yaml parses it (`loadRaw()`):
+ * synthetic values only, one fresh copy per call so a test can patch it. The loader tests at the
+ * end write real files into a temporary directory and pass env and cwd explicitly; one of them
+ * pins that the repository's polder.example.yaml boots as it is.
+ */
+
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+
+import * as yaml from 'js-yaml';
+
+import {
+  API_SECTIONS,
+  SHARED_READS,
+  accessStatusLine,
+  applyEnvOverrides,
+  envOverrideName,
+  loadConfig,
+  runtimeMode,
+  schemaLeaves,
+  validate,
+  validateAccess,
+} from './configuration';
+
+const SSO = 'https://sso.example.test/realms';
+const ROOT = '/srv/polder';
+
+/** A complete, valid set of sections, freshly built on every call. */
+function loadRaw(): Record<string, unknown> {
+  const realm = (name: string) => ({
+    issuer: `${SSO}/${name}`,
+    jwksUri: `${SSO}/${name}/protocol/openid-connect/certs`,
+    authorizationEndpoint: `${SSO}/${name}/protocol/openid-connect/auth`,
+    tokenEndpoint: `${SSO}/${name}/protocol/openid-connect/token`,
+    endSessionEndpoint: `${SSO}/${name}/protocol/openid-connect/logout`,
+  });
+  return {
+    api: {
+      host: '127.0.0.1',
+      port: 3000,
+      logLevel: 'info',
+      corsOrigins: ['https://127.0.0.1:4200'],
+      publicUrl: 'https://polder.example.test',
+      services: {
+        fusion: { timeoutMs: 120_000, streamTimeoutMs: 600_000, streamIdleTimeoutMs: 30_000 },
+      },
+    },
+    web: { host: '127.0.0.1', port: 4200 },
+    fusion: { host: '127.0.0.1', port: 8001, tokenBudgetPerSource: 2000 },
+    agents: {
+      confluence: { endpoint: 'http://127.0.0.1:8888', timeoutMs: 90_000, topK: 5 },
+      jira: { endpoint: 'http://127.0.0.1:9999', timeoutMs: 90_000, topK: 5 },
+      filesystem: { endpoint: 'http://127.0.0.1:7777', timeoutMs: 90_000, topK: 5 },
+    },
+    threads: { databasePath: 'data/threads.db' },
+    identity: {
+      keycloak: {
+        enabled: true,
+        ...realm('polder-dev'),
+        clientId: 'polder',
+        requiredGroup: 'Polder_Users',
+        adminGroup: 'Polder_Admins',
+        autoLogin: true,
+        redirectUri: 'https://127.0.0.1:3000/api/auth/callback',
+        postLoginRedirect: 'https://127.0.0.1:4200/',
+      },
+      keycloakProd: {
+        ...realm('polder'),
+        clientSecretEnv: 'POLDER_KEYCLOAK_PROD_CLIENT_SECRET',
+        redirectUri: 'https://polder.example.test/api/auth/callback',
+        postLoginRedirect: 'https://polder.example.test/',
+      },
+    },
+    media: { allowedSources: ['confluence', 'jira', 'filesystem'], timeoutMs: 15_000 },
+    access: { enabled: false, admission: 'requiredGroupOrRole', roleGroupPrefixes: ['Polder_'] },
+  };
+}
+
+/** loadRaw() with `patch` merged into one section. */
+function withSection(name: string, patch: Record<string, unknown>): Record<string, unknown> {
+  const raw = loadRaw();
+  raw[name] = { ...((raw[name] as Record<string, unknown> | undefined) ?? {}), ...patch };
+  return raw;
+}
+
+function withIdentity(
+  patch: Record<string, unknown>,
+  apiPatch: Record<string, unknown> = {},
+): Record<string, unknown> {
+  const raw = withSection('identity', patch);
+  raw['api'] = { ...(raw['api'] as Record<string, unknown>), ...apiPatch };
+  return raw;
+}
+
+const withApi = (patch: Record<string, unknown>) => withSection('api', patch);
+const withMedia = (patch: Record<string, unknown>) => withSection('media', patch);
+
+/** The config with the access block replaced; `undefined` removes it. */
+function withAccessBlock(block: unknown): Record<string, unknown> {
+  const raw = loadRaw();
+  if (block === undefined) {
+    delete raw['access'];
+  } else {
+    raw['access'] = block;
+  }
+  return raw;
+}
+
+/** The config with the access block patched. */
+function withAccess(patch: Record<string, unknown>): Record<string, unknown> {
+  return withAccessBlock({ ...(loadRaw()['access'] as Record<string, unknown>), ...patch });
+}
+
+function withFusionClient(patch: Record<string, unknown>): Record<string, unknown> {
+  return withApi({
+    services: { fusion: { streamTimeoutMs: 600_000, streamIdleTimeoutMs: 30_000, ...patch } },
+  });
+}
+
+/** Anonymous single-user mode on loopback: the smallest config that boots. */
+const MINIMAL = { identity: { allowAnonymousIdentity: true } };
+
+const TLS = { certPath: 'certs/server.crt', keyPath: 'certs/server.key' };
+
+describe('validate()', () => {
+  it('accepts a complete config', () => {
+    expect(() => validate(loadRaw(), 'dev', ROOT)).not.toThrow();
+  });
+
+  describe('defaults', () => {
+    it('boots single-user on loopback with nothing but the anonymous acknowledgement', () => {
+      const cfg = validate(MINIMAL, 'dev', ROOT);
+      expect(cfg.api).toEqual({
+        host: '127.0.0.1',
+        port: 3000,
+        logLevel: 'info',
+        corsOrigins: ['http://127.0.0.1:4200'],
+      });
+      expect(cfg.web).toEqual({ host: '127.0.0.1', port: 4200 });
+      expect(cfg.agents.filesystem).toEqual({
+        endpoint: 'http://127.0.0.1:7777',
+        timeoutMs: 90_000,
+        topK: 5,
+      });
+      expect(cfg.agents.confluence.endpoint).toBe('http://127.0.0.1:8888');
+      expect(cfg.agents.jira.endpoint).toBe('http://127.0.0.1:9999');
+      expect(cfg.identity).toEqual({
+        cookieName: 'polder_uid',
+        cookieMaxAgeMs: 31_536_000_000,
+        requireHttps: false,
+        allowAnonymousIdentity: true,
+      });
+      expect(cfg.threads.databasePath).toBe(resolve(ROOT, 'data/threads.db'));
+      expect(cfg.observability.logRotation.file).toBe(resolve(ROOT, 'data/api.log'));
+      expect(cfg.rateLimit).toEqual({ ttl: 60_000, limit: 30 });
+      expect(cfg.access.roleGroupPrefixes).toEqual(['Polder_']);
+      expect(cfg.root).toBe(ROOT);
+    });
+
+    it('uses the platform services’ own defaults for their addresses', () => {
+      const cfg = validate(MINIMAL, 'dev', ROOT);
+      expect(cfg.fusion).toMatchObject({
+        endpoint: 'http://127.0.0.1:8001',
+        tokenBudgetPerSource: 2000,
+      });
+      expect(cfg.rerank).toEqual({
+        enabled: true,
+        endpoint: 'http://127.0.0.1:8004',
+        timeoutMs: 5000,
+        topKAfterRerank: 5,
+        modelName: 'cross-encoder/mmarco-mMiniLMv2-L12-H384-v1',
+      });
+      expect(cfg.documentTools).toEqual({
+        endpoint: 'http://127.0.0.1:8007',
+        timeoutMs: 60_000,
+        pollIntervalMs: 1000,
+        maxFileSizeMb: 25,
+        allowedMimeTypes: ['application/pdf'],
+      });
+    });
+  });
+
+  describe('platform service sections', () => {
+    it('derives the endpoints from the services’ host and port', () => {
+      const cfg = validate(
+        {
+          ...MINIMAL,
+          fusion: { host: '::1', port: 9001 },
+          rerank: { host: 'localhost', port: 9004, enabled: false },
+          documentTools: { port: 9007, maxFileSizeMb: 10 },
+        },
+        'dev',
+        ROOT,
+      );
+      expect(cfg.fusion.endpoint).toBe('http://[::1]:9001');
+      expect(cfg.rerank).toMatchObject({ endpoint: 'http://localhost:9004', enabled: false });
+      expect(cfg.documentTools).toMatchObject({
+        endpoint: 'http://127.0.0.1:9007',
+        maxFileSizeMb: 10,
+      });
+    });
+
+    it('leaves the keys only the services read to them', () => {
+      const raw = {
+        ...MINIMAL,
+        fusion: { port: 8001, inferenceUrl: 'http://127.0.0.1:8005', maxTokens: 1024 },
+        rerank: { maxLength: 512, torchNumThreads: 0 },
+        documentTools: { jobRetentionMinutes: 30, language: 'en' },
+        web: { someWebAppSetting: true },
+      };
+      expect(() => validate(raw, 'dev', ROOT)).not.toThrow();
+    });
+
+    it('still checks the type of the keys it reads', () => {
+      expect(() => validate({ ...MINIMAL, rerank: { enabled: 'false' } }, 'dev', ROOT)).toThrow(
+        'rerank.enabled must be true or false, got "false"',
+      );
+      expect(() => validate({ ...MINIMAL, fusion: { port: 70_000 } }, 'dev', ROOT)).toThrow(
+        'fusion.port must be an integer between 1 and 65535, got 70000',
+      );
+    });
+  });
+
+  describe('unknown keys and invalid values in the API sections stop the boot', () => {
+    it.each([
+      [
+        'api',
+        { log_level: 'info' },
+        /api\.log_level is not a known key \(allowed: host, port, logLevel/,
+      ],
+      ['api', { throttle: {} }, /api\.throttle is not a known key/],
+      ['threads', { lastn: 5 }, /threads\.lastn is not a known key/],
+      ['agents', { wiki: { endpoint: 'http://127.0.0.1:1' } }, /agents\.wiki is not a known key/],
+      [
+        'identity',
+        { keycloak: { enabled: false, realm: 'polder' } },
+        /identity\.keycloak\.realm is not a known key/,
+      ],
+      [
+        'observability',
+        { logRotation: { enable: true } },
+        /observability\.logRotation\.enable is not a known key/,
+      ],
+      ['rateLimit', { ttlSeconds: 60 }, /rateLimit\.ttlSeconds is not a known key/],
+    ])('%s: %p', (section, patch, error) => {
+      expect(() => validate(withSection(section, patch), 'dev', ROOT)).toThrow(error);
+    });
+
+    it.each([
+      ['api', { port: '3000' }, 'api.port must be an integer between 1 and 65535, got "3000"'],
+      ['api', { corsOrigins: [] }, 'api.corsOrigins must be a non-empty array of strings, got []'],
+      ['threads', { lastN: 0 }, 'threads.lastN must be a positive integer, got 0'],
+      [
+        'identity',
+        { requireHttps: 'yes' },
+        'identity.requireHttps must be true or false, got "yes"',
+      ],
+      ['persistence', { autoMigrate: 1 }, 'persistence.autoMigrate must be true or false, got 1'],
+      ['rateLimit', { limit: 2.5 }, 'rateLimit.limit must be a positive integer, got 2.5'],
+    ])('%s: %p', (section, patch, error) => {
+      expect(() => validate(withSection(section, patch), 'dev', ROOT)).toThrow(error);
+    });
+
+    it.each([0, 51, 2.5])('caps agents.*.topK at 50, the agents’ own limit (topK=%p)', (topK) => {
+      const raw = loadRaw();
+      (raw['agents'] as Record<string, Record<string, unknown>>)['filesystem']['topK'] = topK;
+      expect(() => validate(raw, 'dev', ROOT)).toThrow(
+        `agents.filesystem.topK must be an integer between 1 and 50, got ${topK}`,
+      );
+    });
+
+    it('accepts agents.*.topK up to 50', () => {
+      const raw = loadRaw();
+      (raw['agents'] as Record<string, Record<string, unknown>>)['jira']['topK'] = 50;
+      expect(validate(raw, 'dev', ROOT).agents.jira.topK).toBe(50);
+    });
+
+    it('rejects a section that is not a mapping', () => {
+      expect(() => validate({ ...loadRaw(), threads: ['a'] }, 'dev', ROOT)).toThrow(
+        'threads must be a mapping',
+      );
+    });
+  });
+
+  describe('fusion client time limits (api.services.fusion)', () => {
+    it('reads both stream limits off the config', () => {
+      const out = validate(loadRaw(), 'dev', ROOT);
+      expect(out.fusion.streamTimeoutMs).toBe(600_000);
+      expect(out.fusion.streamIdleTimeoutMs).toBe(30_000);
+    });
+
+    it('defaults both limits when the keys are absent', () => {
+      const out = validate(withApi({ services: undefined }), 'dev', ROOT);
+      expect(out.fusion.timeoutMs).toBe(120_000);
+      expect(out.fusion.streamTimeoutMs).toBe(600_000);
+      expect(out.fusion.streamIdleTimeoutMs).toBe(30_000);
+    });
+
+    it.each([0, -1, '30000'])('rejects streamIdleTimeoutMs=%p', (value) => {
+      expect(() => validate(withFusionClient({ streamIdleTimeoutMs: value }), 'dev', ROOT)).toThrow(
+        /api\.services\.fusion\.streamIdleTimeoutMs must be a positive number/,
+      );
+    });
+  });
+
+  describe('network exposure needs TLS', () => {
+    it('refuses a non-loopback api.host without api.tls', () => {
+      expect(() => validate(withApi({ host: '0.0.0.0' }), 'dev', ROOT)).toThrow(
+        /api\.host is 0\.0\.0\.0, which is not a loopback address, but api\.tls is not set/,
+      );
+    });
+
+    it.each(['127.0.0.1', 'localhost', '::1'])('serves plain HTTP on loopback host %s', (host) => {
+      expect(() => validate(withApi({ host }), 'dev', ROOT)).not.toThrow();
+    });
+
+    it('accepts a network host with TLS and resolves the files against the project root', () => {
+      const cfg = validate(withApi({ host: '0.0.0.0', tls: TLS }), 'dev', ROOT);
+      expect(cfg.api.tls).toEqual({
+        certPath: resolve(ROOT, 'certs/server.crt'),
+        keyPath: resolve(ROOT, 'certs/server.key'),
+      });
+    });
+
+    it('keeps absolute TLS paths and requires both', () => {
+      const cfg = validate(
+        withApi({ tls: { certPath: '/etc/polder/server.crt', keyPath: '/etc/polder/server.key' } }),
+        'dev',
+        ROOT,
+      );
+      expect(cfg.api.tls?.certPath).toBe('/etc/polder/server.crt');
+      expect(() =>
+        validate(withApi({ tls: { certPath: 'certs/server.crt' } }), 'dev', ROOT),
+      ).toThrow('api.tls.keyPath is required when api.tls is set');
+    });
+  });
+
+  describe('anonymous identity fails closed', () => {
+    it('refuses to boot with sign-in off and no explicit acknowledgement', () => {
+      // Without sign-in there is no AuthGuard, so every thread and rate limit keys on a cookie
+      // or header the browser picks. The flip must not be silent.
+      expect(() => validate(withIdentity({ keycloak: { enabled: false } }), 'dev', ROOT)).toThrow(
+        /allowAnonymousIdentity/,
+      );
+    });
+
+    it('refuses to boot when anonymous identity is exposed to the network', () => {
+      expect(() =>
+        validate(
+          withIdentity(
+            { keycloak: { enabled: false }, allowAnonymousIdentity: true },
+            { host: '0.0.0.0', tls: TLS },
+          ),
+          'dev',
+          ROOT,
+        ),
+      ).toThrow(/must never be reachable from the network/);
+    });
+
+    it('allows the acknowledged single-user combination on loopback', () => {
+      expect(() =>
+        validate(
+          withIdentity(
+            { keycloak: { enabled: false }, allowAnonymousIdentity: true },
+            { host: '127.0.0.1' },
+          ),
+          'dev',
+          ROOT,
+        ),
+      ).not.toThrow();
+    });
+
+    it('does not constrain api.host when sign-in is on', () => {
+      // A network deployment binds 0.0.0.0 with sign-in enabled (and TLS): the anonymous
+      // guard must not get in the way of it.
+      expect(() =>
+        validate(withIdentity({}, { host: '0.0.0.0', tls: TLS }), 'dev', ROOT),
+      ).not.toThrow();
+    });
+
+    it('rejects a quoted boolean instead of reading it as on or off', () => {
+      expect(() =>
+        validate(
+          withIdentity({ keycloak: { enabled: false }, allowAnonymousIdentity: 'true' }),
+          'dev',
+          ROOT,
+        ),
+      ).toThrow('identity.allowAnonymousIdentity must be true or false, got "true"');
+    });
+  });
+
+  describe('media', () => {
+    it('reads the allowedSources list', () => {
+      const out = validate(loadRaw(), 'dev', ROOT);
+      expect(out.media).toEqual({
+        allowedSources: ['confluence', 'jira', 'filesystem'],
+        timeoutMs: 15000,
+      });
+    });
+
+    it('defaults allowedSources when the block is absent entirely', () => {
+      const raw = loadRaw();
+      delete raw['media'];
+      const out = validate(raw, 'dev', ROOT);
+      expect(out.media.allowedSources).toEqual(['confluence', 'jira', 'filesystem']);
+      expect(out.media.timeoutMs).toBe(15_000);
+    });
+
+    it('refuses to boot when an allowedSources entry has no matching agents.<source> block', () => {
+      // A mistyped source would otherwise fail on the first request instead of at boot.
+      expect(() =>
+        validate(withMedia({ allowedSources: ['confluence', 'not-a-real-agent'] }), 'dev', ROOT),
+      ).toThrow(/media\.allowedSources entry "not-a-real-agent"/);
+    });
+
+    it('rejects a non-array allowedSources', () => {
+      expect(() => validate(withMedia({ allowedSources: 'confluence' }), 'dev', ROOT)).toThrow(
+        /media\.allowedSources must be a non-empty array of strings/,
+      );
+    });
+
+    it('accepts a custom timeoutMs override', () => {
+      expect(validate(withMedia({ timeoutMs: 5000 }), 'dev', ROOT).media.timeoutMs).toBe(5000);
+    });
+  });
+
+  describe('identity provider per mode (identity.keycloakProd)', () => {
+    it('uses identity.keycloak in dev mode, with the default secret variable', () => {
+      const kc = validate(loadRaw(), 'dev', ROOT).identity.keycloak!;
+      expect(kc.issuer).toMatch(/\/realms\/polder-dev$/);
+      expect(kc.clientSecretEnv).toBe('POLDER_KEYCLOAK_CLIENT_SECRET');
+      expect(kc.sessionCookieName).toBe('polder_session');
+      expect(kc.redirectUri).toBe('https://127.0.0.1:3000/api/auth/callback');
+    });
+
+    it('overlays keycloakProd in prod mode and inherits what it leaves out', () => {
+      const dev = validate(loadRaw(), 'dev', ROOT).identity.keycloak!;
+      const prod = validate(loadRaw(), 'prod', ROOT).identity.keycloak!;
+      expect(prod.issuer).toMatch(/\/realms\/polder$/);
+      expect(prod.jwksUri).toContain('/realms/polder/');
+      expect(prod.tokenEndpoint).toContain('/realms/polder/');
+      expect(prod.endSessionEndpoint).toContain('/realms/polder/');
+      expect(prod.clientSecretEnv).toBe('POLDER_KEYCLOAK_PROD_CLIENT_SECRET');
+      expect(prod.redirectUri).toBe('https://polder.example.test/api/auth/callback');
+      expect(prod.requiredGroup).toBe(dev.requiredGroup);
+      expect(prod.adminGroup).toBe(dev.adminGroup);
+      expect(prod.sessionCookieName).toBe(dev.sessionCookieName);
+    });
+
+    it('derives Keycloak endpoints from the issuer when they are left out', () => {
+      const raw = withIdentity({
+        keycloak: {
+          enabled: true,
+          issuer: `${SSO}/polder/`,
+          clientId: 'polder',
+          requiredGroup: 'Polder_Users',
+          redirectUri: 'http://127.0.0.1:3000/api/auth/callback',
+          postLoginRedirect: 'http://127.0.0.1:4200/',
+        },
+      });
+      const kc = validate(raw, 'dev', ROOT).identity.keycloak!;
+      const oidc = `${SSO}/polder/protocol/openid-connect`;
+      expect(kc).toMatchObject({
+        jwksUri: `${oidc}/certs`,
+        authorizationEndpoint: `${oidc}/auth`,
+        tokenEndpoint: `${oidc}/token`,
+        endSessionEndpoint: `${oidc}/logout`,
+        sessionMaxAgeMs: 28_800_000,
+        autoLogin: true,
+      });
+      expect(kc).not.toHaveProperty('adminGroup');
+    });
+
+    it('records the mode on the config', () => {
+      expect(validate(loadRaw(), 'prod', ROOT).mode).toBe('prod');
+      expect(validate(loadRaw(), 'dev', ROOT).mode).toBe('dev');
+    });
+
+    it('refuses prod mode without a keycloakProd block', () => {
+      expect(() => validate(withIdentity({ keycloakProd: undefined }), 'prod', ROOT)).toThrow(
+        /identity\.keycloakProd is required/,
+      );
+    });
+
+    it('ignores keycloakProd in dev mode', () => {
+      expect(() => validate(withIdentity({ keycloakProd: undefined }), 'dev', ROOT)).not.toThrow();
+    });
+
+    it('lets the prod overlay inherit adminGroup and autoLogin', () => {
+      const prod = validate(loadRaw(), 'prod', ROOT).identity.keycloak!;
+      expect(prod.adminGroup).toBe('Polder_Admins');
+      expect(prod.autoLogin).toBe(true);
+    });
+
+    it('names the merged block when an overlay blanks a required key', () => {
+      const raw = loadRaw();
+      const identity = raw['identity'] as Record<string, unknown>;
+      identity['keycloakProd'] = {
+        ...(identity['keycloakProd'] as Record<string, unknown>),
+        issuer: '',
+      };
+      expect(() => validate(raw, 'prod', ROOT)).toThrow(/keycloakProd\)\.issuer is required/);
+    });
+
+    it('rejects a clientSecretEnv that is not a variable name', () => {
+      const raw = loadRaw();
+      const identity = raw['identity'] as Record<string, Record<string, unknown>>;
+      identity['keycloak']['clientSecretEnv'] = 'my secret';
+      expect(() => validate(raw, 'dev', ROOT)).toThrow(
+        /clientSecretEnv must be an environment variable name/,
+      );
+    });
+  });
+
+  describe('identity.keycloak.autoLogin', () => {
+    /** The config with identity.keycloak patched. */
+    function withKeycloak(patch: Record<string, unknown>): Record<string, unknown> {
+      const raw = loadRaw();
+      const identity = raw['identity'] as Record<string, unknown>;
+      identity['keycloak'] = { ...(identity['keycloak'] as Record<string, unknown>), ...patch };
+      return raw;
+    }
+
+    it('reads the configured value (on) together with the dedicated admin group', () => {
+      const kc = validate(loadRaw(), 'dev', ROOT).identity.keycloak!;
+      expect(kc.autoLogin).toBe(true);
+      expect(kc.adminGroup).toBe('Polder_Admins');
+    });
+
+    it('defaults to true when the key is absent', () => {
+      expect(
+        validate(withKeycloak({ autoLogin: undefined }), 'dev', ROOT).identity.keycloak!.autoLogin,
+      ).toBe(true);
+    });
+
+    it('can be switched off, also for the prod overlay', () => {
+      expect(
+        validate(withKeycloak({ autoLogin: false }), 'dev', ROOT).identity.keycloak!.autoLogin,
+      ).toBe(false);
+      expect(
+        validate(withKeycloak({ autoLogin: false }), 'prod', ROOT).identity.keycloak!.autoLogin,
+      ).toBe(false);
+    });
+
+    it.each([['false'], [0]])('rejects a non-boolean value (%p)', (value) => {
+      expect(() => validate(withKeycloak({ autoLogin: value }), 'dev', ROOT)).toThrow(
+        /identity\.keycloak\.autoLogin must be true or false/,
+      );
+    });
+  });
+
+  describe('runtimeMode()', () => {
+    it.each([
+      [undefined, 'dev'],
+      ['', 'dev'],
+      ['dev', 'dev'],
+      ['prod', 'prod'],
+      [' PROD ', 'prod'],
+    ])('reads POLDER_MODE=%p as %s', (value, expected) => {
+      expect(runtimeMode(value === undefined ? {} : { POLDER_MODE: value })).toBe(expected);
+    });
+
+    it('fails on an unknown mode', () => {
+      expect(() => runtimeMode({ POLDER_MODE: 'production' })).toThrow(/POLDER_MODE/);
+    });
+  });
+
+  describe('api.publicUrl (reverse proxy)', () => {
+    it('reads the public origin', () => {
+      expect(validate(loadRaw(), 'dev', ROOT).api.publicUrl).toBe('https://polder.example.test');
+    });
+
+    it.each([undefined, null])('treats publicUrl=%p as not configured', (value) => {
+      expect(validate(withApi({ publicUrl: value }), 'dev', ROOT).api.publicUrl).toBeUndefined();
+    });
+
+    it.each([
+      ['https://polder.example.test/', 'https://polder.example.test'],
+      ['https://Polder.Example.TEST', 'https://polder.example.test'],
+      ['https://polder.example.test:8443/', 'https://polder.example.test:8443'],
+    ])('normalizes %p to the bare origin', (value, expected) => {
+      expect(validate(withApi({ publicUrl: value }), 'dev', ROOT).api.publicUrl).toBe(expected);
+    });
+
+    it.each([
+      ['http://polder.example.test', /api\.publicUrl must use https/],
+      ['polder.example.test', /api\.publicUrl must be an absolute URL/],
+      ['', /api\.publicUrl must be a non-empty string/],
+      [42, /api\.publicUrl must be a non-empty string/],
+      ['https://polder.example.test/chat', /api\.publicUrl must be a bare origin/],
+      ['https://polder.example.test/?x=1', /api\.publicUrl must be a bare origin/],
+      ['https://polder.example.test/?', /api\.publicUrl must be a bare origin/],
+      ['https://polder.example.test/#top', /api\.publicUrl must be a bare origin/],
+      ['https://user:pw@polder.example.test', /api\.publicUrl must not contain credentials/],
+    ])('rejects publicUrl=%p', (value, error) => {
+      expect(() => validate(withApi({ publicUrl: value }), 'dev', ROOT)).toThrow(error);
+    });
+  });
+});
+
+describe('access (roles and permissions)', () => {
+  const DEFAULTS = {
+    enabled: false,
+    admission: 'requiredGroupOrRole',
+    roleGroupPrefixes: ['Polder_'],
+    sessionsNotBefore: null,
+  };
+
+  it('reads the configured block: off, with the default values', () => {
+    expect(validate(loadRaw(), 'dev', ROOT).access).toEqual(DEFAULTS);
+    expect(validate(loadRaw(), 'prod', ROOT).access).toEqual(DEFAULTS);
+  });
+
+  it('is off with the defaults when the block is absent', () => {
+    expect(validate(withAccessBlock(undefined), 'dev', ROOT).access).toEqual(DEFAULTS);
+  });
+
+  it('is off when the block is present but empty (YAML null)', () => {
+    expect(validate(withAccessBlock(null), 'dev', ROOT).access).toEqual(DEFAULTS);
+  });
+
+  it('defaults absent keys but keeps an explicit enabled', () => {
+    expect(validate(withAccessBlock({ enabled: true }), 'dev', ROOT).access).toEqual({
+      ...DEFAULTS,
+      enabled: true,
+    });
+  });
+
+  it('accepts a complete valid block', () => {
+    const out = validate(
+      withAccessBlock({
+        enabled: true,
+        admission: 'requiredGroup',
+        roleGroupPrefixes: ['Team_'],
+        sessionsNotBefore: '2026-10-01T06:00:00+02:00',
+      }),
+      'dev',
+      ROOT,
+    ).access;
+    expect(out).toEqual({
+      enabled: true,
+      admission: 'requiredGroup',
+      roleGroupPrefixes: ['Team_'],
+      sessionsNotBefore: Date.parse('2026-10-01T04:00:00Z'),
+    });
+  });
+
+  it.each([
+    ['2026-10-01T06:00:00+02:00', '2026-10-01T04:00:00.000Z'],
+    ['2026-10-01T04:00:00Z', '2026-10-01T04:00:00.000Z'],
+    ['2026-10-01T06:00+02:00', '2026-10-01T04:00:00.000Z'],
+    ['2026-10-01T04:00:00.5Z', '2026-10-01T04:00:00.500Z'],
+    ['2026-03-29T01:30:00-05:30', '2026-03-29T07:00:00.000Z'],
+    ['2028-02-29T00:00:00+00:00', '2028-02-29T00:00:00.000Z'],
+  ])('parses sessionsNotBefore %p as %s', (value, iso) => {
+    expect(
+      validate(withAccess({ sessionsNotBefore: value }), 'dev', ROOT).access.sessionsNotBefore,
+    ).toBe(Date.parse(iso));
+  });
+
+  it.each([null, ''])('treats sessionsNotBefore=%p as off', (value) => {
+    expect(
+      validate(withAccess({ sessionsNotBefore: value }), 'dev', ROOT).access.sessionsNotBefore,
+    ).toBeNull();
+  });
+
+  // Every invalid value fails the boot with a clear message.
+  it.each([
+    [{ enable: true }, /access\.enable is not a known key \(allowed: enabled, admission/],
+    [{ quota: 5 }, /access\.quota is not a known key/],
+    [{ enabled: 'true' }, /access\.enabled must be true or false, got "true"/],
+    [{ enabled: null }, /access\.enabled must be true or false/],
+    [
+      { admission: 'role' },
+      /access\.admission must be one of requiredGroup, requiredGroupOrRole, got "role"/,
+    ],
+    [{ admission: 'RequiredGroupOrRole' }, /access\.admission must be one of/],
+    [{ admission: null }, /access\.admission must be one of/],
+    [{ roleGroupPrefixes: [] }, /access\.roleGroupPrefixes must be a non-empty list/],
+    [{ roleGroupPrefixes: null }, /access\.roleGroupPrefixes must be a non-empty list/],
+    [{ roleGroupPrefixes: 'Polder_' }, /access\.roleGroupPrefixes must be a non-empty list/],
+    [
+      { roleGroupPrefixes: ['Polder_', ''] },
+      /access\.roleGroupPrefixes\[1\] must be a non-empty string/,
+    ],
+    [
+      { roleGroupPrefixes: [' Team_'] },
+      /access\.roleGroupPrefixes\[0\] must be .*without surrounding spaces/,
+    ],
+    [{ roleGroupPrefixes: [5] }, /access\.roleGroupPrefixes\[0\] must be a non-empty string/],
+    [
+      { roleGroupPrefixes: ['p'.repeat(65)] },
+      /access\.roleGroupPrefixes\[0\] must be .*at most 64/,
+    ],
+    [{ maxQuotaPerModel: 100 }, /access\.maxQuotaPerModel is not a known key/],
+    [
+      { sessionsNotBefore: '2026-10-01T06:00:00' },
+      /access\.sessionsNotBefore must be an ISO-8601 date-time with an offset/,
+    ],
+    [{ sessionsNotBefore: '2026-10-01' }, /access\.sessionsNotBefore must be an ISO-8601/],
+    [{ sessionsNotBefore: 'tomorrow' }, /access\.sessionsNotBefore must be an ISO-8601/],
+    [
+      { sessionsNotBefore: '2026-02-30T06:00:00+02:00' },
+      /access\.sessionsNotBefore must be an ISO-8601/,
+    ],
+    [
+      { sessionsNotBefore: '2026-13-01T06:00:00+02:00' },
+      /access\.sessionsNotBefore must be an ISO-8601/,
+    ],
+    [
+      { sessionsNotBefore: '2026-10-01T24:00:00+02:00' },
+      /access\.sessionsNotBefore must be an ISO-8601/,
+    ],
+    [
+      { sessionsNotBefore: '2026-10-01T06:00:00+2:00' },
+      /access\.sessionsNotBefore must be an ISO-8601/,
+    ],
+    [
+      { sessionsNotBefore: '2026-10-01T06:00:00+15:00' },
+      /access\.sessionsNotBefore must be an ISO-8601/,
+    ],
+    [
+      { sessionsNotBefore: ' 2026-10-01T06:00:00+02:00' },
+      /access\.sessionsNotBefore must be an ISO-8601/,
+    ],
+    [{ sessionsNotBefore: 1790827200000 }, /access\.sessionsNotBefore must be an ISO-8601/],
+  ])('refuses to boot with %p', (patch, error) => {
+    expect(() => validate(withAccess(patch as Record<string, unknown>), 'dev', ROOT)).toThrow(
+      error,
+    );
+  });
+
+  it.each([[[]], ['on'], [true]])('refuses a block that is not a mapping (%p)', (block) => {
+    expect(() => validate(withAccessBlock(block), 'dev', ROOT)).toThrow(
+      /access must be a mapping when set/,
+    );
+  });
+
+  it('refuses an unquoted YAML timestamp: the offset check would be lost', () => {
+    // js-yaml turns an unquoted timestamp into a Date; without an offset it is read as UTC, so
+    // the value has to arrive as a string.
+    const parsed = yaml.load('sessionsNotBefore: 2026-10-01T06:00:00+02:00') as Record<
+      string,
+      unknown
+    >;
+    expect(parsed['sessionsNotBefore']).toBeInstanceOf(Date);
+    expect(() => validate(withAccess(parsed), 'dev', ROOT)).toThrow(
+      /access\.sessionsNotBefore must be a quoted string/,
+    );
+  });
+
+  it('validates on its own too, for specs that build an AccessConfig', () => {
+    expect(validateAccess(undefined)).toEqual(DEFAULTS);
+    expect(validateAccess({ enabled: true, admission: 'requiredGroup' })).toEqual({
+      ...DEFAULTS,
+      enabled: true,
+      admission: 'requiredGroup',
+    });
+    expect(() => validateAccess({ roleGroupPrefixes: [] })).toThrow(/roleGroupPrefixes/);
+  });
+
+  describe('accessStatusLine() (boot log)', () => {
+    it('prints the switch, the admission rule and the role count', () => {
+      expect(accessStatusLine(validate(loadRaw(), 'dev', ROOT).access, { roles: 2 })).toBe(
+        'access: enabled=false admission=requiredGroupOrRole roles=2',
+      );
+    });
+
+    it('adds the emergency re-login moment when set, never prefixes or group names', () => {
+      const access = validate(
+        withAccess({ enabled: true, sessionsNotBefore: '2026-10-01T06:00:00+02:00' }),
+        'dev',
+        ROOT,
+      ).access;
+      const line = accessStatusLine(access, { roles: 5 });
+      expect(line).toBe(
+        'access: enabled=true admission=requiredGroupOrRole roles=5 ' +
+          'sessionsNotBefore=2026-10-01T04:00:00.000Z',
+      );
+      expect(line).not.toMatch(/Polder_/);
+    });
+  });
+});
+
+describe('environment overrides (POLDER_<SECTION>_<KEY>)', () => {
+  it('names variables like the Python services do', () => {
+    expect(envOverrideName(['fusion', 'port'])).toBe('POLDER_FUSION_PORT');
+    expect(envOverrideName(['rerank', 'topKAfterRerank'])).toBe('POLDER_RERANK_TOP_K_AFTER_RERANK');
+    expect(envOverrideName(['documentTools', 'allowedMimeTypes'])).toBe(
+      'POLDER_DOCUMENT_TOOLS_ALLOWED_MIME_TYPES',
+    );
+    expect(envOverrideName(['api', 'services', 'fusion', 'streamIdleTimeoutMs'])).toBe(
+      'POLDER_API_SERVICES_FUSION_STREAM_IDLE_TIMEOUT_MS',
+    );
+    expect(envOverrideName(['identity', 'keycloakProd', 'issuer'])).toBe(
+      'POLDER_IDENTITY_KEYCLOAK_PROD_ISSUER',
+    );
+  });
+
+  it('gives every known key its own variable', () => {
+    const names = schemaLeaves().map(([path]) => envOverrideName(path));
+    expect(new Set(names).size).toBe(names.length);
+    expect(names).toEqual(
+      expect.arrayContaining(['POLDER_API_TLS_CERT_PATH', 'POLDER_ACCESS_ENABLED']),
+    );
+    expect(names.every((n) => /^POLDER_[A-Z0-9_]+$/.test(n))).toBe(true);
+    expect(Object.keys({ ...API_SECTIONS, ...SHARED_READS })).toHaveLength(13);
+  });
+
+  it('parses values by the type of the key and creates missing mappings', () => {
+    const raw: Record<string, unknown> = { fusion: { port: 8001 } };
+    applyEnvOverrides(raw, {
+      POLDER_FUSION_PORT: '9001',
+      POLDER_API_HOST: '0.0.0.0',
+      POLDER_API_TLS_CERT_PATH: 'certs/server.crt',
+      POLDER_IDENTITY_KEYCLOAK_ENABLED: 'on',
+      POLDER_RERANK_ENABLED: 'False',
+      POLDER_API_CORS_ORIGINS: '["https://polder.example.test"]',
+      POLDER_ACCESS_ROLE_GROUP_PREFIXES: '["Polder_", "Team_"]',
+      POLDER_THREADS_DATABASE_PATH: '',
+    });
+    expect(raw).toEqual({
+      fusion: { port: 9001 },
+      api: {
+        host: '0.0.0.0',
+        tls: { certPath: 'certs/server.crt' },
+        corsOrigins: ['https://polder.example.test'],
+      },
+      identity: { keycloak: { enabled: true } },
+      rerank: { enabled: false },
+      access: { roleGroupPrefixes: ['Polder_', 'Team_'] },
+    });
+  });
+
+  it.each([
+    ['POLDER_API_PORT', 'abc', 'POLDER_API_PORT must be a number, got "abc"'],
+    ['POLDER_RERANK_ENABLED', 'maybe', 'POLDER_RERANK_ENABLED must be true or false, got "maybe"'],
+    [
+      'POLDER_API_CORS_ORIGINS',
+      'https://a.example.test',
+      /POLDER_API_CORS_ORIGINS must be a JSON array/,
+    ],
+  ])('rejects %s=%p', (name, value, error) => {
+    expect(() => applyEnvOverrides({}, { [name]: value })).toThrow(error);
+  });
+});
+
+describe('loadConfig()', () => {
+  let dir: string;
+  const quiet = (): void => undefined;
+
+  beforeEach(() => {
+    dir = realpathSync(mkdtempSync(join(tmpdir(), 'polder-load-')));
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  function write(name: string, text: string): string {
+    const path = join(dir, name);
+    writeFileSync(path, text);
+    return path;
+  }
+
+  it('boots from the repository’s polder.example.yaml as it is', () => {
+    const repoRoot = resolve(__dirname, '..', '..', '..', '..');
+    const cfg = loadConfig({ env: {}, cwd: join(repoRoot, 'apps', 'api'), warn: quiet });
+    expect(cfg.configPath).toBe(join(repoRoot, 'polder.example.yaml'));
+    expect(cfg.root).toBe(repoRoot);
+    expect(cfg.api).toMatchObject({ host: '127.0.0.1', port: 3000 });
+    expect(cfg.identity.allowAnonymousIdentity).toBe(true);
+    expect(cfg.identity.keycloak).toBeUndefined();
+    expect(cfg.agents.filesystem.endpoint).toBe('http://127.0.0.1:7777');
+    expect(cfg.fusion.endpoint).toBe('http://127.0.0.1:8001');
+    expect(cfg.rerank.endpoint).toBe('http://127.0.0.1:8004');
+    expect(cfg.documentTools.endpoint).toBe('http://127.0.0.1:8007');
+    expect(cfg.threads.databasePath).toBe(join(repoRoot, 'data', 'threads.db'));
+  });
+
+  it('reads polder.yaml from the project root, resolving ${VAR} and applying overrides', () => {
+    write(
+      'polder.yaml',
+      [
+        'api:',
+        '  port: ${POLDER_TEST_API_PORT:-3100}',
+        '  corsOrigins: ["https://${POLDER_TEST_HOST}"]',
+        'identity: {allowAnonymousIdentity: true}',
+        'fusion: {port: 8101, inferenceModel: "${POLDER_TEST_UNREAD}"}',
+        '',
+      ].join('\n'),
+    );
+    mkdirSync(join(dir, 'apps'));
+    const cfg = loadConfig({
+      env: { POLDER_TEST_HOST: 'polder.example.test', POLDER_FUSION_PORT: '8201' },
+      cwd: join(dir, 'apps'),
+      warn: quiet,
+    });
+    expect(cfg.configPath).toBe(join(dir, 'polder.yaml'));
+    // ${VAR:-default} falls back; ${VAR} resolves.
+    expect(cfg.api.port).toBe(3100);
+    expect(cfg.api.corsOrigins).toEqual(['https://polder.example.test']);
+    // POLDER_FUSION_PORT wins over the file, as it does for the fusion service itself; the
+    // unset reference in a fusion key the API does not read does not stop the API.
+    expect(cfg.fusion.endpoint).toBe('http://127.0.0.1:8201');
+  });
+
+  it('fails loudly on an unset ${VAR} in a key it reads, naming the file, variable and key', () => {
+    const path = write(
+      'polder.yaml',
+      'identity:\n  allowAnonymousIdentity: true\n  cookieName: ${POLDER_TEST_COOKIE}\n',
+    );
+    expect(() => loadConfig({ env: {}, cwd: dir, warn: quiet })).toThrow(
+      `${path}: Unset environment variable(s): POLDER_TEST_COOKIE (at identity.cookieName)`,
+    );
+  });
+
+  it('parses a ${VAR} in a number or boolean key by the key’s type', () => {
+    write(
+      'polder.yaml',
+      'identity:\n  allowAnonymousIdentity: ${POLDER_TEST_ANON}\napi: {port: "${POLDER_TEST_PORT}"}\n',
+    );
+    const cfg = loadConfig({
+      env: { POLDER_TEST_ANON: 'true', POLDER_TEST_PORT: '3400' },
+      cwd: dir,
+      warn: quiet,
+    });
+    expect(cfg.api.port).toBe(3400);
+    expect(cfg.identity.allowAnonymousIdentity).toBe(true);
+    expect(() =>
+      loadConfig({
+        env: { POLDER_TEST_ANON: 'true', POLDER_TEST_PORT: 'x' },
+        cwd: dir,
+        warn: quiet,
+      }),
+    ).toThrow('api.port must be a number, got "x"');
+  });
+
+  it('prefixes validation errors with the file they came from', () => {
+    const path = write('polder.yaml', 'api: {port: 0}\nidentity: {allowAnonymousIdentity: true}\n');
+    expect(() => loadConfig({ env: {}, cwd: dir, warn: quiet })).toThrow(
+      `${path}: api.port must be an integer between 1 and 65535, got 0`,
+    );
+  });
+
+  it('reads the file POLDER_CONFIG names', () => {
+    const path = write(
+      'gateway.yaml',
+      'api: {port: 3300}\nidentity: {allowAnonymousIdentity: true}\n',
+    );
+    expect(loadConfig({ env: { POLDER_CONFIG: path }, cwd: dir, warn: quiet }).api.port).toBe(3300);
+  });
+
+  it('refuses to boot without any config file', () => {
+    expect(() => loadConfig({ env: {}, cwd: dir, warn: quiet })).toThrow(
+      /no platform config found/,
+    );
+  });
+
+  it('reads POLDER_MODE from the given environment', () => {
+    write('polder.yaml', 'identity: {allowAnonymousIdentity: true}\n');
+    expect(loadConfig({ env: { POLDER_MODE: 'prod' }, cwd: dir, warn: quiet }).mode).toBe('prod');
+  });
+});

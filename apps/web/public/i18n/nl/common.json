@@ -1,0 +1,20 @@
+{
+  "actions": {
+    "retry": "Probeer opnieuw",
+    "close": "Sluiten",
+    "cancel": "Annuleren",
+    "dismiss": "Melding sluiten",
+    "confirm": "Bevestigen"
+  },
+  "yes": "ja",
+  "no": "nee",
+  "sources": {
+    "confluence": "Confluence",
+    "jira": "Jira",
+    "filesystem": "Bestanden"
+  },
+  "features": {
+    "localChat": "vragen stellen",
+    "documents": "documentanalyse"
+  }
+}

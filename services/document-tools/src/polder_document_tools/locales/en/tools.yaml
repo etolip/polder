@@ -1,0 +1,8 @@
+# Display texts of the registered document tools, served by GET /tools in the configured
+# language. English is the reference catalog: every tool needs a label and a description here.
+tools:
+  pdf-origin:
+    label: "Determine countries of origin and dispatch"
+    description: >-
+      Deterministically detects the countries of origin and the country of dispatch in a PDF.
+      Works offline; no external API calls.

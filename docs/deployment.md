@@ -1,0 +1,284 @@
+# Deployment
+
+This guide takes a Polder checkout from `git clone` to running services on one machine: the
+bootstrap, the llama.cpp runtime, models and their licenses, system profiles, and the inference
+tiers with their hardening checklist for Linux, Windows, and macOS.
+
+To start and supervise the whole platform on one machine after setup, see
+[Running the platform](operations/run-all.md).
+
+Polder is local-first. Every service binds to loopback, the services never download anything at
+runtime, and the only network access happens when you run the setup tools, which fetch pinned,
+checksum-verified files from github.com and huggingface.co (and the Ollama registry, if you use
+Ollama).
+
+## Processes and ports
+
+| Process | Default address | Notes |
+|---|---|---|
+| Filesystem, Confluence, Jira agents | `127.0.0.1:7777`, `:8888`, `:9999` | `server.port` in each agent's config |
+| Fusion | `127.0.0.1:8001` | grounded answers with citations |
+| Rerank | `127.0.0.1:8004` | cross-encoder, needs the `model` extra |
+| Document tools | `127.0.0.1:8007` | |
+| API gateway | `127.0.0.1:3000` | the only process that may bind elsewhere, and then only with TLS |
+| Web app | `127.0.0.1:4200` | |
+| Strict inference tier | `127.0.0.1:8005` | `llama-server`, offline consumers |
+| General inference tier | `127.0.0.1:8006` | `llama-server`, consumers with network access |
+| Shared embedding server | `127.0.0.1:8010` | `llama-server` with bge-m3 (`embeddings.service_url`) |
+| Ollama | `127.0.0.1:11434` | filesystem classifier, optional vision OCR |
+
+Keep Ollama on loopback too: set `OLLAMA_HOST=127.0.0.1:11434` for its service.
+
+## 1. Bootstrap
+
+Prerequisites: [uv](https://docs.astral.sh/uv/) 0.9 or newer, Node.js 24 LTS (22.22 or newer
+works), and pnpm through Corepack (`corepack enable`). uv installs Python 3.12+ for you.
+
+```bash
+python3 tools/setup.py --profile cpu-16gb
+```
+
+`tools/setup.py` uses only the standard library, so it runs before any environment exists. Its
+phases, each skippable with `--skip-<phase>` or selectable with `--only`:
+
+| Phase | What it does |
+|---|---|
+| `prereqs` | checks uv, Node.js, and pnpm or Corepack |
+| `python` | `uv sync --all-packages`, plus each `--extra NAME` |
+| `profile` | validates the profile and adds the extras it recommends (`profile.setup.extras`) |
+| `node` | `pnpm install` (through `corepack pnpm` if pnpm is not on PATH) |
+| `llama` | `tools/setup-llama.py`: download, verify, and unpack llama.cpp |
+| `models` | `tools/download-models.py download --profile <id>` |
+| `ollama` | `tools/setup-ollama.py`, only with `--with-ollama` and a running Ollama daemon |
+
+Useful flags: `--dry-run` prints the commands without running them; `--locked` fails when
+`uv.lock` or `pnpm-lock.yaml` is out of date; `--accept-license` and `--allow-unpinned` are passed
+on to the download tools. Without a profile, the models phase is skipped.
+
+Optional extras (`--extra`): `classifier` (Ollama client for the filesystem agent), `ocr`
+(Tesseract bindings; also install the Tesseract binary), `local-models` and `local-embeddings`
+(torch and sentence-transformers for in-process models), and `model` (the rerank service's
+cross-encoder). The `pdf-fallback-agpl` extra installs PyMuPDF, which is AGPL-3.0 licensed, so it
+is never added for you.
+
+## 2. The llama.cpp runtime
+
+Polder ships no binaries. `tools/llama.yaml` pins one llama.cpp release: for each OS,
+architecture, and backend, the archive name, its size, and its SHA256 as published by GitHub for
+the release asset.
+
+```bash
+uv run python tools/setup-llama.py                    # detect OS/arch; backend from the profile
+uv run python tools/setup-llama.py --backend vulkan   # explicit backend
+uv run python tools/setup-llama.py --list             # show the pinned assets
+```
+
+The tool downloads only over HTTPS from github.com, verifies the checksum before it extracts
+anything, rejects archive entries that would land outside the target directory, and installs into
+`runtime/llama.cpp/<version>-<os>-<arch>-<backend>/` (gitignored). `runtime/llama.cpp/active.json`
+records the active install; on Linux and macOS `runtime/llama.cpp/current` links to the directory
+that holds `llama-server`.
+
+- **Air-gapped machines:** copy the release archive over and pass `--archive <file>`. The same
+  checksum check applies.
+- **Unpinned assets:** an entry with `sha256: null` is refused. `--allow-unpinned` installs it
+  anyway with a loud warning and prints the computed hash so you can pin it.
+- **Upgrading:** update `version` and every asset entry from the release page, then re-run your
+  evaluation set; a new build can change outputs and embedding vectors.
+
+## 3. Models and licenses
+
+`tools/models.yaml` lists every model the committed configs and profiles use:
+
+| Model | Kind | Used by | License |
+|---|---|---|---|
+| `bge-m3-f16` (GGUF) | `gguf` | shared embedding server | MIT |
+| `bge-m3` | `hf` | in-process embeddings | MIT |
+| `qwen3.5-4b-q4_k_m` (GGUF) | `gguf` | inference tiers (answer synthesis) | Apache-2.0 |
+| `mmarco-mminilmv2-l12-h384` | `hf` | rerank service | Apache-2.0 (see the training-data note) |
+| `qwen3:14b`, `qwen3:4b` | `ollama` | filesystem classifier | Apache-2.0 |
+
+```bash
+uv run python tools/download-models.py list                         # inventory and licenses
+uv run python tools/download-models.py download --profile cpu-16gb  # fetch what the profile needs
+uv run python tools/download-models.py verify                       # check the pinned files
+uv run python tools/setup-ollama.py --profile cpu-16gb              # pull the Ollama models
+```
+
+- `gguf` files are fetched at a pinned repository revision and checked against their SHA256 pin;
+  a mismatch deletes the download. The inference units run `verify` before every start.
+- `hf` snapshots go into the Hugging Face cache at a pinned revision (needs `huggingface_hub`,
+  which the model extras install).
+- `ollama` tags are pulled by `tools/setup-ollama.py`, which reads the agents' effective
+  configuration (base config plus profile overlay) to find the models in use.
+- **License gating:** both tools print each model's license. A model with a `license_warning`
+  (non-commercial or otherwise restricted terms) is refused unless you pass
+  `--accept-license <license-id or model name>` after reading the terms. If you change a model in
+  a config, check its model card and add it to `tools/models.yaml` with its license.
+
+`tools/cleanup-models.py` reports model files and llama.cpp installs that are no longer referenced,
+and deletes them only with `--apply`.
+
+## 4. System profiles
+
+A system profile is a small overlay that tunes the agents for a hardware class: classifier model
+and concurrency, embedding device and batch size, whether the shared embedding server is used. See
+`profiles/README.md` for the rules and the available profiles. Set the profile machine-wide so
+every process uses it:
+
+```bash
+export POLDER_PROFILE=cpu-16gb      # Linux/macOS shells; see profiles/README.md for services
+```
+
+## 5. Inference tiers
+
+Answer synthesis runs on an OpenAI-compatible `llama-server`. Polder runs two instances, both on
+loopback, with the same model and the same hardening:
+
+| Tier | Address | Consumers |
+|---|---|---|
+| **strict** | `127.0.0.1:8005` | consumers that work on local data only and never reach the network: the agents' `/ask` (`research.qa_inference_url`) and fusion (`fusion.inferenceUrl`). This is the default for every consumer. |
+| **general** | `127.0.0.1:8006` | consumers that also talk to the network, for example an agent with a remote API sync enabled |
+
+**Why two tiers.** An inference server keeps prompt (KV) cache state between requests. A consumer
+that has network access is the one most exposed to compromise, and a compromised consumer that
+shares a server with the offline consumers could probe that cache through response timing and
+learn about their prompts, which carry your sensitive documents. Two separate processes mean no
+cache state can be shared, whatever the server's cache settings become in a future release. If no
+consumer of yours has network access, the strict tier is all you need.
+
+The tiers serve only on loopback. Do not change `--host`; expose answers through the API gateway,
+which carries authentication, rate limits, and TLS.
+
+The shared embedding server (`:8010`) needs the same treatment: loopback only, a verified model,
+and no egress.
+
+### Checklist
+
+Tick these off on every machine that runs the tiers.
+
+**Topology**
+
+- [ ] The strict tier listens on `127.0.0.1:8005` only and the general tier on `127.0.0.1:8006`
+      only. Check with `ss -ltnp` (Linux), `lsof -nP -iTCP -sTCP:LISTEN` (macOS), or
+      `Get-NetTCPConnection -State Listen` (Windows).
+- [ ] Offline consumers point at `:8005`; consumers with network access point at `:8006`.
+
+**Model integrity**
+
+- [ ] Every `gguf` entry in `tools/models.yaml` has a `sha256` pin.
+- [ ] `download-models.py verify --only <name>` runs before each start (`ExecStartPre=` on Linux,
+      the task's command on Windows), and the model path in the server command is that entry's
+      `target_path`.
+- [ ] A failed verification stops the start: run `verify --only <name>` against a corrupted copy
+      (point `--config` at a test `models.yaml`) and confirm it exits non-zero.
+
+**Isolation**
+
+- [ ] The servers run as an unprivileged account (`polder`), never as root or an administrator.
+- [ ] Linux: the unit's hardening set is in place (`systemd-analyze security polder-inference@strict`).
+- [ ] Egress is denied: on Linux `IPAddressDeny=any` with only loopback allowed; on Windows the
+      outbound block rule for `llama-server.exe`; on macOS a `pf` rule for the service account.
+      Test it: `sudo systemd-run --pty --uid=polder -p IPAddressDeny=any -p IPAddressAllow=127.0.0.0/8 curl -sS https://example.com`
+      must fail.
+
+**Resource caps**
+
+- [ ] `--ctx-size` and `--n-predict` are set (8192 and 2048 by default), so no request can
+      expand the context or generate without bound.
+- [ ] Consumers bound their prompts: `top_k` and `chunk_char_limit` in the agents,
+      `tokenBudgetPerSource` and `maxTokens` in fusion.
+
+**Logging hygiene**
+
+- [ ] `llama-server` runs with `--log-disable`, so prompts and answers never reach the journal or
+      an event log. After a representative chat,
+      `journalctl -u 'polder-inference@*' --since -1h | grep -ciE 'prompt|content|message'`
+      should print 0.
+
+**Health endpoint**
+
+- [ ] `GET /health` answers `{"status":"ok"}` with HTTP 200 once the model is loaded (503 while it
+      loads). Don't wrap it with model paths, GPU details, or build flags: anything on loopback can
+      read it.
+
+**Failure handling**
+
+- [ ] The server restarts after a crash and stops retrying in a crash loop (`Restart=on-failure`
+      with `StartLimitBurst=5` in 60 s on Linux; 5 restarts on Windows).
+- [ ] Consumers time out and report an error instead of hanging: `qa_inference_timeout_s` in the
+      agents, `inferenceTimeoutS` in fusion, and `api.services.fusion.timeoutMs` in the gateway.
+
+**Upgrades**
+
+- [ ] llama.cpp and model pins come from the upstream release page or repository listing, and
+      every upgrade re-runs the evaluation set before it reaches users.
+
+## 6. Linux (systemd)
+
+`deploy/systemd/polder-inference@.service` is a template unit: the instance is the tier, and
+`/etc/polder/inference-<tier>.env` holds the port, the model, and the caps. It runs as `polder`,
+verifies the model in `ExecStartPre=`, and applies the hardening set (no new privileges, read-only
+system, no home directories, private `/tmp` and devices, restricted address families and system
+calls, no capabilities) plus `IPAddressDeny=any` with only loopback allowed.
+
+```bash
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin polder
+cd /opt/polder
+sudo UV_PYTHON_INSTALL_DIR=/opt/polder/runtime/python uv sync --all-packages
+sudo uv run --no-sync python tools/setup-llama.py
+sudo uv run --no-sync python tools/download-models.py download --only qwen3.5-4b-q4_k_m
+sudo install -m 0644 deploy/systemd/polder-inference@.service /etc/systemd/system/
+sudo install -d -m 0755 /etc/polder
+sudo install -m 0644 deploy/systemd/inference-strict.env deploy/systemd/inference-general.env /etc/polder/
+sudo systemctl daemon-reload
+sudo systemctl enable --now polder-inference@strict polder-inference@general
+```
+
+- `UV_PYTHON_INSTALL_DIR` keeps the interpreter out of `/root`, which `ProtectHome=true` hides.
+- For a Vulkan build, add a drop-in with `PrivateDevices=false`,
+  `DeviceAllow=/dev/dri/renderD128 rw`, and `--n-gpu-layers` on the command line.
+- Run the agents and platform services with `POLDER_PROFILE` set in their units, or under the
+  `tools/run-all.py` supervisor described in [Running the platform](operations/run-all.md).
+
+`deploy/systemd/README.md` has the details.
+
+## 7. Windows
+
+`deploy/windows/install-as-task.ps1` registers one scheduled task per tier. Each task runs the
+model verification and then `llama-server` on loopback. By default the tasks start at boot with
+the S4U logon type (no stored password, no network credentials), and the script adds a Windows
+Firewall rule that blocks outbound traffic for `llama-server.exe`; loopback traffic is not
+filtered, so local consumers still connect.
+
+```powershell
+uv sync --all-packages
+uv run python tools/setup-llama.py
+uv run python tools/download-models.py download --only qwen3.5-4b-q4_k_m
+# elevated PowerShell:
+powershell -ExecutionPolicy Bypass -File deploy\windows\install-as-task.ps1 -User polder
+Start-ScheduledTask -TaskName Polder-Inference-Strict
+```
+
+- Prefer a dedicated local account without administrator rights for `-User`.
+- Re-run the script after a llama.cpp upgrade: the binary path, and with it the firewall rule,
+  changes.
+- Set the profile machine-wide with `setx POLDER_PROFILE <id> /M`.
+
+## 8. macOS
+
+macOS has no per-service network sandbox like systemd's, and its built-in application firewall
+filters inbound traffic only. Rely on the loopback binding and run the servers under a dedicated
+account:
+
+- Run `llama-server` from a `launchd` daemon (`/Library/LaunchDaemons/`) with `UserName` set to
+  the service account, `ProgramArguments` running `download-models.py verify --only <name>` before
+  `runtime/llama.cpp/current/llama-server --host 127.0.0.1 --port 8005 ...` (for example through
+  `/bin/sh -c "... && exec ..."`), and `KeepAlive` with `SuccessfulExit` set to false so it
+  restarts after a crash.
+- To deny egress, add a `pf` anchor that blocks outbound traffic for that account:
+  `block drop out quick proto { tcp udp } from any to ! 127.0.0.0/8 user <account>`.
+- For interactive use on a laptop, `launchctl setenv POLDER_PROFILE <id>` makes the profile
+  visible to launchd and GUI processes.
+- Apple Silicon builds use Metal; the `apple-silicon-36gb` profile runs embeddings in-process on
+  MPS, so no embedding server is needed there.

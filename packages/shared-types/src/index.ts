@@ -1,9 +1,1092 @@
 /**
- * Contracts shared between the Polder web app, API gateway, services, and agents.
+ * Shared DTOs between the NestJS API gateway, the Angular web app, and the
+ * Python services (fusion, document tools). Single source of truth for the
+ * wire contract.
  *
- * Draft of agent HTTP contract v1. Shapes may still change before v0.1.0; see
- * docs/architecture/overview.md.
+ * User-facing texts the API produces itself (error messages, fixed answers)
+ * are English and always come with a stable machine-readable code. The web
+ * app shows its own translation for a known code and falls back to the
+ * English text.
  */
+
+/**
+ * Every agent source, in display order — the runtime list that request
+ * validators (ask.dto, the access-admin import) and the role form derive
+ * from, so a fourth agent cannot be forgotten in one of them.
+ */
+export const AGENT_SOURCES = ['confluence', 'jira', 'filesystem'] as const;
+
+export type AgentSource = (typeof AGENT_SOURCES)[number];
+
+/**
+ * Agent ids are lowercase: a letter, then letters, digits, and hyphens. Same
+ * rule as `AGENT_ID_PATTERN` in services/fusion.
+ */
+export const AGENT_ID_PATTERN = /^[a-z][a-z0-9-]*$/;
+
+/**
+ * Shape of a snippet id, and so of a `[id]` citation marker in an answer: an
+ * id prefix in agent-id form, a hyphen, optional alphanumeric segments, and a
+ * numeric tail (`conf-1`, `fs-2-19`, `jira-ABC-385-0`). Any prefix matches, so
+ * a new agent needs no change here. Same rule as `CITATION_ID` in
+ * services/fusion (citations.py).
+ */
+export const SNIPPET_ID_PATTERN = /^[a-z][a-z0-9-]*-(?:[A-Za-z0-9]+-)*[0-9]+$/;
+
+/** Longer bracketed tokens are never citations; keeps the shape check cheap. */
+export const MAX_SNIPPET_ID_LENGTH = 200;
+
+/** True when `token` (without brackets) has the shape of a snippet id. */
+export function isSnippetId(token: string): boolean {
+  return token.length <= MAX_SNIPPET_ID_LENGTH && SNIPPET_ID_PATTERN.test(token);
+}
+
+export interface Snippet {
+  /**
+   * Synthetic id assigned by the gateway, e.g. "conf-1", "jira-PROJ-12-0",
+   * "fs-2-19". Always matches SNIPPET_ID_PATTERN.
+   */
+  id: string;
+  source: AgentSource;
+  title: string;
+  url: string;
+  /** Relevance score as returned by the source agent (not normalized across sources). */
+  score: number;
+  /** The snippet/chunk text used as evidence in the fusion prompt. */
+  text: string;
+  /** Source-specific extras: issue_key for jira, page_id+space_key for confluence. */
+  metadata: Record<string, string | number | null>;
+  /** Images that belong to this evidence chunk, served via the API media proxy. Absent for text-only snippets and for pre-existing persisted messages. */
+  images?: SnippetImage[];
+}
+
+/**
+ * An image belonging to a snippet's source location (e.g. a Confluence page
+ * screenshot or a Jira attachment). The fusion LLM never sees these; they are
+ * rendered deterministically by the web UI next to citations and sources.
+ */
+export interface SnippetImage {
+  /** sha256 of the image bytes — the media id at the owning agent. */
+  id: string;
+  /** Proxy URL relative to the API origin: /api/media/{source}/{id}. */
+  url: string;
+  fileName?: string;
+  /** Short description (OCR excerpt or, later, a local VLM caption). */
+  caption?: string | null;
+  mime?: string;
+  width?: number | null;
+  height?: number | null;
+  /** Deep link to the image in its source system, e.g. the Confluence
+   *  attachment preview (`…?preview=/{pageId}/{attachmentId}/{fileName}`).
+   *  The UI prefers this over the owning snippet's url for its "open in
+   *  source" link. */
+  sourceUrl?: string;
+}
+
+/**
+ * Widths a media thumbnail may be requested at, via `?w=` on the media proxy.
+ *
+ * An allow-list, not a free parameter: the width reaches the agent's store,
+ * which renders and caches a file per width, so an open range would let one
+ * crawler fill the disk. Keep in sync with VARIANT_WIDTHS in
+ * `polder_sdk.mediastore` (packages/sdk) — the agent silently serves the
+ * original for anything it does not recognize, so a mismatch here shows up as
+ * thumbnails that are quietly full-size rather than as an error.
+ */
+export const MEDIA_VARIANT_WIDTHS = [256, 512] as const;
+
+export type MediaVariantWidth = (typeof MEDIA_VARIANT_WIDTHS)[number];
+
+export interface AskRequest {
+  question: string;
+  /** Per-agent top-K override; defaults from the configuration when omitted. */
+  topK?: number;
+  /** Which agents to query; defaults to all when omitted. */
+  sources?: AgentSource[];
+  /** When set, persist messages on this thread and feed prior turns as threadSummary to fusion. Omit to auto-create a thread. */
+  threadId?: string;
+}
+
+export interface Citation {
+  /** Refers to a Snippet.id from the same response. */
+  snippetId: string;
+  /** Character offsets in the answer where this citation appears. */
+  positions: number[];
+}
+
+export interface AskMeta {
+  requestId: string;
+  durationMs: number;
+  /** Per-agent wall-clock; null means the agent was skipped or failed. */
+  agentLatencies: Partial<Record<AgentSource, number | null>>;
+  fusionLatencyMs: number;
+  /** Agents that returned an error (with reason). */
+  agentErrors?: Partial<Record<AgentSource, string>>;
+}
+
+/**
+ * Codes of the fixed answers the gateway writes itself instead of a model
+ * answer. The web app shows its own text for a known code; `answer` holds the
+ * English fallback.
+ *   - `no_results`: no agent returned a usable snippet.
+ */
+export const ANSWER_CODES = ['no_results'] as const;
+export type AnswerCode = (typeof ANSWER_CODES)[number];
+
+export interface AskResponse {
+  answer: string;
+  /** Set when `answer` is a fixed gateway answer rather than a model answer. */
+  answerCode?: AnswerCode;
+  citations: Citation[];
+  snippets: Snippet[];
+  meta: AskMeta;
+}
+
+/** Capabilities surface — read by the web app on bootstrap. */
+export interface CapabilitiesResponse {
+  /**
+   * Effective access of THIS user.
+   * Absent when config access.enabled is false: the web app then keeps its
+   * pre-RBAC behavior. Because the response is per user, the API sends it
+   * with `Cache-Control: no-store`.
+   */
+  access?: EffectiveAccess;
+}
+
+export interface HealthResponse {
+  status: 'ok' | 'degraded' | 'error';
+  service: string;
+  version: string;
+}
+
+/* ------------------------------------------------------------------ */
+/* Threads, identity, persistence                                      */
+/* ------------------------------------------------------------------ */
+
+export interface Thread {
+  id: string;
+  title: string;
+  /** Epoch millis. */
+  createdAt: number;
+  updatedAt: number;
+  messageCount: number;
+}
+
+export interface ThreadMessage {
+  id: string;
+  threadId: string;
+  role: 'user' | 'assistant' | 'error';
+  content: string;
+  createdAt: number;
+  citations?: Citation[];
+  snippets?: Snippet[];
+  /**
+   * True when generation stopped before the model finished (fusion timeout,
+   * stalled model, client disconnect): `content` is a partial answer. Absent
+   * for complete answers and for messages persisted before the flag existed.
+   */
+  interrupted?: boolean;
+}
+
+export interface ListThreadsResponse {
+  threads: Thread[];
+}
+
+export interface ThreadDetailResponse {
+  thread: Thread;
+  messages: ThreadMessage[];
+}
+
+export interface CreateThreadRequest {
+  title?: string;
+}
+
+export interface CreateThreadResponse {
+  thread: Thread;
+}
+
+export interface RenameThreadRequest {
+  title: string;
+}
+
+/** Identity surface — read by the web app on bootstrap to learn the current user id. The API may issue a fresh UUID when none is present. */
+export interface WhoAmIResponse {
+  userId: string;
+  /** True when the API just minted a new identity for this client. */
+  newIdentity: boolean;
+}
+
+/**
+ * OIDC login through the API (backend for frontend). A failed
+ * GET /api/auth/callback sends the browser back
+ * to `/?auth_error=<code>`; the web app maps the code to a fixed text and
+ * never renders the query value itself.
+ */
+export const AUTH_CALLBACK_ERRORS = ['forbidden', 'failed', 'cancelled'] as const;
+export type AuthCallbackError = (typeof AUTH_CALLBACK_ERRORS)[number];
+
+/**
+ * Codes on the 401 of the auth guards: sign in (again).
+ *   - `session_missing`: no session cookie;
+ *   - `session_invalid`: the session cookie is invalid or expired;
+ *   - `session_outdated`: the session predates a policy change (roles and
+ *     permissions switched on, or access.sessionsNotBefore); with autoLogin
+ *     the web app may sign in again by itself.
+ */
+export const SESSION_ERROR_CODES = ['session_missing', 'session_invalid', 'session_outdated'] as const;
+export type SessionErrorCode = (typeof SESSION_ERROR_CODES)[number];
+
+/**
+ * Codes on the 403 of the auth guards: signed in, but no access.
+ *   - `group_required`: not a member of a group this route requires;
+ *   - `admin_not_configured`: an admin-only route while no admin group is
+ *     configured.
+ */
+export const AUTH_FORBIDDEN_CODES = ['group_required', 'admin_not_configured'] as const;
+export type AuthForbiddenCode = (typeof AUTH_FORBIDDEN_CODES)[number];
+
+/** Every code an auth guard puts on its 401 or 403. */
+export const AUTH_ERROR_CODES = [...SESSION_ERROR_CODES, ...AUTH_FORBIDDEN_CODES] as const;
+export type AuthErrorCode = (typeof AUTH_ERROR_CODES)[number];
+
+/**
+ * JSON body of an auth guard's 401 or 403: Nest's error shape plus `code`.
+ * The English `message` is for logs and API clients; the web app shows its
+ * own text for `code`.
+ */
+export interface AuthErrorBody {
+  statusCode: 401 | 403;
+  error: 'Unauthorized' | 'Forbidden';
+  message: string;
+  code: AuthErrorCode;
+}
+
+/** Body of the 401 from GET /api/auth/me: Nest's error shape plus the auto-login switch. */
+export interface AuthMeUnauthorizedBody {
+  statusCode: number;
+  message: string | string[];
+  error?: string;
+  /** Set by the auth guards; see SESSION_ERROR_CODES. */
+  code?: SessionErrorCode;
+  /** The identity provider's `autoLogin` setting: may the web app start the SSO login by itself? */
+  autoLogin: boolean;
+}
+
+/** Code of the rate limiter's 429. */
+export const RATE_LIMITED_CODE = 'rate_limited';
+
+/** JSON body of a 429 from the per-user rate limiter; the response also carries `Retry-After`. */
+export interface RateLimitedBody {
+  statusCode: 429;
+  error: 'Too Many Requests';
+  message: string;
+  code: typeof RATE_LIMITED_CODE;
+}
+
+/** Streaming `done` payloads also carry threadId so the web app can file the persisted message under the right thread. */
+export interface DonePayloadWithThread {
+  threadId: string;
+  messageId: string;
+}
+
+/**
+ * Wire contract between the API gateway and the fusion service
+ * (services/fusion, `POST /synthesize` and `POST /synthesize/stream`).
+ */
+export interface FusionRequest {
+  question: string;
+  snippets: Snippet[];
+  /** Optional consolidated context from previous thread turns. */
+  threadSummary?: string;
+}
+
+export interface FusionResponse {
+  answer: string;
+  citations: Citation[];
+  /** Snippet ids referenced by the model that did NOT match any provided snippet; the fusion service strips them from `answer`. */
+  invalidCitations?: string[];
+}
+
+/* ------------------------------------------------------------------ */
+/* Streaming SSE event contract for /api/chat/stream                   */
+/* ------------------------------------------------------------------ */
+
+/** Stable phase identifiers emitted by the gateway during a streaming /api/chat/stream call. */
+export type StreamPhase =
+  | 'gateway.start'
+  | 'agent.confluence.fetching'
+  | 'agent.confluence.done'
+  | 'agent.confluence.skipped'
+  | 'agent.jira.fetching'
+  | 'agent.jira.done'
+  | 'agent.jira.skipped'
+  | 'agent.filesystem.fetching'
+  | 'agent.filesystem.done'
+  | 'agent.filesystem.skipped'
+  | 'fusion.start'
+  | 'fusion.streaming';
+
+export interface PhaseEvent {
+  type: 'phase';
+  phase: StreamPhase;
+  /** Free-form metadata: snippet counts, latency, error reason for `*.skipped`. */
+  meta?: Record<string, string | number>;
+}
+
+/** Incremental token from the fusion model. The consumer concatenates these into the final answer. */
+export interface TokenEvent {
+  type: 'token';
+  text: string;
+}
+
+/** Terminal event with the validated citations, snippets, and full meta. The accumulated tokens form the answer. */
+export interface DoneEvent {
+  type: 'done';
+  citations: Citation[];
+  snippets: Snippet[];
+  meta: AskMeta;
+  invalidCitations?: string[];
+  /** Set when the accumulated tokens are a fixed gateway answer (see AnswerCode). */
+  answerCode?: AnswerCode;
+  /** Identifiers of the persisted thread and assistant message. Absent for calls without a thread. */
+  thread?: DonePayloadWithThread;
+  /**
+   * True when the fusion stream failed after tokens had already arrived. The
+   * accumulated tokens are a partial answer, persisted as such; `citations`
+   * is empty because fusion only computes them on a finished answer. The web
+   * app keeps the partial text and marks it incomplete instead of replacing it
+   * with an error. Absent on normal completion.
+   */
+  interrupted?: boolean;
+}
+
+/**
+ * Codes of the stream `error` event:
+ *   - `no_sources_reached` (source `gateway`, non-fatal): no agent returned a
+ *     snippet; a `no_results` answer follows;
+ *   - `fusion_error` (source `fusion`): the fusion service reported an error
+ *     before the first token;
+ *   - `fusion_unavailable` (source `fusion`, ends the stream): the fusion call
+ *     failed (connection, HTTP status, timeout) before the first token;
+ *   - `stream_failed` (source `fatal`, ends the stream): setup or the agent
+ *     fan-out failed.
+ */
+export const STREAM_ERROR_CODES = [
+  'no_sources_reached',
+  'fusion_error',
+  'fusion_unavailable',
+  'stream_failed',
+] as const;
+export type StreamErrorCode = (typeof STREAM_ERROR_CODES)[number];
+
+/** Terminal error event. Either a per-agent failure (gateway can still continue with partial results) or a fatal error that ends the stream. */
+export interface ErrorEvent {
+  type: 'error';
+  /**
+   * Origin of the error. `'fatal'` ends the stream; non-fatal sources are
+   * warnings the stream survives.
+   */
+  source: AgentSource | 'gateway' | 'fusion' | 'fatal';
+  /** Stable code; the web app shows its own text for it. */
+  code: StreamErrorCode;
+  /** English fallback text or a technical reason; the web app prefers its own text for `code`. */
+  message: string;
+}
+
+export type StreamEvent = PhaseEvent | TokenEvent | DoneEvent | ErrorEvent;
+
+/** One SSE event of the fusion service's `POST /synthesize/stream`. */
+export interface FusionStreamChunk {
+  type: 'token' | 'done' | 'error';
+  /** Present on `token`. */
+  text?: string;
+  /** Present on `done`. */
+  citations?: Citation[];
+  invalidCitations?: string[];
+  /** Present on `error`. */
+  message?: string;
+}
+
+/* ------------------------------------------------------------------ */
+/* Document tools                                                      */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Single source of truth for the wire contract between the web app, the API
+ * gateway (proxy), and the document-tools service (services/document-tools).
+ *
+ * The service binds 127.0.0.1:8007 by default and exposes:
+ *   GET  /healthz           → service + version
+ *   GET  /tools             → DocumentToolsRegistryResponse
+ *   POST /extract  (multipart: file + form-field `tool_id` + optional
+ *                   `options` JSON form-field)        → DocumentExtractResponse
+ *   GET  /jobs/{jobId}                               → DocumentJobStatus
+ *
+ * The API gateway proxies the same surface under /api/documents/** behind
+ * the auth guard and the per-user rate limit.
+ */
+
+/** Whether a tool runs purely on local CPU code (deterministic) or talks to
+ *  a local inference server (LLM-backed). Only deterministic tools ship today. */
+export type DocumentToolKind = 'deterministic' | 'llm';
+
+export interface DocumentTool {
+  /** Stable opaque id, e.g. "pdf-origin". The web app never hardcodes this list. */
+  id: string;
+  /** Display name in the service's configured language (documentTools.language). */
+  label: string;
+  /** Short description in the service's configured language. */
+  description: string;
+  /** MIME types this tool can consume (e.g. ["application/pdf"]). */
+  supportedMime: string[];
+  kind: DocumentToolKind;
+  /** Wall-clock estimate the web app shows in the picker. */
+  estimatedSeconds: number;
+  /** Bumped when extractor logic changes — surfaced in result payloads for audit. */
+  extractionVersion: number;
+}
+
+export interface DocumentToolsRegistryResponse {
+  tools: DocumentTool[];
+}
+
+export type DocumentJobStatusKind = 'queued' | 'running' | 'done' | 'error';
+
+/** Acknowledgement returned by POST /extract. The actual work happens in the
+ *  single-worker queue; the web app polls GET /jobs/{jobId}. */
+export interface DocumentExtractResponse {
+  jobId: string;
+  toolId: string;
+  status: DocumentJobStatusKind;
+  /** Number of jobs still waiting in front of this one (0 once running). */
+  position: number;
+  /** Total queue depth when the job was accepted. */
+  queueSize: number;
+  /** English status text from the service; informational only. */
+  message: string;
+}
+
+/** Per-page evidence row, surfaced in the collapsible evidence section of the UI. */
+export interface DocumentEvidence {
+  page: number;
+  /** 0..1 — extractor's own confidence on this evidence row. */
+  confidence: number;
+  snippet: string;
+}
+
+/** Tool-specific payload — the web app renders a tool-specific component keyed
+ *  on `toolId`. Each tool ships its own typed payload narrowed below. */
+export interface DocumentToolResultBase {
+  toolId: string;
+  /** 0..1 — best confidence across all evidence rows for the primary answer. */
+  bestConfidence: number;
+  evidence: DocumentEvidence[];
+  /** Bumped when extractor logic changes — surfaced for audit + cache busting. */
+  extractionVersion: number;
+}
+
+/** Result payload of the `pdf-origin` tool. Codes are ISO 3166-1 alpha-2; the United Kingdom is `GB`. */
+export interface PdfOriginPayload {
+  /** Countries of origin. */
+  originCountries: string[];
+  /** Countries of dispatch (shipping). */
+  dispatchCountries: string[];
+}
+
+export interface PdfOriginResult extends DocumentToolResultBase {
+  toolId: 'pdf-origin';
+  payload: PdfOriginPayload;
+}
+
+/** Future tools extend this union. */
+export type DocumentToolResult = PdfOriginResult;
+
+export interface DocumentJobStatus {
+  jobId: string;
+  toolId: string;
+  status: DocumentJobStatusKind;
+  /** SHA-256 of the uploaded bytes — never the filename, never the content. */
+  fileSha256: string;
+  fileSizeBytes: number;
+  /** Epoch millis. */
+  createdAt: number;
+  startedAt: number | null;
+  finishedAt: number | null;
+  /** Wall-clock breakdown — null until the job has reached the running phase. */
+  queueSeconds: number | null;
+  runSeconds: number | null;
+  totalSeconds: number;
+  /** Live queue snapshot — useful for the "you are #N in line" copy. */
+  position: number;
+  queueSize: number;
+  isBusy: boolean;
+  /** Populated when status === 'done'. */
+  result: DocumentToolResult | null;
+  /** Populated when status === 'error'. Free-form, never echoes filename or content. */
+  error: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Roles and permissions (RBAC).
+//
+// A role binds one identity-provider group (the OIDC `groups` claim) to a
+// policy: which agent sources and which features its members get. Two system
+// roles always exist:
+//   - `admin` ("Administrator"): the configured adminGroup. All sources and
+//     features; nothing about it is editable.
+//   - `default` ("Standard"): members of the configured requiredGroup who
+//     match no active custom role (everyone, when SSO is off).
+// The web app can name the system roles by `kind` in its own language.
+// Matched custom roles add up: union of sources and features. There are no
+// explicit denials, and `default` does not count once a custom role matches,
+// so a role can be stricter than default.
+//
+// All of it is inert while config access.enabled is false: the API then
+// behaves as before and CapabilitiesResponse.access is absent. Roles live in
+// the database. The admin API is /api/access-admin/** behind
+// RoleGuard + @RequireAdmin(); its error bodies are AccessAdminErrorBody.
+// ---------------------------------------------------------------------------
+
+/**
+ * Features a role can grant:
+ *   - `localChat`: local questions (fan-out + fusion) — POST /api/chat/stream, POST /api/ask;
+ *   - `documents`: document analysis — /api/documents/*.
+ */
+export const ACCESS_FEATURES = ['localChat', 'documents'] as const;
+export type AccessFeature = (typeof ACCESS_FEATURES)[number];
+
+/** `admin` and `default` are the system roles (exactly one row each); every other role is `custom`. */
+export type AccessRoleKind = 'admin' | 'default' | 'custom';
+
+/**
+ * config access.admission — who may open the app while access.enabled
+ * is true. `requiredGroupOrRole`: members of requiredGroup,
+ * adminGroup or the group of an active custom role. `requiredGroup`: members
+ * of requiredGroup or adminGroup only; roles then refine, never admit.
+ */
+export type AccessAdmission = 'requiredGroup' | 'requiredGroupOrRole';
+
+/** Max length of a role's group name: the Active Directory limit for a CN. */
+export const ACCESS_GROUP_NAME_MAX_LENGTH = 64;
+/** Allowed characters of a role's group name; it must also start with an access.roleGroupPrefixes entry. */
+export const ACCESS_GROUP_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 _.-]*$/;
+export const ACCESS_LABEL_MAX_LENGTH = 60;
+export const ACCESS_DESCRIPTION_MAX_LENGTH = 500;
+/** Most custom roles; bounds the group list in the session cookie. */
+export const ACCESS_MAX_CUSTOM_ROLES = 100;
+/**
+ * Largest POST /api/access-admin/import body. Note: above Express's default
+ * 100 kB JSON limit, so that route needs its own body-parser limit.
+ */
+export const ACCESS_IMPORT_MAX_BYTES = 262_144;
+/** GET /api/access-admin/audit page size: the default, and the largest `limit` accepted. */
+export const ACCESS_AUDIT_PAGE_SIZE = 50;
+export const ACCESS_AUDIT_PAGE_MAX = 100;
+
+/** Feature switches of a role, and of the effective access. */
+export interface AccessRoleFeatures {
+  localChat: boolean;
+  documents: boolean;
+}
+
+/** A role as other contracts refer to it. */
+export interface AccessRoleRef {
+  id: string;
+  label: string;
+}
+
+/* ---- effective access (enforcement, capabilities, preview) --------- */
+
+/**
+ * How a user got their access: `admin` (member of adminGroup),
+ * `role` (at least one active custom role matched), `default` (requiredGroup
+ * member without a matching role, or SSO off) or `none` (no access).
+ */
+export type AccessBasis = 'admin' | 'role' | 'default' | 'none';
+
+/**
+ * Why a feature the user's roles grant is switched off anyway:
+ *   - `no_sources`: localChat granted, but none of the granted sources is a
+ *     configured agent;
+ *   - `no_chat`: documents granted, but localChat is not effectively on — a
+ *     document is analyzed from the chat composer, so without chat there is
+ *     no way to use it.
+ */
+export type AccessUnavailableReason = 'no_sources' | 'no_chat';
+
+export interface AccessUnavailableFeature {
+  feature: AccessFeature;
+  reason: AccessUnavailableReason;
+}
+
+/**
+ * The resolved access of one user — exactly what the server enforces. One
+ * pure resolver produces it for enforcement, capabilities and the admin
+ * preview, so the preview never promises more than the server allows.
+ */
+export interface EffectiveAccess {
+  basis: AccessBasis;
+  /**
+   * The roles that contributed, for the "my access" view (own data only):
+   * `admin` → the admin role plus any matched custom roles; `role` → the
+   * matched custom roles; `default` → the default role; `none` → [].
+   */
+  roles: AccessRoleRef[];
+  /** Granted sources that are configured agents, in AGENT_SOURCES order. The admin role's 'all' is expanded here. */
+  sources: AgentSource[];
+  /**
+   * Effective switches, after the corrections: localChat is false without a
+   * source, documents is false when localChat is not left. The server
+   * enforces exactly these.
+   */
+  features: AccessRoleFeatures;
+  /**
+   * Features a contributing role grants that the corrections switched off.
+   * The web app greys these out with an explanation instead of hiding them.
+   * Empty when nothing was corrected.
+   */
+  unavailable: AccessUnavailableFeature[];
+}
+
+/* ---- policy 403 (every enforced route) ------------------------------ */
+
+/**
+ * `no_access_role`: the resolution gave basis 'none' (e.g. admitted via a
+ * role that has since been deleted). `feature_not_granted`,
+ * `source_not_granted`: the request needs something the user's effective
+ * access lacks; the matching field of AccessDeniedBody names it. A
+ * granted-but-unavailable feature (AccessUnavailableFeature) is
+ * `feature_not_granted` too.
+ */
+export const ACCESS_DENIED_CODES = [
+  'no_access_role',
+  'feature_not_granted',
+  'source_not_granted',
+] as const;
+export type AccessDeniedCode = (typeof ACCESS_DENIED_CODES)[number];
+
+/**
+ * Body of a policy 403. Streaming routes send it as JSON before any SSE
+ * header, so the web app can read it from a non-2xx response. The message
+ * names only what was asked for, never other roles or groups.
+ */
+export interface AccessDeniedBody {
+  statusCode: 403;
+  code: AccessDeniedCode;
+  /** English fallback text; the web app shows its own text for `code`. */
+  message: string;
+  /** Set with `feature_not_granted`. */
+  feature?: AccessFeature;
+  /** Set with `source_not_granted`. */
+  source?: AgentSource;
+}
+
+/* ---- admin API: /api/access-admin/** -------------------------------- */
+
+/**
+ * A role as the admin API returns it (GET /roles, GET /roles/:id).
+ *
+ * System roles:
+ *   - `admin`: bound to the configured adminGroup, never to a
+ *     stored group. `sources` is always 'all', every feature is on and it is
+ *     always enabled. Nothing about it is editable.
+ *   - `default`: everything but the binding is editable; always enabled;
+ *     cannot be deleted.
+ */
+export interface AccessRole {
+  /** uuid v4. */
+  id: string;
+  kind: AccessRoleKind;
+  /**
+   * Custom roles: the identity-provider group as entered (case kept, matched
+   * case-insensitively). System roles: null — their groups come from config,
+   * see AccessStatusResponse.adminGroup / requiredGroup.
+   */
+  groupName: string | null;
+  label: string;
+  /** '' when none. */
+  description: string;
+  /** False = ignored by resolution and admission. Custom roles only; always true on system roles. */
+  enabled: boolean;
+  /** 'all' on the admin role only (includes agents added later); otherwise distinct configured agents. */
+  sources: AgentSource[] | 'all';
+  features: AccessRoleFeatures;
+  /** Optimistic-concurrency token, +1 on every write. Send it back in the PUT body. */
+  version: number;
+  /** Epoch ms. */
+  createdAt: number;
+  /** Epoch ms. */
+  updatedAt: number;
+  /** OIDC `sub` of the last writer, or 'system' for the seed. */
+  updatedBy: string;
+}
+
+/** GET /roles — system roles first (admin, default), then custom roles by label (case-insensitive). */
+export interface AccessRolesResponse {
+  roles: AccessRole[];
+}
+
+/**
+ * Body of POST /roles (creates a custom role) and PUT /roles/:id (full
+ * replacement). The server trims groupName, label and description, then
+ * enforces every rule below; the admin UI checks the same rules up front.
+ * The first broken rule is a 400 AccessAdminErrorBody with
+ * `field` set, e.g. "groupName" or "sources[1]".
+ *
+ * - groupName — custom: required, 1…ACCESS_GROUP_NAME_MAX_LENGTH chars,
+ *   matches ACCESS_GROUP_NAME_PATTERN, starts with an access.roleGroupPrefixes
+ *   entry, is neither requiredGroup nor adminGroup, and is unique (409
+ *   `duplicate`); all compared case-insensitively. System roles: null.
+ * - label — required, ≤ ACCESS_LABEL_MAX_LENGTH chars, unique across all
+ *   roles, case-insensitive (409 `duplicate`).
+ * - description — ≤ ACCESS_DESCRIPTION_MAX_LENGTH chars; '' allowed.
+ * - sources — distinct entries of AccessStatusResponse.agents; at least one
+ *   when features.localChat is true. 'all' is valid only for, and required
+ *   on, the admin role.
+ * - features — both keys.
+ * - admin role — any difference from the stored role is 400 `immutable`.
+ * - default role — enabled must stay true.
+ * - version — PUT: required, the AccessRole.version the edit started from; a
+ *   stale one is 409 `version_conflict`. POST: must be absent.
+ */
+export interface UpsertAccessRoleRequest {
+  groupName: string | null;
+  label: string;
+  description: string;
+  enabled: boolean;
+  sources: AgentSource[] | 'all';
+  features: AccessRoleFeatures;
+  version?: number;
+}
+
+/**
+ * Non-blocking remarks after a save or an import:
+ *   - `relogin_required`: the group binding is new or changed; users who are
+ *     signed in now get the role only after signing in again (≤ 8 h).
+ */
+export type AccessRoleNoticeCode = 'relogin_required';
+
+export interface AccessRoleNotice {
+  code: AccessRoleNoticeCode;
+  /** Set in import results: the role the notice is about. */
+  roleLabel?: string;
+}
+
+/**
+ * Answer of POST /roles (201) and PUT /roles/:id (200). DELETE /roles/:id
+ * answers 204; on a system role it is 400 `system_role`.
+ */
+export interface AccessRoleSaveResponse {
+  role: AccessRole;
+  notices: AccessRoleNotice[];
+}
+
+/**
+ * Body of POST /preview: "what would a user with these
+ * memberships get?". Everything is optional; an empty body describes a user
+ * in no relevant group.
+ */
+export interface AccessPreviewRequest {
+  /** Custom-role ids from GET /roles: simulate membership of each role's group. System roles go via the flags below. */
+  roleIds?: string[];
+  /** Free group names, matched case-insensitively as at login. */
+  groups?: string[];
+  /** Member of the configured requiredGroup. */
+  inRequiredGroup?: boolean;
+  /** Member of the configured adminGroup. */
+  inAdminGroup?: boolean;
+}
+
+/**
+ * The gate that lets a user in, first match wins: `admin_group`, then
+ * `required_group`, then `role` (the latter only under admission
+ * requiredGroupOrRole).
+ */
+export type AccessAdmittedVia = 'admin_group' | 'required_group' | 'role';
+
+/** Which roles grant a source. */
+export interface AccessProvenanceSource {
+  source: AgentSource;
+  grantedBy: AccessRoleRef[];
+}
+
+/** Which roles grant a feature (listed even when the feature is in `unavailable`). */
+export interface AccessProvenanceFeature {
+  feature: AccessFeature;
+  grantedBy: AccessRoleRef[];
+}
+
+/** A grant from a contributing role that the resolver dropped, with the reason. */
+export interface AccessIgnoredGrant {
+  kind: 'source';
+  /** A string, not an AgentSource: it can be an agent that no longer exists. */
+  source: string;
+  reason: 'not_configured';
+  grantedBy: AccessRoleRef[];
+}
+
+/** Per part of the effective access: which role supplies it. */
+export interface AccessProvenance {
+  sources: AccessProvenanceSource[];
+  features: AccessProvenanceFeature[];
+  ignored: AccessIgnoredGrant[];
+}
+
+/** Answer of POST /preview. Computed by the same resolver as enforcement, also while access.enabled is false. */
+export interface AccessPreviewResponse {
+  /** Whether the login gate under the configured access.admission would let this user in. */
+  admitted: boolean;
+  /** Null when not admitted. */
+  admittedVia: AccessAdmittedVia | null;
+  /** What enforcement would apply. When `admitted` is false: basis 'none' with nothing granted. */
+  access: EffectiveAccess;
+  /** Empty lists when not admitted. */
+  provenance: AccessProvenance;
+  /** Request groups that match no active custom role and are neither requiredGroup nor adminGroup — a typo hint. */
+  unmatchedGroups: string[];
+}
+
+/**
+ * GET /status: the config side of access control plus the live policy
+ * version. The admin pages show a banner while `enabled` is false.
+ */
+export interface AccessStatusResponse {
+  /** config access.enabled. */
+  enabled: boolean;
+  admission: AccessAdmission;
+  roleGroupPrefixes: string[];
+  /** Agents configured under `agents`, in AGENT_SOURCES order: the only sources a role can grant. */
+  agents: AgentSource[];
+  /** The configured requiredGroup; null when SSO is off. */
+  requiredGroup: string | null;
+  /** The configured adminGroup; null when not configured. */
+  adminGroup: string | null;
+  /** config access.sessionsNotBefore as ISO-8601 UTC, or null. */
+  sessionsNotBefore: string | null;
+  /** In-memory counter, +1 on every policy write since the API started. */
+  policyVersion: number;
+}
+
+/* ---- audit log (GET /audit) ----------------------------------------- */
+
+export type AccessAuditAction =
+  'role.created' | 'role.updated' | 'role.deleted' | 'import.applied' | 'seed';
+
+export interface AccessAuditEntryBase {
+  id: string;
+  /** Epoch ms; the UI shows it in the viewer's time zone. */
+  createdAt: number;
+  /** OIDC `sub`, or 'system' for the seed. */
+  actorSub: string;
+  /** preferred_username; '' for the seed. */
+  actorName: string;
+  /** Role id; '' for an import. */
+  targetId: string;
+  /** Role label at the time; '' for an import. */
+  targetLabel: string;
+  requestId: string;
+}
+
+/**
+ * One append-only audit row, discriminated on `targetType`. `before`/`after`
+ * are full snapshots; the UI derives the per-field diff client-side. Never
+ * contains question or answer text.
+ */
+export type AccessAuditEntry =
+  | (AccessAuditEntryBase & {
+      targetType: 'role';
+      action: 'role.created' | 'role.updated' | 'role.deleted' | 'seed';
+      /** Null for role.created and seed. */
+      before: AccessRole | null;
+      /** Null for role.deleted. */
+      after: AccessRole | null;
+    })
+  | (AccessAuditEntryBase & {
+      targetType: 'import';
+      action: 'import.applied';
+      before: AccessPolicyData;
+      after: AccessPolicyData;
+    });
+
+/** Query of GET /audit. */
+export interface AccessAuditQuery {
+  /** `nextCursor` of the previous page; omit for the newest page. */
+  cursor?: string;
+  /** 1…ACCESS_AUDIT_PAGE_MAX; default ACCESS_AUDIT_PAGE_SIZE. */
+  limit?: number;
+  /** Only rows about this role (targetType 'role'). */
+  roleId?: string;
+}
+
+/** Answer of GET /audit, newest first. */
+export interface AccessAuditPage {
+  entries: AccessAuditEntry[];
+  /** Opaque; pass as `cursor` for the next, older page. Null on the last page. */
+  nextCursor: string | null;
+}
+
+/* ---- export / import (GET /export, POST /import) ------------------- */
+
+/** A role in an export: the stored fields without id and bookkeeping, so exports diff cleanly. */
+export interface AccessExportRole {
+  kind: AccessRoleKind;
+  groupName: string | null;
+  label: string;
+  description: string;
+  enabled: boolean;
+  sources: AgentSource[] | 'all';
+  features: AccessRoleFeatures;
+}
+
+/** The whole policy: roles (admin, default, then custom by groupName, case-insensitive). */
+export interface AccessPolicyData {
+  roles: AccessExportRole[];
+}
+
+/** The export format: the roles of the policy. */
+export interface AccessExportV1 extends AccessPolicyData {
+  schemaVersion: 1;
+  /** ISO-8601 UTC. */
+  exportedAt: string;
+}
+
+/** Answer of GET /export and the `data` of POST /import. */
+export type AccessExport = AccessExportV1;
+
+/**
+ * Body of POST /import (at most ACCESS_IMPORT_MAX_BYTES, else 413
+ * `too_large`; strict schema: an unknown key at any level is 400 `invalid`).
+ * An import REPLACES the policy:
+ *   - system roles are matched on `kind`; `data` needs exactly one admin and
+ *     one default role. The admin role must not differ (400 `immutable`
+ *     otherwise);
+ *   - custom roles are matched on groupName (case-insensitive): a match is
+ *     updated in place (id kept, version +1), a new one is created, and a
+ *     stored custom role missing from `data` is deleted.
+ * Every role must pass the UpsertAccessRoleRequest rules. `dryRun: true`
+ * writes nothing; `dryRun: false` applies everything in one transaction with
+ * one `import.applied` audit row.
+ */
+export interface AccessImportRequest {
+  dryRun: boolean;
+  data: AccessExport;
+}
+
+/** A role the import changes. `before`/`after` feed the same diff formatter as the audit log. */
+export interface AccessImportRoleChange {
+  change: 'create' | 'update' | 'delete';
+  kind: AccessRoleKind;
+  /** The label after the import; for a delete, the current one. */
+  label: string;
+  /** Null for a create. */
+  before: AccessExportRole | null;
+  /** Null for a delete. */
+  after: AccessExportRole | null;
+}
+
+/** Answer of POST /import, for a dry run and for an apply alike. */
+export interface AccessImportResult {
+  dryRun: boolean;
+  /** Only roles that change; empty = nothing to do. */
+  roles: AccessImportRoleChange[];
+  unchangedRoles: number;
+  notices: AccessRoleNotice[];
+  /** Apply only: id of the `import.applied` audit row. Null on a dry run or when nothing changed. */
+  auditId: string | null;
+}
+
+/**
+ * Error codes of the admin API:
+ *   - `invalid` (400): a validation rule failed, `field` names it;
+ *   - `immutable` (400): a fixed part of a system role would change;
+ *   - `duplicate` (409): group name or label already in use, `field` says which;
+ *   - `version_conflict` (409): the role changed since it was loaded; reload it;
+ *   - `not_found` (404): unknown role id;
+ *   - `system_role` (400): DELETE on the admin or default role;
+ *   - `too_many_roles` (400): POST beyond ACCESS_MAX_CUSTOM_ROLES;
+ *   - `too_large` (413): import body above ACCESS_IMPORT_MAX_BYTES.
+ */
+export type AccessAdminErrorCode =
+  | 'invalid'
+  | 'immutable'
+  | 'duplicate'
+  | 'version_conflict'
+  | 'not_found'
+  | 'system_role'
+  | 'too_many_roles'
+  | 'too_large';
+
+/** Error body of /api/access-admin/**. A non-admin gets the RoleGuard's plain 403 instead. */
+export interface AccessAdminErrorBody {
+  statusCode: number;
+  code: AccessAdminErrorCode;
+  /** English, admin-facing fallback; `code` and `field` identify the rule. */
+  message: string;
+  /** Dotted path of the offending field, e.g. "groupName" or "roles[3].sources[0]". */
+  field?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Error bodies of the other routes (ask, chat, threads, documents, media).
+// ---------------------------------------------------------------------------
+
+/**
+ * Codes of `ApiErrorBody`:
+ *   - `invalid_request` (400): a request field is missing or malformed;
+ *     `field` names it (POST /api/ask, POST /api/chat/stream, /api/threads);
+ *   - `thread_not_found` (404): unknown thread id, or a thread of another user;
+ *   - `access_policy_unavailable` (503): the role policy cannot be read;
+ *   - `document_tool_missing` (400): POST /api/documents/extract without `tool_id`;
+ *   - `document_file_missing` (400): no file, or an empty one;
+ *   - `document_too_large` (413): above documentTools.maxFileSizeMb;
+ *   - `document_type_not_allowed` (415): MIME type not in documentTools.allowedMimeTypes;
+ *   - `document_content_mismatch` (415): the leading bytes do not match the MIME type;
+ *   - `document_job_id_invalid` (400): the job id is not a UUIDv4;
+ *   - `document_service_unavailable` (503): the document-tools service is unreachable;
+ *   - `document_service_rejected` (4xx, status passed through): the service refused
+ *     the request, e.g. an unknown tool or job; `message` carries its reason;
+ *   - `document_service_error` (502): the service failed;
+ *   - `media_invalid_request` (400): unknown media source or malformed media id;
+ *   - `media_not_found` (404): the agent has no image with this id;
+ *   - `media_source_unavailable` (502): the agent is unreachable;
+ *   - `media_source_rejected` (502): the agent answered with something that is
+ *     not a valid image.
+ *
+ * Multer's own 413 for an upload above the size cap carries no code; treat a
+ * 413 without one as `document_too_large`.
+ */
+export const API_ERROR_CODES = [
+  'invalid_request',
+  'thread_not_found',
+  'access_policy_unavailable',
+  'document_tool_missing',
+  'document_file_missing',
+  'document_too_large',
+  'document_type_not_allowed',
+  'document_content_mismatch',
+  'document_job_id_invalid',
+  'document_service_unavailable',
+  'document_service_rejected',
+  'document_service_error',
+  'media_invalid_request',
+  'media_not_found',
+  'media_source_unavailable',
+  'media_source_rejected',
+] as const;
+export type ApiErrorCode = (typeof API_ERROR_CODES)[number];
+
+/** Error body of the routes above. The web app shows its own text for `code`. */
+export interface ApiErrorBody {
+  statusCode: number;
+  code: ApiErrorCode;
+  /** English fallback text. */
+  message: string;
+  /** The offending request field, when one is to blame. */
+  field?: string;
+}
+
+// --- Agent HTTP contract v1 (draft) -------------------------------------------------------
+// See docs/architecture/overview.md. Shapes may still change before v0.1.0.
 
 /** What an agent can do, as declared in its `agent.yaml` manifest. */
 export type AgentCapability = 'search' | 'ask' | 'ingest' | 'media';

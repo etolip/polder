@@ -1,0 +1,34 @@
+# Dutch text of the answer path (rag/synthesize.py). Keys mirror locales/en/rag.yaml; a key
+# missing here falls back to English.
+rag:
+  synthesize:
+    system_prompt: >-
+      Je bent een interne kennisassistent, gebaseerd op de Confluence-documentatie.
+      Beantwoord de vraag uitsluitend op basis van de gegeven Confluence-bronnen hieronder.
+      Citeer elke bewering met [n], waarbij n het bron-nummer is dat boven het fragment staat.
+      Als de bronnen geen of onvoldoende antwoord bieden, zeg dat expliciet — verzin niets.
+      Als je niet zeker bent welke bron iets onderbouwt, citeer dan niet.
+      Antwoord in het Nederlands, gestructureerd en bondig.
+      Geef waar relevant de Confluence-space en paginatitel mee.
+    followup_context: >-
+      Het volgende is een vervolgvraag op een eerder gesprek over interne documentatie.
+      Gebruik de eerder gegeven Confluence-bronnen en het eerdere gesprek als context.
+      Citeer bronnen met [n]. Als de bronnen geen antwoord bieden op de vervolgvraag,
+      zeg dat expliciet.
+    source_label: "Bron [{idx}]:"
+    title_label: "  Titel: {title}"
+    space_label: "  Space: {space}"
+    page_id_label: "  Pagina-ID: {page_id}"
+    url_label: "  URL: {url}"
+    fragment_label: "  Fragment: {fragment}"
+    question_label: "Vraag: {question}"
+    answer_label: "Antwoord (citeer bronnen met [n]):"
+    user_turn: "Gebruiker: {text}"
+    assistant_turn: "Assistent: {text}"
+    conversation_header: "--- Gesprek ---"
+    untitled: "(geen titel)"
+    disabled: "Research mode staat uit in config.yaml (research.enabled: false)."
+    no_sources: "Geen relevante Confluence-bronnen gevonden voor deze vraag."
+    generation_failed: "Fout bij het genereren van het antwoord: {error}"
+    empty_answer: "Het model gaf een leeg antwoord. Probeer de vraag specifieker te formuleren."
+    followup_no_sources: "Geen bronnen beschikbaar. Start eerst een nieuw onderzoek."

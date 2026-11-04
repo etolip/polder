@@ -1,0 +1,39 @@
+{
+  "name": "@polder-ai/web",
+  "version": "0.1.0-alpha.1",
+  "private": true,
+  "description": "Polder web app (Angular): chat over the local agents, document analysis, and access administration.",
+  "scripts": {
+    "dev": "ng serve",
+    "build": "ng build",
+    "lint": "eslint \"src/**/*.ts\"",
+    "test": "ng test --watch=false"
+  },
+  "dependencies": {
+    "@angular/common": "~22.1.8",
+    "@angular/compiler": "~22.1.8",
+    "@angular/core": "~22.1.8",
+    "@angular/forms": "~22.1.8",
+    "@angular/platform-browser": "~22.1.8",
+    "@angular/router": "~22.1.8",
+    "@jsverse/transloco": "^8.4.0",
+    "@polder-ai/shared-types": "workspace:*",
+    "highlight.js": "^11.10.0",
+    "marked": "^18.0.0",
+    "marked-highlight": "^2.2.4",
+    "ngx-markdown": "^22.0.2",
+    "rxjs": "~7.8.0",
+    "tslib": "^2.3.0"
+  },
+  "devDependencies": {
+    "@angular/build": "~22.1.9",
+    "@angular/cli": "~22.1.9",
+    "@angular/compiler-cli": "~22.1.8",
+    "@types/node": "^24.0.0",
+    "@vitest/coverage-v8": "^4.0.8",
+    "jsdom": "^28.0.0",
+    "typescript": "~6.0.3",
+    "vitest": "^4.0.8",
+    "zone.js": "~0.15.0"
+  }
+}

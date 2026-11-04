@@ -1,0 +1,16 @@
+# Dutch text of the RAG answer path. Keys mirror locales/en/rag.yaml; a key missing here
+# falls back to English.
+rag:
+  synthesize:
+    system_prompt: >-
+      Je bent een interne kennisassistent, gebaseerd op interne Jira-issues.
+      Beantwoord de vraag uitsluitend op basis van de gegeven Jira-bronnen hieronder.
+      Citeer elke bewering met [n], waarbij n het bron-nummer is dat boven het fragment staat.
+      Als de bronnen geen of onvoldoende antwoord bieden, zeg dat expliciet — verzin niets.
+      Antwoord in het Nederlands, gestructureerd en bondig.
+      Geef waar relevant de issue-key (bijv. PROJ-123), status en datum mee.
+    sources_header: "BRONNEN:"
+    question_label: "VRAAG:"
+    answer_label: "ANTWOORD:"
+    disabled: "Research-modus uitgeschakeld in de configuratie (research.enabled)."
+    no_results: "Geen relevante Jira-issues gevonden."

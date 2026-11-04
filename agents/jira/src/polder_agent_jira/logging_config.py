@@ -1,0 +1,59 @@
+"""Structured logging configuration for the Jira agent."""
+
+from __future__ import annotations
+
+import logging
+import sys
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+# python-json-logger 3.x exposes the formatter at `pythonjsonlogger.json`;
+# 2.x kept it at `pythonjsonlogger.jsonlogger`. Support both, since the
+# dependency floor is >=2.0.
+try:
+    from pythonjsonlogger import json as json_logger
+except ImportError:  # pragma: no cover — 2.x fallback
+    from pythonjsonlogger import jsonlogger as json_logger  # type: ignore[no-redef, unused-ignore]
+
+from polder_agent_jira.config import LoggingConfig
+
+
+def setup_logging(config: LoggingConfig) -> logging.Logger:
+    """Configure structured logging with file and console handlers."""
+    logger = logging.getLogger("jira")
+    logger.setLevel(getattr(logging, config.level.upper(), logging.INFO))
+
+    log_path = Path(config.file)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    file_handler = RotatingFileHandler(
+        config.file,
+        maxBytes=config.max_bytes,
+        backupCount=config.backup_count,
+        # Explicit UTF-8: without it Windows falls back to the ANSI codepage,
+        # which mangles non-ASCII text in log lines (issue summaries, file
+        # names) and drops arrows (→) entirely with a logging error.
+        encoding="utf-8",
+    )
+    if config.format == "json":
+        json_fmt = json_logger.JsonFormatter(
+            "%(asctime)s %(name)s %(levelname)s %(message)s",
+            timestamp=True,
+        )
+        file_handler.setFormatter(json_fmt)
+    else:
+        file_handler.setFormatter(
+            logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+        )
+    logger.addHandler(file_handler)
+
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setFormatter(
+        logging.Formatter(
+            "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+            datefmt="%H:%M:%S",
+        )
+    )
+    logger.addHandler(console_handler)
+
+    return logger

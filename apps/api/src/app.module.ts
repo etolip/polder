@@ -1,0 +1,131 @@
+/**
+ * Root application module.
+ *
+ * Wires up:
+ *   - ConfigModule (the validated platform config, see config/configuration.ts)
+ *   - LoggerModule (pino; level from POLDER_LOG_LEVEL or api.logLevel)
+ *   - ThrottlerModule (per-user rate limit from `rateLimit`)
+ *   - PersistenceModule (TypeORM DataSource + repositories)
+ *   - IdentityModule (cookie/UUID middleware + /api/whoami)
+ *   - ThreadsModule (/api/threads CRUD)
+ *   - CorrelationIdMiddleware (X-Request-ID propagation)
+ *   - HttpsEnforceMiddleware (HTTPS redirect, opt-in via identity.requireHttps)
+ *   - IdentityMiddleware (cookie + UUID + req.userId for downstream use)
+ *   - HealthController (/healthz)
+ *   - AccessModule (roles and permissions: policy, enforcement helpers, seed)
+ */
+
+import { MiddlewareConsumer, Module, NestModule } from '@nestjs/common';
+import { APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
+import { ConfigModule, ConfigService } from '@nestjs/config';
+import { ThrottlerModule } from '@nestjs/throttler';
+import { LoggerModule } from 'nestjs-pino';
+import type { Request } from 'express';
+
+import { loadConfig, PolderConfig } from './config/configuration';
+import { CorrelationIdMiddleware } from './common/correlation-id.middleware';
+import { LOG_REDACT_CENSOR, LOG_REDACT_PATHS, logLevelFromEnv } from './common/log-redact';
+import { SlowRequestInterceptor } from './common/slow-request.interceptor';
+import { UserThrottlerGuard } from './common/user-throttler.guard';
+import { HealthController } from './health/health.controller';
+import { AskModule } from './ask/ask.module';
+import { AuthModule } from './auth/auth.module';
+import { ChatModule } from './chat/chat.module';
+import { CapabilitiesModule } from './capabilities/capabilities.module';
+import { PersistenceModule } from './persistence/persistence.module';
+import { IdentityModule } from './identity/identity.module';
+import { IdentityMiddleware } from './identity/identity.middleware';
+import { HttpsEnforceMiddleware } from './identity/https-enforce.middleware';
+import { ThreadsModule } from './threads/threads.module';
+import { DocumentsModule } from './documents/documents.module';
+import { MediaModule } from './media/media.module';
+import { AccessModule } from './access/access.module';
+
+// OIDC sign-in is opt-in via identity.keycloak.enabled. When disabled the AuthModule is not
+// imported, so the /api/auth/* routes do not exist, no client secret is required, and the
+// anonymous UUID-cookie identity is the only identity source (loopback only, see the config).
+const _bootCfg = loadConfig();
+const authModules = _bootCfg.identity.keycloak?.enabled ? [AuthModule.forRoot()] : [];
+
+@Module({
+  imports: [
+    ConfigModule.forRoot({
+      isGlobal: true,
+      load: [() => loadConfig()],
+    }),
+    LoggerModule.forRootAsync({
+      inject: [ConfigService],
+      useFactory: (cfg: ConfigService) => {
+        const apiCfg = cfg.get<PolderConfig['api']>('api');
+        const level = logLevelFromEnv() ?? apiCfg?.logLevel ?? 'info';
+        // Optional file-based rotation via pino-roll; off by default
+        // (observability.logRotation).
+        const rotation = cfg.get<PolderConfig['observability']>('observability')?.logRotation;
+        let transport: unknown;
+        if (rotation?.enabled) {
+          transport = {
+            target: 'pino-roll',
+            options: {
+              file: rotation.file,
+              size: rotation.maxSize,
+              frequency: rotation.interval,
+              limit: { count: rotation.maxFiles },
+              mkdir: true,
+            },
+          };
+        } else if (process.env['NODE_ENV'] !== 'production') {
+          transport = { target: 'pino-pretty', options: { singleLine: true } };
+        }
+        return {
+          pinoHttp: {
+            name: 'polder-api',
+            level,
+            genReqId: (req) => (req as Request & { id?: string }).id,
+            // req.remoteAddress is the socket peer: 127.0.0.1 behind a local reverse proxy.
+            // Express req.ip honors X-Forwarded-For from loopback only (trust proxy in
+            // main.ts): the real client.
+            customProps: (req) => ({ clientIp: (req as Request).ip }),
+            // Keep the session JWT (cookie header) and API keys out of the log stream. See
+            // LOG_REDACT_PATHS for the why.
+            redact: {
+              paths: [...LOG_REDACT_PATHS],
+              censor: LOG_REDACT_CENSOR,
+            },
+            transport: transport as undefined,
+          },
+        };
+      },
+    }),
+    ThrottlerModule.forRootAsync({
+      inject: [ConfigService],
+      useFactory: (cfg: ConfigService) => {
+        const rl = cfg.get<PolderConfig['rateLimit']>('rateLimit');
+        return [{ ttl: rl?.ttl ?? 60_000, limit: rl?.limit ?? 30 }];
+      },
+    }),
+    PersistenceModule.forRoot(),
+    AccessModule,
+    IdentityModule,
+    ThreadsModule,
+    AskModule,
+    ChatModule,
+    CapabilitiesModule,
+    DocumentsModule,
+    MediaModule,
+    ...authModules,
+  ],
+  controllers: [HealthController],
+  providers: [
+    // Global rate-limit guard keyed off req.userId rather than the IP.
+    { provide: APP_GUARD, useClass: UserThrottlerGuard },
+    // Global slow-request observability interceptor.
+    { provide: APP_INTERCEPTOR, useClass: SlowRequestInterceptor },
+  ],
+})
+export class AppModule implements NestModule {
+  configure(consumer: MiddlewareConsumer): void {
+    consumer
+      .apply(HttpsEnforceMiddleware, CorrelationIdMiddleware, IdentityMiddleware)
+      .forRoutes('*');
+  }
+}

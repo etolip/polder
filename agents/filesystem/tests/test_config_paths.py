@@ -1,0 +1,224 @@
+"""Configuration file selection and path anchoring.
+
+Covers the load order (explicit path, ``POLDER_FILESYSTEM_CONFIG``, local ``config.yaml``, the
+shipped example with a warning), the shipped example configuration itself, and the rule that
+relative paths resolve against the configuration file's directory. Without that rule an index
+rebuild started from another working directory would find the database but not the shards,
+re-embed the whole corpus, and write a stray data/ tree wherever the command ran.
+"""
+
+from __future__ import annotations
+
+import logging
+import textwrap
+from pathlib import Path
+from urllib.parse import urlparse
+
+import pytest
+
+from polder_agent_filesystem import config as config_mod
+from polder_agent_filesystem.config import (
+    ENV_CONFIG,
+    EXAMPLE_CONFIG_NAME,
+    LOCAL_CONFIG_NAME,
+    load_config,
+    resolve_config_path,
+)
+
+_AGENT_ROOT = Path(__file__).resolve().parents[1]
+_EXAMPLE = _AGENT_ROOT / EXAMPLE_CONFIG_NAME
+_API_KEY_ENV = "POLDER_FILESYSTEM_API_KEY"
+
+
+def _write_minimal_config(directory: Path, index_dir: str) -> Path:
+    config = directory / "config.yaml"
+    config.write_text(
+        textwrap.dedent(f"""
+            embeddings:
+              index_dir: "{index_dir}"
+        """),
+        encoding="utf-8",
+    )
+    return config
+
+
+# --- Path anchoring ----------------------------------------------------------
+
+
+def test_relative_index_dir_is_anchored_to_the_config_directory(tmp_path, monkeypatch):
+    config = _write_minimal_config(tmp_path, "data")
+    # Run from a different working directory, as a console script would.
+    monkeypatch.chdir(tmp_path.parent)
+    settings = load_config(config)
+    resolved = Path(settings.embeddings.index_dir)
+    assert resolved.is_absolute()
+    assert resolved == tmp_path.resolve() / "data"
+
+
+def test_absolute_index_dir_is_left_alone(tmp_path):
+    absolute = tmp_path / "elsewhere" / "shards"
+    config = _write_minimal_config(tmp_path, str(absolute).replace("\\", "/"))
+    settings = load_config(config)
+    assert Path(settings.embeddings.index_dir) == absolute
+
+
+def test_every_relative_path_is_anchored_to_the_config_directory(tmp_path, monkeypatch):
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        textwrap.dedent("""
+            sources:
+              roots:
+                - key: "docs"
+                  path: "./share/docs"
+            storage:
+              database_path: "data/filesystem.db"
+            media:
+              dir: "data/media"
+            potential_domains:
+              log_file: "logs/potential-domains.log"
+              summary_file: "logs/potential-domains.csv"
+            logging:
+              file: "logs/filesystem.log"
+            parsers:
+              libreoffice_path: "soffice"
+        """),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path.parent)
+    settings = load_config(config)
+    base = tmp_path.resolve()
+
+    assert Path(settings.sources.roots[0].path) == base / "share" / "docs"
+    assert Path(settings.storage.database_path) == base / "data" / "filesystem.db"
+    assert Path(settings.media.dir) == base / "data" / "media"
+    assert Path(settings.potential_domains.log_file) == base / "logs" / "potential-domains.log"
+    assert Path(settings.potential_domains.summary_file) == base / "logs" / "potential-domains.csv"
+    assert Path(settings.logging.file) == base / "logs" / "filesystem.log"
+    # A bare executable name stays a PATH lookup.
+    assert settings.parsers.libreoffice_path == "soffice"
+    assert settings.source_path == str(config.resolve())
+
+
+# --- Load order ----------------------------------------------------------------
+
+
+@pytest.fixture
+def agent_dir(tmp_path) -> Path:
+    """A stand-in agent directory with both a local config and the example."""
+    directory = tmp_path / "agent"
+    directory.mkdir()
+    (directory / LOCAL_CONFIG_NAME).write_text("language: en\n", encoding="utf-8")
+    (directory / EXAMPLE_CONFIG_NAME).write_text("language: en\n", encoding="utf-8")
+    return directory
+
+
+def test_an_explicit_path_wins_over_everything(agent_dir, tmp_path, monkeypatch):
+    monkeypatch.setenv(ENV_CONFIG, str(tmp_path / "from-env.yaml"))
+    explicit = tmp_path / "explicit.yaml"
+    assert resolve_config_path(explicit, directory=agent_dir) == explicit
+
+
+def test_the_environment_variable_wins_over_the_local_file(agent_dir, tmp_path, monkeypatch):
+    from_env = tmp_path / "from-env.yaml"
+    monkeypatch.setenv(ENV_CONFIG, str(from_env))
+    assert resolve_config_path(directory=agent_dir) == from_env
+
+
+def test_the_local_config_wins_over_the_example(agent_dir, caplog):
+    with caplog.at_level(logging.WARNING, logger="filesystem.config"):
+        assert resolve_config_path(directory=agent_dir) == agent_dir / LOCAL_CONFIG_NAME
+    assert not caplog.records
+
+
+def test_the_example_is_the_last_resort_and_warns(agent_dir, caplog):
+    (agent_dir / LOCAL_CONFIG_NAME).unlink()
+    with caplog.at_level(logging.WARNING, logger="filesystem.config"):
+        assert resolve_config_path(directory=agent_dir) == agent_dir / EXAMPLE_CONFIG_NAME
+    assert [r.levelno for r in caplog.records] == [logging.WARNING]
+    assert EXAMPLE_CONFIG_NAME in caplog.records[0].getMessage()
+
+
+def test_no_configuration_at_all_is_an_error(tmp_path):
+    with pytest.raises(FileNotFoundError, match=ENV_CONFIG):
+        resolve_config_path(directory=tmp_path)
+
+
+def test_load_config_without_a_path_follows_the_environment_variable(tmp_path, monkeypatch):
+    config = _write_minimal_config(tmp_path, "shards")
+    monkeypatch.setenv(ENV_CONFIG, str(config))
+    settings = load_config()
+    assert settings.source_path == str(config.resolve())
+    assert Path(settings.embeddings.index_dir) == tmp_path.resolve() / "shards"
+
+
+def test_a_missing_explicit_file_is_reported(tmp_path):
+    with pytest.raises(FileNotFoundError, match="does-not-exist"):
+        load_config(tmp_path / "does-not-exist.yaml")
+
+
+def test_the_agent_directory_of_a_source_checkout_holds_the_example():
+    assert config_mod.agent_dir() == _AGENT_ROOT
+    assert (config_mod.agent_dir() / EXAMPLE_CONFIG_NAME).is_file()
+
+
+# --- The shipped example ---------------------------------------------------------
+
+
+@pytest.fixture
+def example_settings(monkeypatch, tmp_path):
+    """The shipped example, loaded from an unrelated working directory."""
+    monkeypatch.setenv(_API_KEY_ENV, "test-key-not-a-secret")
+    monkeypatch.chdir(tmp_path)
+    return load_config(_EXAMPLE)
+
+
+def test_the_example_config_loads(example_settings):
+    s = example_settings
+    assert s.language == "en"
+    assert s.server.api_key == "test-key-not-a-secret"
+    keys = s.domains.keys()
+    assert s.domains.fallback_domain in keys
+    assert len(keys) >= 6
+    assert all(key == key.upper() for key in keys)
+    assert s.parsers.enabled_extensions()
+    assert s.source_path == str(_EXAMPLE.resolve())
+
+
+def test_the_example_resolves_its_data_inside_the_agent(example_settings):
+    s = example_settings
+    agent = _AGENT_ROOT.resolve()
+    assert Path(s.embeddings.index_dir) == agent / "data"
+    assert Path(s.storage.database_path) == agent / "data" / "filesystem.db"
+    assert Path(s.media.dir).is_relative_to(agent)
+    for root in s.sources.roots:
+        assert Path(root.path).is_relative_to(agent / "sample-data"), root.path
+
+
+def test_the_example_binds_and_talks_to_loopback_only(example_settings):
+    s = example_settings
+    assert s.server.host == "127.0.0.1"
+    urls = [
+        s.classifier.ollama_host,
+        s.parsers.ocr.vlm_host,
+        s.embeddings.service_url,
+        s.research.qa_inference_url,
+    ]
+    assert {urlparse(url).hostname for url in urls if url} == {"127.0.0.1"}
+
+
+def test_the_example_starts_without_an_api_key(monkeypatch, tmp_path):
+    """No key is a valid quickstart setup: the admin endpoints are then disabled, not open."""
+    monkeypatch.delenv(_API_KEY_ENV, raising=False)
+    monkeypatch.chdir(tmp_path)
+    assert load_config(_EXAMPLE).server.api_key == ""
+
+
+def test_the_shipped_domains_example_matches_the_schema():
+    import yaml
+
+    data = yaml.safe_load((_AGENT_ROOT / "domains.example.yaml").read_text(encoding="utf-8"))
+    assert set(data) == {"known"}
+    assert 6 <= len(data["known"]) <= 10
+    for domain in data["known"]:
+        assert set(domain) == {"key", "name", "keywords", "path_hints"}
+        assert all(isinstance(term, str) for term in domain["keywords"] + domain["path_hints"])

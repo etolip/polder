@@ -1,0 +1,116 @@
+/**
+ * RerankService — re-orders a list of snippets according to the cross-encoder
+ * scores returned by the rerank service.
+ *
+ * Behavior:
+ *   - When `rerank.enabled` is false → returns snippets unchanged (no HTTP call).
+ *   - When the rerank service responds → returns snippets reordered by score
+ *     and truncated to the service's `topKAfterRerank` (or the override the
+ *     caller passed in).
+ *   - When the rerank service throws (timeout / 5xx / connection refused) →
+ *     logs a WARN and returns snippets unchanged (raw fan-out fallback). The
+ *     fusion call must never fail because the reranker is degraded.
+ *
+ * The original snippet objects are preserved (only their order/length changes)
+ * so all downstream consumers — citations, web app rendering, persistence — keep
+ * working without contract changes.
+ */
+
+import { Inject, Injectable, Logger } from '@nestjs/common';
+import type { Snippet } from '@polder-ai/shared-types';
+
+import type { RerankConfig } from '../config/configuration';
+
+import { RerankClient } from './rerank.client';
+import { RERANK_CONFIG } from './rerank.tokens';
+
+export interface RerankInvocationOptions {
+  requestId?: string;
+  /** Optional override for the configured topKAfterRerank. */
+  topK?: number;
+  /** Forwarded to the HTTP call so SSE-disconnect cancels the in-flight POST. */
+  signal?: AbortSignal;
+}
+
+export interface RerankOutcome {
+  snippets: Snippet[];
+  /** True when the rerank service returned a usable ranking. */
+  applied: boolean;
+  /** Wall-clock latency in ms; null when rerank was skipped. */
+  latencyMs: number | null;
+  /** Reason rerank was skipped or fell back, when applicable. */
+  fallbackReason?: string;
+}
+
+@Injectable()
+export class RerankService {
+  private readonly logger = new Logger(RerankService.name);
+
+  constructor(
+    private readonly client: RerankClient,
+    @Inject(RERANK_CONFIG) private readonly cfg: RerankConfig,
+  ) {}
+
+  /**
+   * Re-rank `snippets` against `query`. Returns the (possibly reordered)
+   * snippets together with metadata describing what happened.
+   */
+  async rerank(
+    query: string,
+    snippets: Snippet[],
+    options: RerankInvocationOptions = {},
+  ): Promise<RerankOutcome> {
+    if (!this.cfg.enabled) {
+      return { snippets, applied: false, latencyMs: null, fallbackReason: 'disabled' };
+    }
+    if (snippets.length === 0) {
+      return { snippets, applied: false, latencyMs: null, fallbackReason: 'no-snippets' };
+    }
+
+    const start = Date.now();
+    try {
+      const response = await this.client.rerank(
+        {
+          query,
+          documents: snippets.map((s) => ({ id: s.id, text: s.text })),
+          topK: options.topK,
+        },
+        options.requestId,
+        options.signal,
+      );
+      const latencyMs = Date.now() - start;
+      // Order matters — the fusion service uses snippet order as a hint
+      // for citation indices in the prompt.
+      const byId = new Map<string, Snippet>(snippets.map((s) => [s.id, s]));
+      const reordered: Snippet[] = [];
+      for (const ranked of response.ranked) {
+        const snippet = byId.get(ranked.id);
+        if (snippet) reordered.push(snippet);
+      }
+      // Defensive: if the reranker dropped every id (mismatched contract),
+      // fall back to the original order so fusion still has something to
+      // chew on.
+      if (reordered.length === 0) {
+        this.logger.warn(
+          `rerank returned zero matching ids (${response.ranked.length} ranked vs ${snippets.length} input); falling back to raw fan-out`,
+        );
+        return {
+          snippets,
+          applied: false,
+          latencyMs,
+          fallbackReason: 'empty-ranking',
+        };
+      }
+      return { snippets: reordered, applied: true, latencyMs };
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.logger.warn(`rerank failed (${message}); falling back to raw fan-out`);
+      return {
+        snippets,
+        applied: false,
+        latencyMs: Date.now() - start,
+        fallbackReason: message,
+      };
+    }
+  }
+}

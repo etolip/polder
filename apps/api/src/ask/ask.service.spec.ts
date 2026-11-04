@@ -1,0 +1,134 @@
+/**
+ * Unit tests for AskService — orchestration over a mocked GatewayService
+ * and FusionService. Verifies the 0-snippet early return and the happy
+ * path with full meta assembly.
+ */
+
+import type { Snippet } from '@polder-ai/shared-types';
+
+import { AskService } from './ask.service';
+import { GatewayService } from '../gateway/gateway.service';
+import { FusionService } from '../fusion/fusion.service';
+import { RerankService } from '../rerank/rerank.service';
+import { ThreadsService } from '../threads/threads.service';
+
+// By default, the test reranker is a pass-through that returns
+// the input snippets unchanged. Individual tests can spy on `rerank` when
+// they need to assert reordering or error fallback.
+const passthroughRerank = {
+  rerank: jest.fn().mockImplementation(async (_q: string, snippets) => ({
+    snippets,
+    applied: false,
+    latencyMs: null,
+    fallbackReason: 'disabled',
+  })),
+} as unknown as RerankService;
+
+const noopThreads = {
+  getOwned: jest.fn(),
+  buildThreadSummary: jest.fn().mockResolvedValue(undefined),
+  create: jest.fn(),
+  persistMessage: jest.fn().mockResolvedValue({ id: 'm-1' }),
+  deriveTitle: jest.fn().mockReturnValue('t'),
+} as unknown as ThreadsService;
+
+function snippet(id: string): Snippet {
+  return { id, source: 'confluence', title: id, url: 'http://x', score: 1, text: id, metadata: {} };
+}
+
+describe('AskService', () => {
+  it('returns the no_results fallback answer when the gateway yields zero snippets', async () => {
+    const gateway = {
+      fanOut: jest
+        .fn()
+        .mockResolvedValue({ snippets: [], latencies: { confluence: 12 }, errors: {} }),
+    } as unknown as GatewayService;
+    const fusion = { synthesize: jest.fn() } as unknown as FusionService;
+    const svc = new AskService(gateway, fusion, passthroughRerank, noopThreads);
+
+    const res = await svc.ask({ question: 'q' }, 'req-1');
+    expect(res.answer).toBe('No information found in the sources.');
+    expect(res.answerCode).toBe('no_results');
+    expect(res.citations).toEqual([]);
+    expect(res.snippets).toEqual([]);
+    expect(res.meta.requestId).toBe('req-1');
+    expect(res.meta.fusionLatencyMs).toBe(0);
+    expect(fusion.synthesize).not.toHaveBeenCalled();
+  });
+
+  it('happy path: calls fusion and assembles full meta with agent latencies', async () => {
+    const snippets = [snippet('conf-1'), snippet('jira-1')];
+    const gateway = {
+      fanOut: jest.fn().mockResolvedValue({
+        snippets,
+        latencies: { confluence: 10, jira: 20, filesystem: null },
+        errors: { filesystem: 'connection refused' },
+      }),
+    } as unknown as GatewayService;
+    const fusion = {
+      synthesize: jest.fn().mockResolvedValue({
+        response: { answer: 'final', citations: [{ snippetId: 'conf-1', positions: [3] }] },
+        fusionLatencyMs: 250,
+      }),
+    } as unknown as FusionService;
+    const svc = new AskService(gateway, fusion, passthroughRerank, noopThreads);
+
+    const res = await svc.ask({ question: 'q' }, 'req-2');
+    expect(res.answer).toBe('final');
+    expect(res.answerCode).toBeUndefined();
+    expect(res.citations).toHaveLength(1);
+    expect(res.snippets).toHaveLength(2);
+    expect(res.meta.fusionLatencyMs).toBe(250);
+    expect(res.meta.agentLatencies.filesystem).toBeNull();
+    expect(res.meta.agentErrors?.filesystem).toMatch(/connection refused/);
+    expect(fusion.synthesize).toHaveBeenCalledWith('q', snippets, 'req-2', undefined);
+  });
+
+  it('forwards the rerankered snippets (and order) to fusion', async () => {
+    const original = [snippet('conf-1'), snippet('jira-1'), snippet('fs-1')];
+    const reordered = [snippet('jira-1'), snippet('conf-1'), snippet('fs-1')];
+    const gateway = {
+      fanOut: jest.fn().mockResolvedValue({
+        snippets: original,
+        latencies: { confluence: 1, jira: 2, filesystem: 3 },
+        errors: {},
+      }),
+    } as unknown as GatewayService;
+    const synth = jest.fn().mockResolvedValue({
+      response: { answer: 'a', citations: [] },
+      fusionLatencyMs: 10,
+    });
+    const fusion = { synthesize: synth } as unknown as FusionService;
+    const reranker = {
+      rerank: jest.fn().mockResolvedValue({
+        snippets: reordered,
+        applied: true,
+        latencyMs: 8,
+      }),
+    } as unknown as RerankService;
+    const svc = new AskService(gateway, fusion, reranker, noopThreads);
+    const res = await svc.ask({ question: 'q' }, 'req-rr');
+    // Fusion received the reordered snippets in the rerankered order.
+    expect(synth).toHaveBeenCalledWith('q', reordered, 'req-rr', undefined);
+    // Response snippets reflect the post-rerank ordering, not the raw fan-out one.
+    expect(res.snippets.map((s) => s.id)).toEqual(['jira-1', 'conf-1', 'fs-1']);
+  });
+
+  it('forwards sources/topK to the gateway', async () => {
+    const gateway = {
+      fanOut: jest.fn().mockResolvedValue({ snippets: [], latencies: {}, errors: {} }),
+    } as unknown as GatewayService;
+    const fusion = { synthesize: jest.fn() } as unknown as FusionService;
+    const svc = new AskService(gateway, fusion, passthroughRerank, noopThreads);
+
+    await svc.ask({ question: 'q', topK: 9, sources: ['jira'] }, 'req-3');
+    expect(gateway.fanOut).toHaveBeenCalledWith(
+      'q',
+      expect.objectContaining({
+        sources: ['jira'],
+        topK: 9,
+        requestId: 'req-3',
+      }),
+    );
+  });
+});

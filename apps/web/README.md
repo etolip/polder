@@ -1,0 +1,151 @@
+# @polder-ai/web: Angular web app
+
+The Polder web app: chat over the local agents with cited answers, document analysis, and the
+access administration (roles, change log). Angular 22 with standalone components, signals,
+zoneless change detection and OnPush. It talks to the API gateway (`apps/api`) and loads nothing
+from third parties.
+
+## Quickstart
+
+```bash
+pnpm --filter @polder-ai/api dev   # gateway on http://127.0.0.1:3000
+pnpm --filter @polder-ai/web dev   # ng serve on http://127.0.0.1:4200
+```
+
+`ng serve` binds to loopback. To serve over TLS, put a certificate in `certs/server.crt` and
+`certs/server.key` at the repository root and run `pnpm --filter @polder-ai/web exec ng serve
+--configuration development,tls`.
+
+The API base URL is derived from the page (`src/environments/environment.ts`): on the default
+port (behind a reverse proxy) the gateway shares the page origin; on an explicit port (dev) it is
+port 3000 of the same host, with the page's scheme.
+
+## Verify
+
+```bash
+pnpm --filter @polder-ai/web lint
+pnpm --filter @polder-ai/web test    # Vitest + jsdom through `ng test`, no browser needed
+pnpm --filter @polder-ai/web build
+```
+
+Every TestBed gets Transloco with the English catalog (`src/test-providers.ts`, the
+`providersFile` of the test target), so specs assert English texts.
+
+## Adding translations
+
+The app uses [Transloco](https://jsverse.gitbook.io/transloco/) (`@jsverse/transloco`). English
+is the default and the fallback; Dutch (`nl`) is available. The start language is the user's
+stored choice (`localStorage` key `polder.lang`), else the first browser language the app ships,
+else English. `<html lang>` follows the active language. The switch sits next to the theme toggle
+(`components/language-switch.component.ts`).
+
+**Files.** One file per language and area: `public/i18n/<lang>/<area>.json`. The areas are
+`common`, `shell`, `chat`, `admin`, `auth` and `errors` (`I18N_AREAS` in
+`src/app/i18n/i18n.config.ts`). `AreaTranslationLoader` loads all areas of a language and puts
+each file under its area name, so a file holds only its own subtree and parallel work never edits
+the same file.
+
+| Area     | What goes there                                                                                                                                                         |
+| -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `common` | Generic words shared everywhere (actions, yes/no, source and feature names). Treat it as frozen: if you need a generic word that is not there, add it to your own area. |
+| `shell`  | Header, sidebar chrome, admin shell navigation, theme and language switch, offline banner, page titles                                                                  |
+| `chat`   | The chat page body and its components: message list, messages, sources, citation panel, image lightbox, composer, thinking indicator, thread rows, document tools       |
+| `admin`  | The admin pages: roles, preview, change log, import and export                                                                                                          |
+| `auth`   | Sign-in status and the login and access-blocked overlays                                                                                                                |
+| `errors` | Every text for a message code from the API, plus client-side error texts                                                                                                |
+
+**Key naming.** A key starts with its area, then groups by component or feature, in camelCase:
+`shell.header.openSidebar`, `chat.sources.toggle`, `admin.roles.form.label`. Parameters use
+Transloco's `{{ name }}` syntax. API message codes keep the code verbatim as the last segment, so
+code can compute the key: `errors.api.<ApiErrorCode>`, `errors.access.<AccessDeniedCode>`,
+`errors.stream.<StreamErrorCode>`, `errors.answer.<AnswerCode>`,
+`errors.admin.<AccessAdminErrorCode>`, `errors.auth.session.<code>.title|body`,
+`errors.auth.callback.<code>.title|body`, `errors.auth.forbidden.<code>`, `errors.rate_limited`.
+The mapping lives in `src/app/i18n/error-texts.ts`; never show the API's English `message` to
+users.
+
+**Every key needs a Dutch translation.** `src/app/i18n/catalog.spec.ts` fails when the languages
+differ in keys, when a text is empty, when a translation uses other `{{ params }}` than English,
+or when an API code has no text.
+
+**In templates**, import `TranslocoPipe` and write `{{ 'chat.sources.toggle' | transloco }}` or
+`[attr.aria-label]="'shell.header.openSidebar' | transloco"`. Code that decides _what_ to say but
+not the language (services, utils) returns an `I18nText` (`{ key, params }`,
+`src/app/i18n/i18n-text.ts`); templates render it with the `plText` pipe, which also translates
+nested `I18nText` parameters. Code that needs a plain string uses `translateText()` or
+`TranslocoService.translate()` inside a `computed()` that reads `LanguageService.lang()`, so it
+follows a language switch. Route titles are keys too (`shell.titles.*`, see `I18nTitleStrategy`).
+
+**Specs** render with the English catalog: assert the English text from
+`public/i18n/en/<area>.json`. `TRANSLATIONS` and `CATALOG_FILES` in `src/testing/i18n-testing.ts`
+give access to the catalogs, `provideI18nTesting('nl')` renders Dutch.
+
+## Branding and theme
+
+Colors are design tokens in `src/styles/tokens.css` (light on `:root`, dark on
+`[data-theme='dark']`). The palette follows `docs/brand/README.md` (`--pl-color-polder`,
+`--pl-color-field`, `--pl-color-dike`, `--pl-color-water`, `--pl-color-sand`, `--pl-color-ink`);
+components only use the semantic tokens (`--pl-bg`, `--pl-fg`, `--pl-accent`, `--pl-on-accent`,
+`--pl-focus-ring`, …). Text tokens clear WCAG AA (4.5:1) on every surface of their theme, graphic
+tokens 3:1; the comments in `tokens.css` list the ratios. Links are underlined, and every control
+shares one focus ring (`global.css`).
+
+Operators rebrand a deployment without rebuilding by replacing `branding.json` next to
+`index.html` (`public/branding.json` in the source tree) and the images it points to:
+
+```json
+{
+  "name": "Polder",
+  "logo": { "light": "images/polder-logo.svg", "dark": "images/polder-logo-dark.svg" },
+  "mark": "images/polder-mark.svg",
+  "primaryColor": { "light": "#2A7354", "dark": "#9AD3A9" }
+}
+```
+
+`BrandingService` loads it before the first screen renders. Every field is optional; an invalid
+one keeps the default. Logo paths must be on the web app's own origin. The primary color sets
+`--pl-accent` per theme, with white or ink text on it, whichever contrasts more; a color below
+4.5:1 is applied with a console warning. The start-up splash in `src/index.html` shows
+`images/polder-mark.svg` before any script runs.
+
+Inter and JetBrains Mono are self-hosted (`src/styles/fonts/`, SIL Open Font License; the build
+copies the `OFL-*.txt` files to `fonts/`).
+
+## Sign-in, access and errors
+
+`AuthService` probes `GET /api/auth/me` at start-up. On the first "no session" answer it signs
+the user in automatically (single sign-on), with safety nets in `services/login-flow.ts`: a loop
+guard, no automatic sign-in right after a logout, `autoLogin: false`, and a session that ends later
+in the page load only brings up the manual overlay. The overlay text comes from the API's codes:
+
+| Answer                                          | Overlay                       |
+| ----------------------------------------------- | ----------------------------- |
+| `?auth_error=forbidden`, 403 `group_required`   | No access                     |
+| `?auth_error=failed` (or an unknown value)      | Sign-in failed                |
+| `?auth_error=cancelled`                         | Sign-in cancelled             |
+| later 401 `session_invalid` / `session_missing` | Session expired               |
+| later 401 `session_outdated`                    | Access changed, sign in again |
+
+The `auth_error` value is removed from the URL and never rendered. A probe without a usable answer
+(429 `rate_limited`, 5xx, gateway down) keeps the last known state and retries with backoff,
+honoring `Retry-After`.
+
+With roles and permissions on, `CapabilitiesService` publishes the user's effective access
+(`CURRENT_ACCESS`). Without local chat the composer is disabled with the reason; without
+`documents` there is no attach button; a policy 403 (`AccessDeniedBody`) shows an inline notice and
+puts the question back in the composer; `basis: 'none'` shows the blocking overlay.
+
+Chat errors render per kind (`ChatErrorState`): a skipped source, all sources failed, the fusion
+model unavailable, or a fatal error whose text comes from the stream error code or the HTTP
+status. A fixed gateway answer (`answerCode: 'no_results'`) shows the app's own text.
+
+## Structure
+
+| Path                   | Contents                                                                                                    |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `src/app/i18n/`        | Transloco setup, area loader, language service, `plText`, title strategy, error-code mapping                |
+| `src/app/services/`    | API transport, auth and login flow, capabilities and access, chat, threads, document tools, branding, theme |
+| `src/app/components/`  | Shell and chat components                                                                                   |
+| `src/app/pages/chat/`  | The chat page (lazy route, carries the markdown providers)                                                  |
+| `src/app/pages/admin/` | Administration: shell, roles, preview, change log (lazy, behind `adminGuard`)                               |
+| `public/`              | `branding.json`, `i18n/`, logos and icons, served from the site root                                        |

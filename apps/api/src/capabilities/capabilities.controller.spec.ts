@@ -1,0 +1,210 @@
+/**
+ * Unit and HTTP tests for CapabilitiesController.
+ *
+ *   - `access`: absent while
+ *     access.enabled is false — the policy is not even asked — and equal to
+ *     what the resolver gives the session while it is true, for the bases
+ *     admin, role and default; basis none is the 403 `no_access_role` of
+ *     every enforced route;
+ *   - `Cache-Control: no-store` on the answer, the 403 included.
+ */
+
+import { Logger, type INestApplication } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
+import type { EffectiveAccess } from '@polder-ai/shared-types';
+import type { NextFunction, Request, Response } from 'express';
+import request from 'supertest';
+
+import { AccessPolicyService } from '../access/access-policy.service';
+import { AccessDeniedException } from '../access/access.errors';
+import {
+  ACTOR,
+  ADMIN_GROUP,
+  REQUIRED_GROUP,
+  accessHarness,
+  customRole,
+  requestAs,
+  testSettings,
+  type AccessHarness,
+} from '../access/access.test-utils';
+
+import { CapabilitiesController } from './capabilities.controller';
+
+/** A policy with the flag off whose forRequest must never be reached. */
+function flagOff(): AccessPolicyService & { forRequest: jest.Mock } {
+  return {
+    enabled: false,
+    forRequest: jest.fn(async () => {
+      throw new Error('forRequest must not be called while access.enabled is false');
+    }),
+  } as unknown as AccessPolicyService & { forRequest: jest.Mock };
+}
+
+describe('CapabilitiesController', () => {
+  beforeEach(() => {
+    // The seed's boot line.
+    jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  describe('access.enabled false', () => {
+    it('returns an empty object without an access field, without asking the policy', async () => {
+      const policy = flagOff();
+      const res = await new CapabilitiesController(policy).capabilities(requestAs([]));
+      expect(res).toEqual({});
+      expect(res).not.toHaveProperty('access');
+      expect(policy.forRequest).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('effective access (access.enabled true)', () => {
+    let h: AccessHarness;
+    let financeRoleId: string;
+
+    beforeEach(async () => {
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+      h = await accessHarness(testSettings());
+      const { role } = await h.policy.createRole(customRole(), ACTOR);
+      financeRoleId = role.id;
+    });
+    afterEach(async () => {
+      if (h.ds.isInitialized) await h.ds.destroy();
+    });
+
+    async function capabilitiesFor(groups: string[]) {
+      return new CapabilitiesController(h.policy).capabilities(requestAs(groups));
+    }
+
+    it.each([
+      ['admin', [ADMIN_GROUP]],
+      ['role', ['Team_Finance']],
+      ['role', ['Team_Finance', REQUIRED_GROUP]],
+      ['default', [REQUIRED_GROUP]],
+    ])(
+      'basis %s (%j): access equals the resolver result for the session',
+      async (basis, groups) => {
+        const res = await capabilitiesFor(groups);
+        const resolved = await h.policy.forGroups(groups);
+        expect(res.access).toEqual(resolved);
+        expect(res.access?.basis).toBe(basis);
+      },
+    );
+
+    it('shows the role in the resolved shape: Finance sees only the filesystem, no documents', async () => {
+      const res = await capabilitiesFor(['team_finance']);
+      expect(res.access).toEqual<EffectiveAccess>({
+        basis: 'role',
+        roles: [{ id: financeRoleId, label: 'Finance' }],
+        sources: ['filesystem'],
+        features: { localChat: true, documents: false },
+        unavailable: [],
+      });
+    });
+
+    it('memoizes the resolution on the request (one resolve per request)', async () => {
+      const req = requestAs([ADMIN_GROUP]);
+      const res = await new CapabilitiesController(h.policy).capabilities(req);
+      expect((req as Request & { access?: EffectiveAccess }).access).toBe(res.access);
+      expect(res.access?.sources).toEqual(['confluence', 'jira', 'filesystem']);
+    });
+
+    it('basis none: the 403 no_access_role, as on every enforced route', async () => {
+      const denied = capabilitiesFor(['Domain Users']);
+      await expect(denied).rejects.toBeInstanceOf(AccessDeniedException);
+      await expect(denied).rejects.toMatchObject({
+        body: { statusCode: 403, code: 'no_access_role' },
+      });
+    });
+
+    it('a deactivated role no longer counts: the member without requiredGroup is blocked', async () => {
+      await h.policy.updateRole(
+        financeRoleId,
+        { ...customRole({ enabled: false }), version: 1 },
+        ACTOR,
+      );
+      await expect(capabilitiesFor(['Team_Finance'])).rejects.toMatchObject({
+        body: { code: 'no_access_role' },
+      });
+      // …while with requiredGroup it falls back to the default role.
+      expect((await capabilitiesFor(['Team_Finance', REQUIRED_GROUP])).access?.basis).toBe(
+        'default',
+      );
+    });
+  });
+
+  describe('over HTTP', () => {
+    let app: INestApplication;
+    let h: AccessHarness | undefined;
+
+    /** Stands in for the AuthGuard: the session groups come from a test header. */
+    function fakeSession(req: Request, _res: Response, next: NextFunction): void {
+      const header = req.header('x-test-groups');
+      if (header !== undefined) {
+        (req as Request & { session?: unknown }).session = {
+          sub: 'u1',
+          authorized: true,
+          groups: header ? header.split(',') : [],
+          iat: 0,
+          exp: 0,
+        };
+      }
+      next();
+    }
+
+    async function start(policy: AccessPolicyService): Promise<void> {
+      const moduleRef = await Test.createTestingModule({
+        controllers: [CapabilitiesController],
+        providers: [{ provide: AccessPolicyService, useValue: policy }],
+      }).compile();
+      app = moduleRef.createNestApplication({ logger: false });
+      app.use(fakeSession);
+      await app.init();
+    }
+
+    afterEach(async () => {
+      await app?.close();
+      if (h?.ds.isInitialized) await h.ds.destroy();
+      h = undefined;
+    });
+
+    it('flag off: 200 without access, with Cache-Control: no-store', async () => {
+      await start(flagOff());
+      const res = await request(app.getHttpServer())
+        .get('/api/config/capabilities')
+        .set('x-test-groups', REQUIRED_GROUP);
+      expect(res.status).toBe(200);
+      expect(res.headers['cache-control']).toBe('no-store');
+      expect(res.body).toEqual({});
+    });
+
+    it('flag on: 200 with the user’s access, with Cache-Control: no-store', async () => {
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+      h = await accessHarness(testSettings());
+      await h.policy.createRole(customRole(), ACTOR);
+      await start(h.policy);
+      const res = await request(app.getHttpServer())
+        .get('/api/config/capabilities')
+        .set('x-test-groups', 'Team_Finance');
+      expect(res.status).toBe(200);
+      expect(res.headers['cache-control']).toBe('no-store');
+      expect(res.body.access).toEqual(await h.policy.forGroups(['Team_Finance']));
+    });
+
+    it('flag on, basis none: 403 AccessDeniedBody no_access_role, still no-store', async () => {
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+      h = await accessHarness(testSettings());
+      await start(h.policy);
+      const res = await request(app.getHttpServer())
+        .get('/api/config/capabilities')
+        .set('x-test-groups', 'Domain Users');
+      expect(res.status).toBe(403);
+      expect(res.headers['cache-control']).toBe('no-store');
+      expect(res.body).toMatchObject({ statusCode: 403, code: 'no_access_role' });
+      // The message names nothing but the refusal itself.
+      expect(JSON.stringify(res.body)).not.toContain('Domain Users');
+      expect(JSON.stringify(res.body)).not.toContain(ADMIN_GROUP);
+    });
+  });
+});

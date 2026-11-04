@@ -1,0 +1,16 @@
+# Dutch text of the RAG answer path (rag/synthesize.py).
+# A key missing here falls back to the English catalog.
+rag:
+  synthesize:
+    system_prompt: >-
+      Je bent een assistent die vragen beantwoordt over interne documenten van de organisatie.
+      Gebruik UITSLUITEND de genummerde bronnen hieronder. Verwijs met [n] naar de bron.
+      Als het antwoord niet in de bronnen staat, zeg dat dan expliciet.
+      Antwoord in het Nederlands.
+    sources_header: "BRONNEN:"
+    modified_note: ", laatst gewijzigd {modified}"
+    question_label: "VRAAG:"
+    answer_label: "ANTWOORD:"
+    disabled: "Antwoord-synthese is uitgeschakeld (research.enabled/qa_inference_url)."
+    inference_unavailable: >-
+      De inference-server is niet bereikbaar; hier zijn de gevonden bronnen zonder samenvatting.

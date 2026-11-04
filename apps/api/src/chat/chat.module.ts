@@ -1,0 +1,21 @@
+/**
+ * Chat module — wires the streaming SSE controller and orchestration service
+ * over the existing GatewayModule and FusionModule.
+ */
+
+import { Module } from '@nestjs/common';
+
+import { GatewayModule } from '../gateway/gateway.module';
+import { FusionModule } from '../fusion/fusion.module';
+import { RerankModule } from '../rerank/rerank.module';
+import { ThreadsModule } from '../threads/threads.module';
+
+import { ChatStreamController } from './chat-stream.controller';
+import { ChatStreamService } from './chat-stream.service';
+
+@Module({
+  imports: [GatewayModule, FusionModule, RerankModule, ThreadsModule],
+  controllers: [ChatStreamController],
+  providers: [ChatStreamService],
+})
+export class ChatModule {}

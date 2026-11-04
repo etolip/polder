@@ -33,3 +33,15 @@ activity for 6 months) move to emeritus status and can return at any time.
 ## Project lead
 
 The founding maintainer serves as project lead until the maintainers adopt a different model.
+
+## Contact
+
+| Purpose | Contact |
+|---|---|
+| Code of Conduct reports (confidential) | `CONDUCT-CONTACT-TO-BE-SET` — a dedicated alias that reaches every maintainer |
+| Security vulnerabilities | Private advisory, see [SECURITY.md](SECURITY.md) |
+| Everything else | [GitHub Discussions](https://github.com/polder-ai/polder/discussions) |
+
+Code of Conduct reports are read only by maintainers who are not involved in the reported
+incident.
+

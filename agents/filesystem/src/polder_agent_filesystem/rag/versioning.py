@@ -1,0 +1,28 @@
+"""Embedding versioning for the filesystem agent (mirror of pipeline versioning).
+
+Bump ``EMBEDDING_VERSION`` when the chunking strategy, embedding model, or
+``chunk_max_chars`` changes — anything that alters the vectors on disk.
+A bump triggers a full rebuild of every domain shard (run
+``rebuild_index.py --force-full`` afterwards).
+
+Every bump MUST add a dated entry to EMBEDDING_VERSION_HISTORY.
+"""
+
+EMBEDDING_VERSION: int = 2
+
+EMBEDDING_VERSION_HISTORY: dict[int, str] = {
+    1: "2026-07-08 — initial BAAI/bge-m3 (1024-dim, IndexFlatIP per domain shard, "
+    "paragraph chunking with '### {filename}' prefix)",
+    2: "2026-08-14 — chunking splits oversized paragraphs instead of truncating "
+    "them (polder_sdk.chunking). 'para[:chunk_max_chars]' dropped the tail of "
+    "every long paragraph rather than making it a second chunk. Only documents "
+    "that actually hold an oversized paragraph change text, so the rebuild "
+    "reuses every other vector.",
+}
+
+
+def needs_re_embedding(stored_version: int | None) -> bool:
+    """True when the stored embedding version is missing or older than current."""
+    if stored_version is None:
+        return True
+    return stored_version < EMBEDDING_VERSION

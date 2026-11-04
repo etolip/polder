@@ -1,0 +1,569 @@
+"""Shared HTTP clients for llama.cpp-server inference endpoints.
+
+Consumers (agents and services) talk to a llama.cpp-server process over HTTP
+instead of loading the model in-process through the ``llama_cpp`` Python
+bindings. A deployment can run several servers, for example one tier reachable
+from fully offline agents and another tier with its own KV cache, so that cache
+state is never shared between unrelated consumers. Each consumer is simply
+pointed at the right base URL (``http://127.0.0.1:8080`` in the example below).
+
+Wire format
+    OpenAI-compatible ``/v1/chat/completions`` and ``/v1/completions`` (POST).
+    llama.cpp-server implements both endpoints plus a health route. Streaming
+    uses SSE.
+
+Prefill progress
+    llama-server sends the headers of a streaming response only once the first
+    token is generated, so the client's read timeout bounds the whole prompt
+    processing. On a CPU-only machine a prompt of a few thousand tokens can take
+    minutes. The stream methods accept ``return_progress=True`` (a llama-server
+    extension): the server then answers at once with a ``prompt_progress`` chunk
+    and sends another one per processed batch of prompt tokens (2048 by
+    default). On a CPU-only machine those events can be tens of seconds apart.
+    The chunks carry no text and the parsers skip them; they keep the connection
+    alive, so the timeout measures silence instead of prefill time.
+
+Why a shared module
+    Every consumer talks to the inference server the same way: same wire
+    format, same error mapping, same streaming behavior. Keeping that in one
+    place means a change to the server contract is made once.
+
+Sync vs async
+    Services built on FastAPI are async, while agents are mostly synchronous.
+    We expose both ``InferenceClient`` and ``AsyncInferenceClient`` so each
+    consumer picks the right ergonomics without paying for an event loop it
+    does not need.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator, Iterator
+from contextlib import contextmanager
+from types import TracebackType
+from typing import Any
+
+import httpx
+
+# Default generation caps. The server enforces its own limits too, but
+# consumers should not rely on the server enforcing them silently.
+DEFAULT_MAX_TOKENS = 2048
+DEFAULT_TEMPERATURE = 0.7
+DEFAULT_TIMEOUT_S = 120.0
+DEFAULT_HEALTH_TIMEOUT_S = 5.0
+
+
+class InferenceError(RuntimeError):
+    """Raised when the inference server returns a non-2xx or unparseable
+    response. Wraps the HTTP status so callers can distinguish 5xx from
+    4xx if needed."""
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def _payload(
+    messages: list[dict[str, str]],
+    *,
+    max_tokens: int,
+    temperature: float,
+    stop: list[str] | None,
+    stream: bool,
+    return_progress: bool = False,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "stream": stream,
+    }
+    if stop:
+        body["stop"] = stop
+    if return_progress:
+        body["return_progress"] = True
+    return body
+
+
+def _parse_sse_line(line: str) -> dict[str, Any] | None:
+    """Parse a single SSE line into the JSON payload or None for keep-alive
+    / done frames. llama.cpp-server emits ``data: {...}\\n`` per chunk and
+    ``data: [DONE]`` to signal completion."""
+    line = line.strip()
+    if not line.startswith("data:"):
+        return None
+    payload = line[len("data:") :].strip()
+    if not payload or payload == "[DONE]":
+        return None
+    try:
+        parsed = json.loads(payload)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _delta_text(chunk: dict[str, Any]) -> str | None:
+    """Extract the incremental token text from an OpenAI-format chunk."""
+    choices = chunk.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return None
+    delta = choices[0].get("delta", {}) if isinstance(choices[0], dict) else {}
+    text = delta.get("content")
+    return text if isinstance(text, str) else None
+
+
+def _chat_message_text(data: Any) -> str:
+    """Extract ``choices[0].message.content`` from a chat completion body.
+
+    Any other shape raises InferenceError, so a malformed server reply fails
+    like every other inference error instead of as an AttributeError.
+    """
+    choices = data.get("choices") if isinstance(data, dict) else None
+    if not isinstance(choices, list) or not choices:
+        raise InferenceError("no choices in response")
+    message = choices[0].get("message") if isinstance(choices[0], dict) else None
+    text = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(text, str):
+        raise InferenceError("missing message.content")
+    return text
+
+
+def _completion_payload(
+    prompt: str,
+    *,
+    max_tokens: int,
+    temperature: float,
+    stop: list[str] | None,
+    stream: bool,
+    return_progress: bool = False,
+) -> dict[str, Any]:
+    """Build the body for /v1/completions (raw text completion). Used by
+    callers that assemble a single prompt string themselves rather than
+    splitting it into chat messages."""
+    body: dict[str, Any] = {
+        "prompt": prompt,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "stream": stream,
+    }
+    if stop:
+        body["stop"] = stop
+    if return_progress:
+        body["return_progress"] = True
+    return body
+
+
+def _completion_text(chunk: dict[str, Any]) -> str | None:
+    """Extract the incremental token text from a /v1/completions chunk
+    (`choices[0].text`, distinct from the chat /v1/chat/completions
+    `choices[0].delta.content`)."""
+    choices = chunk.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return None
+    first = choices[0] if isinstance(choices[0], dict) else {}
+    text = first.get("text")
+    return text if isinstance(text, str) else None
+
+
+# --- Sync client ------------------------------------------------------------
+
+
+class InferenceClient:
+    """Synchronous client for llama.cpp-server's OpenAI-compatible API."""
+
+    def __init__(
+        self,
+        base_url: str,
+        timeout: float = DEFAULT_TIMEOUT_S,
+        client: httpx.Client | None = None,
+        *,
+        model: str | None = None,
+    ) -> None:
+        self._base_url = base_url.rstrip("/")
+        # Servers that host several models (Ollama, LM Studio, vLLM) select one by name;
+        # llama.cpp-server ignores the field. None or "" omits it.
+        self._model = model or None
+        self._timeout = timeout
+        self._owns_client = client is None
+        self._client = client or httpx.Client(timeout=timeout)
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+    def _named(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Add the configured model name unless the body already names one."""
+        if self._model and "model" not in body:
+            return {**body, "model": self._model}
+        return body
+
+    def __enter__(self) -> InferenceClient:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    def health(self) -> bool:
+        """True when the server reports ready. Never raises — used by
+        consumers that want to fall back gracefully on a degraded server."""
+        try:
+            r = self._client.get(f"{self._base_url}/health", timeout=DEFAULT_HEALTH_TIMEOUT_S)
+            return r.status_code == 200
+        except httpx.HTTPError:
+            return False
+
+    def chat_completion(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        temperature: float = DEFAULT_TEMPERATURE,
+        stop: list[str] | None = None,
+    ) -> str:
+        """Run a non-streaming completion and return the full assistant
+        message text. Raises InferenceError on non-2xx."""
+        body = _payload(
+            messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            stop=stop,
+            stream=False,
+        )
+        r = self._client.post(f"{self._base_url}/v1/chat/completions", json=self._named(body))
+        if r.status_code >= 400:
+            raise InferenceError(
+                f"inference {r.status_code}: {r.text[:400]}",
+                status=r.status_code,
+            )
+        try:
+            data = r.json()
+        except json.JSONDecodeError as exc:
+            raise InferenceError(f"invalid JSON: {exc}") from exc
+        return _chat_message_text(data)
+
+    def chat_completion_stream(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        temperature: float = DEFAULT_TEMPERATURE,
+        stop: list[str] | None = None,
+        return_progress: bool = False,
+    ) -> Iterator[str]:
+        """Yield incremental token text as the server emits it. Raises
+        InferenceError on non-2xx after the connection is opened.
+        ``return_progress``: see "Prefill progress" in the module docstring."""
+        body = _payload(
+            messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            stop=stop,
+            stream=True,
+            return_progress=return_progress,
+        )
+        with self._client.stream(
+            "POST",
+            f"{self._base_url}/v1/chat/completions",
+            json=self._named(body),
+        ) as r:
+            if r.status_code >= 400:
+                detail = r.read().decode("utf-8", errors="replace")
+                raise InferenceError(
+                    f"inference {r.status_code}: {detail[:400]}",
+                    status=r.status_code,
+                )
+            for line in r.iter_lines():
+                if not line:
+                    continue
+                chunk = _parse_sse_line(line)
+                if chunk is None:
+                    continue
+                text = _delta_text(chunk)
+                if text:
+                    yield text
+
+    def completion(
+        self,
+        prompt: str,
+        *,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        temperature: float = DEFAULT_TEMPERATURE,
+        stop: list[str] | None = None,
+    ) -> str:
+        """Raw /v1/completions (single prompt string). Used by callers
+        that build their own structured prompt envelope and don't want
+        the chat-messages overhead."""
+        body = _completion_payload(
+            prompt,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            stop=stop,
+            stream=False,
+        )
+        r = self._client.post(f"{self._base_url}/v1/completions", json=self._named(body))
+        if r.status_code >= 400:
+            raise InferenceError(
+                f"inference {r.status_code}: {r.text[:400]}",
+                status=r.status_code,
+            )
+        try:
+            data = r.json()
+        except json.JSONDecodeError as exc:
+            raise InferenceError(f"invalid JSON: {exc}") from exc
+        choices = data.get("choices") or []
+        if not choices:
+            raise InferenceError("no choices in response")
+        text = choices[0].get("text") if isinstance(choices[0], dict) else None
+        if not isinstance(text, str):
+            raise InferenceError("missing choices[0].text")
+        return text
+
+    def completion_stream(
+        self,
+        prompt: str,
+        *,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        temperature: float = DEFAULT_TEMPERATURE,
+        stop: list[str] | None = None,
+        return_progress: bool = False,
+    ) -> Iterator[str]:
+        """Streaming counterpart of completion()."""
+        body = _completion_payload(
+            prompt,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            stop=stop,
+            stream=True,
+            return_progress=return_progress,
+        )
+        with self._client.stream(
+            "POST",
+            f"{self._base_url}/v1/completions",
+            json=self._named(body),
+        ) as r:
+            if r.status_code >= 400:
+                detail = r.read().decode("utf-8", errors="replace")
+                raise InferenceError(
+                    f"inference {r.status_code}: {detail[:400]}",
+                    status=r.status_code,
+                )
+            for line in r.iter_lines():
+                if not line:
+                    continue
+                chunk = _parse_sse_line(line)
+                if chunk is None:
+                    continue
+                text = _completion_text(chunk)
+                if text:
+                    yield text
+
+
+# --- Async client -----------------------------------------------------------
+
+
+class AsyncInferenceClient:
+    """Async counterpart for asyncio consumers such as FastAPI services."""
+
+    def __init__(
+        self,
+        base_url: str,
+        timeout: float = DEFAULT_TIMEOUT_S,
+        client: httpx.AsyncClient | None = None,
+        *,
+        model: str | None = None,
+    ) -> None:
+        self._base_url = base_url.rstrip("/")
+        # Servers that host several models (Ollama, LM Studio, vLLM) select one by name;
+        # llama.cpp-server ignores the field. None or "" omits it.
+        self._model = model or None
+        self._timeout = timeout
+        self._owns_client = client is None
+        self._client = client or httpx.AsyncClient(timeout=timeout)
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
+
+    def _named(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Add the configured model name unless the body already names one."""
+        if self._model and "model" not in body:
+            return {**body, "model": self._model}
+        return body
+
+    async def __aenter__(self) -> AsyncInferenceClient:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        await self.aclose()
+
+    async def health(self) -> bool:
+        try:
+            r = await self._client.get(
+                f"{self._base_url}/health",
+                timeout=DEFAULT_HEALTH_TIMEOUT_S,
+            )
+            return r.status_code == 200
+        except httpx.HTTPError:
+            return False
+
+    async def chat_completion(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        temperature: float = DEFAULT_TEMPERATURE,
+        stop: list[str] | None = None,
+    ) -> str:
+        body = _payload(
+            messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            stop=stop,
+            stream=False,
+        )
+        r = await self._client.post(f"{self._base_url}/v1/chat/completions", json=self._named(body))
+        if r.status_code >= 400:
+            raise InferenceError(
+                f"inference {r.status_code}: {r.text[:400]}",
+                status=r.status_code,
+            )
+        try:
+            data = r.json()
+        except json.JSONDecodeError as exc:
+            raise InferenceError(f"invalid JSON: {exc}") from exc
+        return _chat_message_text(data)
+
+    async def chat_completion_stream(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        temperature: float = DEFAULT_TEMPERATURE,
+        stop: list[str] | None = None,
+        return_progress: bool = False,
+    ) -> AsyncIterator[str]:
+        body = _payload(
+            messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            stop=stop,
+            stream=True,
+            return_progress=return_progress,
+        )
+        async with self._client.stream(
+            "POST",
+            f"{self._base_url}/v1/chat/completions",
+            json=self._named(body),
+        ) as r:
+            if r.status_code >= 400:
+                detail = (await r.aread()).decode("utf-8", errors="replace")
+                raise InferenceError(
+                    f"inference {r.status_code}: {detail[:400]}",
+                    status=r.status_code,
+                )
+            async for line in r.aiter_lines():
+                if not line:
+                    continue
+                chunk = _parse_sse_line(line)
+                if chunk is None:
+                    continue
+                text = _delta_text(chunk)
+                if text:
+                    yield text
+
+    async def completion(
+        self,
+        prompt: str,
+        *,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        temperature: float = DEFAULT_TEMPERATURE,
+        stop: list[str] | None = None,
+    ) -> str:
+        """Raw /v1/completions (single prompt string)."""
+        body = _completion_payload(
+            prompt,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            stop=stop,
+            stream=False,
+        )
+        r = await self._client.post(f"{self._base_url}/v1/completions", json=self._named(body))
+        if r.status_code >= 400:
+            raise InferenceError(
+                f"inference {r.status_code}: {r.text[:400]}",
+                status=r.status_code,
+            )
+        try:
+            data = r.json()
+        except json.JSONDecodeError as exc:
+            raise InferenceError(f"invalid JSON: {exc}") from exc
+        choices = data.get("choices") or []
+        if not choices:
+            raise InferenceError("no choices in response")
+        text = choices[0].get("text") if isinstance(choices[0], dict) else None
+        if not isinstance(text, str):
+            raise InferenceError("missing choices[0].text")
+        return text
+
+    async def completion_stream(
+        self,
+        prompt: str,
+        *,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        temperature: float = DEFAULT_TEMPERATURE,
+        stop: list[str] | None = None,
+        return_progress: bool = False,
+    ) -> AsyncIterator[str]:
+        """Streaming counterpart of completion()."""
+        body = _completion_payload(
+            prompt,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            stop=stop,
+            stream=True,
+            return_progress=return_progress,
+        )
+        async with self._client.stream(
+            "POST",
+            f"{self._base_url}/v1/completions",
+            json=self._named(body),
+        ) as r:
+            if r.status_code >= 400:
+                detail = (await r.aread()).decode("utf-8", errors="replace")
+                raise InferenceError(
+                    f"inference {r.status_code}: {detail[:400]}",
+                    status=r.status_code,
+                )
+            async for line in r.aiter_lines():
+                if not line:
+                    continue
+                chunk = _parse_sse_line(line)
+                if chunk is None:
+                    continue
+                text = _completion_text(chunk)
+                if text:
+                    yield text
+
+
+@contextmanager
+def open_client(base_url: str, timeout: float = DEFAULT_TIMEOUT_S) -> Iterator[InferenceClient]:
+    """Convenience CM for the sync client. Use with::
+
+    with open_client("http://127.0.0.1:8080") as client:
+        answer = client.chat_completion(messages)
+    """
+    client = InferenceClient(base_url, timeout=timeout)
+    try:
+        yield client
+    finally:
+        client.close()

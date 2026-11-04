@@ -1,0 +1,137 @@
+"""Settings of the fusion service.
+
+Precedence, highest first: environment variables with the prefix ``POLDER_FUSION_``, the
+``fusion`` section of the platform config file (see :mod:`polder_sdk.platform_config`), and the
+defaults below. The section uses camelCase keys like the other sections, because the API gateway
+reads the same file; they map onto the snake_case fields here (``inferenceUrl`` ->
+``inference_url``), and snake_case spellings are accepted too. An unknown key or an invalid
+value stops the service at startup.
+
+Both network settings are loopback-only. The service has no authentication of its own, so it
+never binds to a routable interface, and its prompts carry retrieved content, so it only talks
+to an inference server on the same machine.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+from urllib.parse import urlparse
+
+from pydantic import Field, field_validator
+from pydantic.alias_generators import to_snake
+from pydantic.fields import FieldInfo
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
+
+from polder_sdk.locale import DEFAULT_LANGUAGE, load_catalog
+from polder_sdk.net import is_loopback as is_loopback  # re-exported for existing callers
+from polder_sdk.platform_config import load_section
+
+SECTION = "fusion"
+#: Package that ships the message catalogs (``locales/<language>/fusion.yaml``).
+CATALOG_PACKAGE = "polder_fusion"
+
+
+class _PlatformSectionSource(PydanticBaseSettingsSource):
+    """Settings source backed by the ``fusion`` section of the platform config file."""
+
+    def __init__(self, settings_cls: type[BaseSettings]) -> None:
+        super().__init__(settings_cls)
+        self._values = {to_snake(str(key)): value for key, value in load_section(SECTION).items()}
+
+    def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:
+        return self._values.get(field_name), field_name, False
+
+    def __call__(self) -> dict[str, Any]:
+        # Unknown keys are passed on on purpose: ``extra="forbid"`` turns them into an error.
+        return dict(self._values)
+
+
+class FusionSettings(BaseSettings):
+    """Runtime configuration of the fusion service."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="POLDER_FUSION_",
+        env_file=None,
+        extra="forbid",
+        protected_namespaces=(),
+    )
+
+    # Bind address; loopback only, enforced by the validator below.
+    host: str = "127.0.0.1"
+    port: int = Field(default=8001, ge=1, le=65535)
+    # Language of the system prompt and fixed answer texts (a catalog in ``locales/``).
+    language: str = DEFAULT_LANGUAGE
+
+    # OpenAI-compatible inference server (llama.cpp-server, Ollama, LM Studio, vLLM, ...).
+    inference_url: str = "http://127.0.0.1:8005"
+    # Sent as the request's ``model`` field. Empty: omitted, so the server uses its loaded model
+    # (enough for llama.cpp-server; servers that host several models need a name).
+    inference_model: str = ""
+    # Read timeout: the longest silence allowed from the inference server.
+    inference_timeout_s: float = Field(default=120.0, gt=0)
+    # "chat": POST /v1/chat/completions with a system and a user message, so the server applies
+    # the model's chat template. "completion": POST /v1/completions with one raw prompt that ends
+    # in "<answer>", kept as a fallback for models without a usable chat template.
+    inference_mode: Literal["chat", "completion"] = "chat"
+
+    # Maximum tokens the model may generate per answer.
+    max_tokens: int = Field(default=1024, ge=1)
+    # Approximate token budget per snippet; longer snippet texts are truncated.
+    token_budget_per_source: int = Field(default=2000, ge=1)
+    # Delays between inference-server probes at startup (seconds). The server may still be
+    # loading its model when every service starts at once; afterwards each request re-probes.
+    startup_probe_delays_s: list[float] = Field(default=[1.0, 2.0, 4.0, 8.0, 8.0, 8.0, 8.0])
+
+    @field_validator("host")
+    @classmethod
+    def _host_is_loopback(cls, value: str) -> str:
+        if not is_loopback(value):
+            raise ValueError(
+                f"host must be a loopback address (127.0.0.1, ::1, or localhost), got {value!r}: "
+                "the fusion service has no authentication and must stay behind the API gateway"
+            )
+        return value
+
+    @field_validator("inference_url")
+    @classmethod
+    def _inference_url_is_loopback(cls, value: str) -> str:
+        parsed = urlparse(value)
+        if parsed.scheme not in {"http", "https"} or not is_loopback(parsed.hostname):
+            raise ValueError(
+                f"inference_url must be an http(s) URL on a loopback host, got {value!r}: "
+                "fusion prompts carry retrieved content, which must not leave this machine"
+            )
+        return value
+
+    @field_validator("language")
+    @classmethod
+    def _language_has_catalog(cls, value: str) -> str:
+        try:
+            load_catalog(CATALOG_PACKAGE, value)
+        except FileNotFoundError as exc:
+            raise ValueError(f"no message catalog for language {value!r}") from exc
+        return value
+
+    @field_validator("startup_probe_delays_s")
+    @classmethod
+    def _delays_not_negative(cls, value: list[float]) -> list[float]:
+        if any(delay < 0 for delay in value):
+            raise ValueError("startup_probe_delays_s must not contain negative delays")
+        return value
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        """Environment variables win over the platform config file."""
+        return (init_settings, env_settings, _PlatformSectionSource(settings_cls))
+
+
+def get_settings() -> FusionSettings:
+    """Build a fresh settings instance (cheap; no global cache by design)."""
+    return FusionSettings()

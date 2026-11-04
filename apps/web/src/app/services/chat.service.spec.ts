@@ -1,0 +1,491 @@
+/**
+ * Unit tests for `ChatService` streaming.
+ *
+ * Covers the streaming happy path, abort-and-replace behaviour, the
+ * cancel() flow, fixed gateway answers, and the error states with their
+ * translation keys. Capabilities bootstrap is HTTP-based and uses an
+ * Observable stub.
+ */
+
+import { TestBed } from '@angular/core/testing';
+import { Observable, Subject, of, throwError } from 'rxjs';
+import type { Mocked } from 'vitest';
+import type { AskRequest, CapabilitiesResponse, StreamEvent } from '@polder-ai/shared-types';
+
+import { ApiService, StreamHttpError } from './api.service';
+import { ChatService } from './chat.service';
+import { ThreadsService } from './threads.service';
+
+interface PendingStream {
+  subject: Subject<StreamEvent>;
+  signal: AbortSignal;
+  aborted: boolean;
+}
+
+describe('ChatService (streaming)', () => {
+  let pending: PendingStream[];
+  let capsSubject: Subject<CapabilitiesResponse>;
+  let apiSpy: Mocked<
+    Pick<
+      ApiService,
+      | 'ask'
+      | 'getCapabilities'
+      | 'health'
+      | 'streamChat'
+      | 'listThreads'
+      | 'getThread'
+      | 'createThread'
+      | 'renameThread'
+      | 'deleteThread'
+    >
+  >;
+  let threadsStub: Mocked<
+    Pick<ThreadsService, 'onChatDoneWithThread' | 'loadDetail' | 'refresh'>
+  > & {
+    activeThreadId: () => string | null;
+  };
+  let activeId: string | null;
+  beforeEach(() => {
+    pending = [];
+    activeId = null;
+    capsSubject = new Subject<CapabilitiesResponse>();
+    apiSpy = {
+      ask: vi.fn(),
+      getCapabilities: vi.fn(),
+      health: vi.fn(),
+      streamChat: vi.fn(),
+      listThreads: vi.fn(),
+      getThread: vi.fn(),
+      createThread: vi.fn(),
+      renameThread: vi.fn(),
+      deleteThread: vi.fn(),
+    };
+    apiSpy.getCapabilities.mockReturnValue(capsSubject.asObservable());
+    apiSpy.streamChat.mockImplementation((_req: AskRequest, signal: AbortSignal) => {
+      const subject = new Subject<StreamEvent>();
+      const entry: PendingStream = { subject, signal, aborted: signal.aborted };
+      signal.addEventListener('abort', () => {
+        entry.aborted = true;
+      });
+      pending.push(entry);
+      return new Observable<StreamEvent>((sub) => {
+        const inner = subject.subscribe(sub);
+        return () => inner.unsubscribe();
+      });
+    });
+
+    threadsStub = {
+      onChatDoneWithThread: vi.fn(),
+      loadDetail: vi.fn(),
+      refresh: vi.fn(),
+      // Signal-shaped getter consumed by ChatService, backed by our mutable state.
+      activeThreadId: () => activeId,
+    };
+    threadsStub.loadDetail.mockReturnValue(
+      of({
+        thread: { id: 't1', title: 't1', createdAt: 0, updatedAt: 0, messageCount: 0 },
+        messages: [],
+      }),
+    );
+
+    TestBed.configureTestingModule({
+      providers: [
+        ChatService,
+        { provide: ApiService, useValue: apiSpy },
+        { provide: ThreadsService, useValue: threadsStub },
+      ],
+    });
+  });
+
+  it('streams happy-path: phase updates, tokens append, done marks finished', () => {
+    const svc = TestBed.inject(ChatService);
+    capsSubject.next({});
+
+    svc.submit('hello');
+    expect(svc.streaming()).toBe(true);
+    expect(svc.messages().length).toBe(2);
+    expect(svc.messages()[0].role).toBe('user');
+    expect(svc.messages()[1].role).toBe('assistant');
+    expect(svc.messages()[1].streaming).toBe(true);
+
+    const stream = pending[0]!.subject;
+    stream.next({ type: 'phase', phase: 'gateway.start' });
+    expect(svc.phase()).toBe('gateway.start');
+
+    stream.next({ type: 'token', text: 'Hi ' });
+    stream.next({ type: 'token', text: 'there' });
+    expect(svc.messages()[1].content).toBe('Hi there');
+
+    stream.next({
+      type: 'done',
+      citations: [],
+      snippets: [],
+      meta: { requestId: 'r1', durationMs: 1, agentLatencies: {}, fusionLatencyMs: 1 },
+    });
+    stream.complete();
+
+    expect(svc.streaming()).toBe(false);
+    expect(svc.messages()[1].streaming).toBe(false);
+    expect(svc.messages()[1].content).toBe('Hi there');
+  });
+
+  it('cancel() aborts the stream and marks the assistant message as cancelled', () => {
+    const svc = TestBed.inject(ChatService);
+    capsSubject.next({});
+
+    svc.submit('hello');
+    pending[0]!.subject.next({ type: 'token', text: 'partial' });
+    expect(svc.messages()[1].content).toBe('partial');
+
+    svc.cancel();
+    expect(pending[0]!.aborted).toBe(true);
+    expect(svc.streaming()).toBe(false);
+    const assistant = svc.messages()[1];
+    expect(assistant.role).toBe('assistant');
+    expect(assistant.cancelled).toBe(true);
+    expect(assistant.streaming).toBe(false);
+    expect(assistant.content).toBe('partial');
+  });
+
+  it('abort-and-replace: a second submit() while streaming cancels the first', () => {
+    const svc = TestBed.inject(ChatService);
+    capsSubject.next({});
+
+    svc.submit('first');
+    pending[0]!.subject.next({ type: 'token', text: 'a' });
+
+    svc.submit('second');
+    expect(pending.length).toBe(2);
+    expect(pending[0]!.aborted).toBe(true);
+
+    // The first assistant placeholder should be marked cancelled with its
+    // partial content intact; a fresh user+assistant pair should follow.
+    const msgs = svc.messages();
+    expect(msgs.filter((m) => m.role === 'user').length).toBe(2);
+    const firstAssistant = msgs.find((m) => m.role === 'assistant' && m.cancelled);
+    expect(firstAssistant).toBeTruthy();
+    expect(firstAssistant!.content).toBe('a');
+    expect(svc.streaming()).toBe(true);
+  });
+
+  it('fatal stream error replaces the assistant placeholder with an error message', () => {
+    const svc = TestBed.inject(ChatService);
+    capsSubject.next({});
+
+    svc.submit('hello');
+    pending[0]!.subject.next({
+      type: 'error',
+      source: 'fatal',
+      code: 'stream_failed',
+      message: 'gateway exploded',
+    });
+
+    expect(svc.streaming()).toBe(false);
+    expect(svc.error()).toBe('gateway exploded');
+    const errorMsg = svc.messages().find((m) => m.role === 'error');
+    expect(errorMsg?.errorKey).toBe('errors.stream.stream_failed');
+    expect(errorMsg?.content).toBe('gateway exploded');
+    expect(svc.errorState()).toEqual({
+      kind: 'fatal',
+      text: { key: 'errors.stream.stream_failed' },
+      detail: 'gateway exploded',
+    });
+  });
+
+  it('a 429 before the stream starts is a fatal state with the rate-limit text', () => {
+    apiSpy.streamChat.mockReturnValue(
+      throwError(() => new StreamHttpError(429, { statusCode: 429, code: 'rate_limited' })),
+    );
+    const svc = TestBed.inject(ChatService);
+    capsSubject.next({});
+    svc.submit('hello');
+
+    expect(svc.errorState()?.text).toEqual({ key: 'errors.rate_limited' });
+    expect(svc.messages().find((m) => m.role === 'error')?.errorKey).toBe('errors.rate_limited');
+  });
+
+  it('marks a fixed gateway answer with its answer code', () => {
+    const svc = TestBed.inject(ChatService);
+    capsSubject.next({});
+    svc.submit('hello');
+    const stream = pending[0]!.subject;
+    stream.next({ type: 'token', text: 'No relevant information found.' });
+    stream.next({
+      type: 'done',
+      citations: [],
+      snippets: [],
+      answerCode: 'no_results',
+      meta: { requestId: 'r1', durationMs: 1, agentLatencies: {}, fusionLatencyMs: 1 },
+    });
+    stream.complete();
+
+    expect(svc.messages()[1].answerCode).toBe('no_results');
+  });
+
+  describe('interrupted answers (generation stopped mid-answer)', () => {
+    const snippet = {
+      id: 'conf-1',
+      source: 'confluence' as const,
+      title: 'Dynamo',
+      url: 'http://x',
+      score: 1,
+      text: 't',
+      metadata: {},
+    };
+
+    function startWithTokens(svc: ChatService): Subject<StreamEvent> {
+      capsSubject.next({});
+      svc.submit('what do you know about dynamo?');
+      const stream = pending[0]!.subject;
+      stream.next({ type: 'token', text: 'Project Dynamo is ' });
+      stream.next({ type: 'token', text: 'a' });
+      return stream;
+    }
+
+    it('marks the answer interrupted on a done event with interrupted: true', () => {
+      const svc = TestBed.inject(ChatService);
+      const stream = startWithTokens(svc);
+      stream.next({
+        type: 'done',
+        citations: [],
+        snippets: [snippet],
+        interrupted: true,
+        meta: { requestId: 'r', durationMs: 1, agentLatencies: {}, fusionLatencyMs: 1 },
+      });
+      stream.complete();
+
+      const assistant = svc.messages()[1];
+      expect(assistant.role).toBe('assistant');
+      expect(assistant.content).toBe('Project Dynamo is a');
+      expect(assistant.interrupted).toBe(true);
+      expect(assistant.streaming).toBe(false);
+      expect(assistant.snippets).toEqual([snippet]);
+      expect(svc.errorState()).toBeNull();
+    });
+
+    it('leaves a complete answer unmarked', () => {
+      const svc = TestBed.inject(ChatService);
+      const stream = startWithTokens(svc);
+      stream.next({
+        type: 'done',
+        citations: [],
+        snippets: [snippet],
+        meta: { requestId: 'r', durationMs: 1, agentLatencies: {}, fusionLatencyMs: 1 },
+      });
+      stream.complete();
+      expect(svc.messages()[1].interrupted).toBeUndefined();
+    });
+
+    it('keeps the partial text on a fusion error instead of "not available"', () => {
+      const svc = TestBed.inject(ChatService);
+      const stream = startWithTokens(svc);
+      stream.next({
+        type: 'error',
+        source: 'fusion',
+        code: 'fusion_error',
+        message: 'aborted due to timeout',
+      });
+
+      const assistant = svc.messages()[1];
+      expect(assistant.role).toBe('assistant');
+      expect(assistant.content).toBe('Project Dynamo is a');
+      expect(assistant.interrupted).toBe(true);
+      expect(svc.errorState()).toBeNull();
+      expect(svc.streaming()).toBe(false);
+      expect(pending[0]!.aborted).toBe(true);
+    });
+
+    it('keeps the partial text on a fatal error but still offers a retry', () => {
+      const svc = TestBed.inject(ChatService);
+      const stream = startWithTokens(svc);
+      stream.next({
+        type: 'error',
+        source: 'fatal',
+        code: 'stream_failed',
+        message: 'network reset',
+      });
+
+      const assistant = svc.messages()[1];
+      expect(assistant.role).toBe('assistant');
+      expect(assistant.content).toBe('Project Dynamo is a');
+      expect(assistant.interrupted).toBe(true);
+      expect(svc.messages().some((m) => m.role === 'error')).toBe(false);
+      expect(svc.errorState()!.kind).toBe('fatal');
+    });
+
+    it('restores the interrupted flag when a thread is reloaded', () => {
+      threadsStub.loadDetail.mockReturnValue(
+        of({
+          thread: { id: 't1', title: 't1', createdAt: 0, updatedAt: 0, messageCount: 2 },
+          messages: [
+            { id: 'u1', threadId: 't1', role: 'user', content: 'q', createdAt: 1 },
+            {
+              id: 'a1',
+              threadId: 't1',
+              role: 'assistant',
+              content: 'half',
+              createdAt: 2,
+              interrupted: true,
+            },
+          ],
+        }),
+      );
+      const svc = TestBed.inject(ChatService);
+      svc.loadThread('t1');
+
+      const [user, assistant] = svc.messages();
+      expect(user.interrupted).toBeUndefined();
+      expect(assistant.interrupted).toBe(true);
+    });
+  });
+
+  it('non-fatal errors do not end the stream', () => {
+    const svc = TestBed.inject(ChatService);
+    capsSubject.next({});
+
+    svc.submit('hello');
+    pending[0]!.subject.next({
+      type: 'error',
+      source: 'jira',
+      code: 'no_sources_reached',
+      message: 'jira agent down',
+    });
+    pending[0]!.subject.next({ type: 'token', text: 'still works' });
+    expect(svc.streaming()).toBe(true);
+    expect(svc.messages()[1].content).toBe('still works');
+  });
+
+  it('ignores empty submits', () => {
+    const svc = TestBed.inject(ChatService);
+    capsSubject.next({});
+    svc.submit('   ');
+    expect(svc.messages().length).toBe(0);
+    expect(apiSpy.streamChat).not.toHaveBeenCalled();
+  });
+
+  it('defaults capabilities to empty (nothing gated) when bootstrap fails', () => {
+    apiSpy.getCapabilities.mockReturnValue(throwError(() => new Error('caps boom')));
+    const svc = TestBed.inject(ChatService);
+    expect(svc.capabilities()).toEqual({});
+  });
+
+  it('passes threadId on the AskRequest when an active thread is selected', () => {
+    const svc = TestBed.inject(ChatService);
+    capsSubject.next({});
+    activeId = 'thr-7';
+    svc.submit('hi');
+    const callArgs = apiSpy.streamChat.mock.lastCall!;
+    expect(callArgs[0]).toEqual(expect.objectContaining({ question: 'hi', threadId: 'thr-7' }));
+  });
+
+  it('on DoneEvent with a thread payload, refreshes threads and aligns active id', () => {
+    const svc = TestBed.inject(ChatService);
+    capsSubject.next({});
+    svc.submit('hi');
+    pending[0]!.subject.next({
+      type: 'done',
+      citations: [],
+      snippets: [],
+      meta: { requestId: 'r', durationMs: 1, agentLatencies: {}, fusionLatencyMs: 1 },
+      thread: { threadId: 'thr-new', messageId: 'msg-1' },
+    });
+    expect(threadsStub.onChatDoneWithThread).toHaveBeenCalledWith('thr-new');
+  });
+
+  describe('error states', () => {
+    it('emits an agent-skipped state for non-fatal per-agent errors', () => {
+      const svc = TestBed.inject(ChatService);
+      capsSubject.next({});
+      svc.submit('hi');
+      pending[0]!.subject.next({
+        type: 'error',
+        source: 'jira',
+        code: 'no_sources_reached',
+        message: 'jira boom',
+      });
+      const state = svc.errorState();
+      expect(state).not.toBeNull();
+      expect(state!.kind).toBe('agent-skipped');
+      expect(state!.source).toBe('jira');
+      expect(state!.text).toEqual({ key: 'errors.chat.agentSkipped' });
+      expect(svc.streaming()).toBe(true);
+      expect(svc.nonFatalAgents().has('jira')).toBe(true);
+    });
+
+    it('emits an all-agents-failed state when all agents skip and answer is empty', () => {
+      const svc = TestBed.inject(ChatService);
+      capsSubject.next({});
+      svc.submit('hi');
+      const subj = pending[0]!.subject;
+      subj.next({
+        type: 'error',
+        source: 'confluence',
+        code: 'no_sources_reached',
+        message: 'down',
+      });
+      subj.next({ type: 'error', source: 'jira', code: 'no_sources_reached', message: 'down' });
+      subj.next({
+        type: 'error',
+        source: 'filesystem',
+        code: 'no_sources_reached',
+        message: 'down',
+      });
+      subj.next({
+        type: 'done',
+        citations: [],
+        snippets: [],
+        meta: { requestId: 'r', durationMs: 1, agentLatencies: {}, fusionLatencyMs: 1 },
+      });
+      subj.complete();
+      expect(svc.errorState()!.kind).toBe('all-agents-failed');
+    });
+
+    it('emits a fusion-unavailable state for source: "fusion"', () => {
+      const svc = TestBed.inject(ChatService);
+      capsSubject.next({});
+      svc.submit('hi');
+      pending[0]!.subject.next({
+        type: 'error',
+        source: 'fusion',
+        code: 'fusion_unavailable',
+        message: 'fusion died',
+      });
+      expect(svc.errorState()!.kind).toBe('fusion-unavailable');
+      expect(svc.streaming()).toBe(false);
+      expect(svc.messages()[1].errorKey).toBe('errors.stream.fusion_unavailable');
+    });
+
+    it('clearError() resets errorState and skipped-agents', () => {
+      const svc = TestBed.inject(ChatService);
+      capsSubject.next({});
+      svc.submit('hi');
+      pending[0]!.subject.next({
+        type: 'error',
+        source: 'jira',
+        code: 'no_sources_reached',
+        message: 'jira boom',
+      });
+      svc.clearError();
+      expect(svc.errorState()).toBeNull();
+      expect(svc.nonFatalAgents().size).toBe(0);
+    });
+  });
+
+  it('keeps the synchronous ask() path available for tooling', () => {
+    // Sanity check: ChatService never calls api.ask() now, but the spy is
+    // still wired up via the readiness contract on ApiService.
+    apiSpy.ask.mockReturnValue(
+      of({
+        answer: '',
+        citations: [],
+        snippets: [],
+        meta: { requestId: '', durationMs: 0, agentLatencies: {}, fusionLatencyMs: 0 },
+      }),
+    );
+    const svc = TestBed.inject(ChatService);
+    capsSubject.next({});
+    svc.submit('hi');
+    expect(apiSpy.ask).not.toHaveBeenCalled();
+    expect(apiSpy.streamChat).toHaveBeenCalled();
+  });
+});

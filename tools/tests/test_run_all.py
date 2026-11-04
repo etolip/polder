@@ -1,0 +1,1903 @@
+"""Tests for run-all: inventory, service types, supervision, Ctrl+C shutdown, --prod, logs.
+
+Offline: no service is started, every child process is a fake.
+
+    uv run pytest tools/tests/test_run_all.py -q
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import re
+import socket
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+
+TOOLS_DIR = Path(__file__).resolve().parent.parent
+REPO_ROOT = TOOLS_DIR.parent
+WINDOWS_DEPLOY_DIR = REPO_ROOT / "deploy" / "windows"
+
+
+def _load_run_all():
+    # The file name has a hyphen, so a plain import cannot reach it. Reuse the module
+    # when another test file already loaded it, so all tests share one module state.
+    if "run_all" in sys.modules:
+        return sys.modules["run_all"]
+    if str(TOOLS_DIR) not in sys.path:
+        sys.path.insert(0, str(TOOLS_DIR))
+    spec = importlib.util.spec_from_file_location("run_all", TOOLS_DIR / "run-all.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # dataclasses resolve annotations through it
+    spec.loader.exec_module(module)
+    return module
+
+
+run_all = _load_run_all()
+import bootstrap_helpers  # noqa: E402 - on sys.path once run-all is loaded
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class FakeService:
+    """A child that got the Ctrl+C and exits by itself at ``exits_at``."""
+
+    def __init__(
+        self, name: str, clock: FakeClock, exits_at: float | None, shell_wrapped: bool = False
+    ) -> None:
+        self.name = name
+        self.clock = clock
+        self.exits_at = exits_at
+        self.shell_wrapped = shell_wrapped
+        self.stopped_at: float | None = None
+
+    @property
+    def running(self) -> bool:
+        if self.stopped_at is not None:
+            return False
+        return self.exits_at is None or self.clock.now < self.exits_at
+
+    def stop(self) -> None:
+        if self.running:
+            self.stopped_at = self.clock.now
+
+
+def _let_exit(services, clock, grace=20.0, force=None):
+    return run_all.let_services_exit(
+        services,
+        grace,
+        force or threading.Event(),
+        clock=clock,
+        sleep=clock.sleep,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Ctrl+C: let services finish their own shutdown
+# ---------------------------------------------------------------------------
+
+
+def test_services_that_exit_in_time_are_never_killed():
+    clock = FakeClock()
+    agent = FakeService("filesystem-agent", clock, exits_at=3.0)
+    fusion = FakeService("fusion", clock, exits_at=1.0)
+
+    left = _let_exit([agent, fusion], clock)
+
+    assert left == []
+    assert agent.stopped_at is None
+    assert fusion.stopped_at is None
+    assert clock.now < 3.5  # returns as soon as the last one is gone
+
+
+def test_a_service_still_running_after_the_grace_period_is_left_to_the_caller():
+    clock = FakeClock()
+    stuck = FakeService("filesystem-agent", clock, exits_at=None)
+    quick = FakeService("fusion", clock, exits_at=1.0)
+
+    left = _let_exit([stuck, quick], clock, grace=20.0)
+
+    assert left == [stuck]
+    assert 20.0 <= clock.now < 20.5
+    assert stuck.stopped_at is None  # run() stops it right after
+
+
+def test_cmd_wrappers_are_stopped_at_once():
+    """cmd.exe would sit at "Terminate batch job (Y/N)?" for the whole grace."""
+    clock = FakeClock()
+    web = FakeService("web", clock, exits_at=None, shell_wrapped=True)
+    agent = FakeService("filesystem-agent", clock, exits_at=2.0)
+
+    left = _let_exit([web, agent], clock)
+
+    assert web.stopped_at == 0.0
+    assert agent.stopped_at is None
+    assert left == []
+
+
+def test_a_second_ctrl_c_ends_the_wait_after_a_short_forced_exit_window():
+    clock = FakeClock()
+    stuck = FakeService("filesystem-agent", clock, exits_at=None)
+    force = threading.Event()
+    force.set()
+
+    left = _let_exit([stuck], clock, force=force)
+
+    assert left == [stuck]
+    window = run_all.FORCED_EXIT_WINDOW_S
+    assert window <= clock.now < window + 0.5
+
+
+def test_a_second_ctrl_c_mid_wait_cuts_the_grace_period_short():
+    clock = FakeClock()
+    stuck = FakeService("filesystem-agent", clock, exits_at=None)
+    force = threading.Event()
+
+    def sleep(seconds: float) -> None:
+        clock.sleep(seconds)
+        if clock.now >= 5.0:
+            force.set()
+
+    left = run_all.let_services_exit([stuck], 20.0, force, clock=clock, sleep=sleep)
+
+    assert left == [stuck]
+    window = run_all.FORCED_EXIT_WINDOW_S
+    assert 5.0 + window <= clock.now < 5.0 + window + 0.5
+
+
+def test_a_service_already_exiting_at_the_second_ctrl_c_is_not_killed():
+    """The second Ctrl+C reached it too; killing it would cut that exit short."""
+    clock = FakeClock()
+    exiting = FakeService("jira-agent", clock, exits_at=1.0)
+    force = threading.Event()
+    force.set()
+
+    left = _let_exit([exiting], clock, force=force)
+
+    assert left == []
+    assert exiting.stopped_at is None
+
+
+def test_nothing_to_wait_for_returns_immediately():
+    clock = FakeClock()
+    gone = FakeService("document-tools", clock, exits_at=0.0)
+
+    assert _let_exit([gone], clock) == []
+    assert clock.now == 0.0
+
+
+class FakePopen:
+    def __init__(self, cmd, **kwargs) -> None:
+        self.cmd = cmd
+        self.kwargs = kwargs
+        self.stdout = iter(())
+        self.pid = 4242
+
+    def poll(self) -> int:
+        return 0
+
+
+@pytest.mark.parametrize(
+    ("executable", "wrapped"),
+    [
+        # shutil.which("pnpm") appends PATHEXT as written there: upper case.
+        (r"AppData\Local\corepack\bin\pnpm.CMD", True),
+        (r"AppData\Local\corepack\bin\pnpm.cmd", True),
+        (r"tools\start.Bat", True),
+        (r".venv\Scripts\python.exe", False),
+    ],
+)
+def test_a_batch_shim_is_run_as_cmd_wrapper_whatever_its_case(
+    monkeypatch, executable: str, wrapped: bool
+) -> None:
+    monkeypatch.setattr(bootstrap_helpers, "IS_WINDOWS", True)
+    started: list[FakePopen] = []
+
+    def fake_popen(cmd, **kwargs):
+        started.append(FakePopen(cmd, **kwargs))
+        return started[-1]
+
+    monkeypatch.setattr(run_all.subprocess, "Popen", fake_popen)
+    service = run_all.Service(
+        "web",
+        run_all.ResolvedCommand(cmd=[executable, "run", "dev"], cwd=TOOLS_DIR, env={}),
+    )
+
+    service.start()
+
+    assert service.shell_wrapped is wrapped
+    assert started[0].kwargs["shell"] is wrapped
+
+
+def test_batch_shims_need_no_shell_outside_windows(monkeypatch) -> None:
+    monkeypatch.setattr(bootstrap_helpers, "IS_WINDOWS", False)
+
+    assert bootstrap_helpers.needs_shell(["/usr/local/bin/pnpm.CMD"]) is False
+
+
+# ---------------------------------------------------------------------------
+# Service types and the shipped inventory
+# ---------------------------------------------------------------------------
+
+
+def _shipped() -> dict:
+    return run_all.load_services(run_all.DEFAULT_CONFIG)
+
+
+def test_the_shipped_inventory_matches_the_v0_1_layout_and_ports():
+    services = _shipped()
+
+    commands = {n: s.get("command") for n, s in services.items() if s["type"] == "uv"}
+    assert commands == {
+        "filesystem-agent": "polder-filesystem-server",
+        "confluence-agent": "polder-confluence-server",
+        "jira-agent": "polder-jira-server",
+        "fusion": "polder-fusion",
+        "rerank": "polder-rerank",
+        "document-tools": "polder-document-tools",
+    }
+    ports = {n: run_all.service_port(s) for n, s in services.items()}
+    assert ports == {
+        "ollama": None,  # skip_if_listening covers it
+        "inference": 8005,
+        "embedding-shared": 8010,
+        "filesystem-agent": 7777,
+        "confluence-agent": 8888,
+        "jira-agent": 9999,
+        "fusion": 8001,
+        "rerank": 8004,
+        "document-tools": 8007,
+        "api": 3000,
+        "web": 4200,
+        "proxy": None,
+    }
+    assert services["api"]["filter"] == "@polder-ai/api"
+    assert services["web"]["filter"] == "@polder-ai/web"
+
+
+def test_every_shipped_type_has_a_handler():
+    for name, spec in _shipped().items():
+        assert spec["type"] in run_all.SERVICE_TYPES, name
+
+
+def test_the_shipped_inventory_never_overrides_the_loopback_binding():
+    services = _shipped()
+
+    assert services["ollama"]["env"]["OLLAMA_HOST"].startswith("127.0.0.1:")
+    for name, spec in services.items():
+        argv = [str(a) for a in (spec.get("args") or []) + (spec.get("extra_args") or [])]
+        assert "--host" not in argv, name  # llama-server gets --host 127.0.0.1 from run-all
+
+
+def test_an_unknown_type_names_the_known_ones():
+    with pytest.raises(ValueError, match=r"unknown service type 'python-script'.*uv, pnpm"):
+        run_all.resolve_command("old", {"type": "python-script"})
+
+
+def test_uv_services_run_the_workspace_entry_point_without_syncing(monkeypatch):
+    monkeypatch.setattr(run_all, "resolve_uv", lambda: ["/usr/bin/uv"])
+    spec = {**_shipped()["filesystem-agent"], "args": ["--port", 7778]}
+
+    resolved = run_all.resolve_command("filesystem-agent", spec)
+
+    assert resolved.cmd == [
+        "/usr/bin/uv",
+        "run",
+        "--no-sync",
+        "polder-filesystem-server",
+        "--port",
+        "7778",
+    ]
+    assert resolved.cwd == run_all.REPO_ROOT
+    assert resolved.env == {"HF_HUB_OFFLINE": "1"}
+
+
+def test_a_uv_service_needs_a_command_and_a_uv_binary(monkeypatch):
+    monkeypatch.setattr(run_all, "resolve_uv", lambda: None)
+    monkeypatch.delenv("POLDER_UV_BIN", raising=False)
+
+    with pytest.raises(ValueError, match="command"):
+        run_all.resolve_command("x", {"type": "uv"})
+    with pytest.raises(FileNotFoundError, match="uv not found"):
+        run_all.resolve_command("x", {"type": "uv", "command": "polder-fusion"})
+
+
+def test_pnpm_services_run_a_filtered_script_from_the_root(monkeypatch):
+    monkeypatch.setattr(run_all, "resolve_pnpm", lambda: ["pnpm"])
+    services = _shipped()
+
+    api = run_all.resolve_command("api", services["api"])
+    root_script = run_all.resolve_command("x", {"type": "pnpm", "script": "build"})
+
+    assert api.cmd == ["pnpm", "--silent", "--filter", "@polder-ai/api", "run", "dev"]
+    assert api.cwd == run_all.REPO_ROOT
+    assert root_script.cmd == ["pnpm", "--silent", "run", "build"]
+
+
+def test_llama_server_gets_model_loopback_port_and_extra_args(monkeypatch, tmp_path):
+    monkeypatch.setattr(run_all, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(run_all, "find_llama_server", lambda: Path("/llama/llama-server"))
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models" / "m.gguf").write_bytes(b"")
+    spec = {"type": "llama-server", "port": 8005, "model": "models/m.gguf", "extra_args": ["-x"]}
+
+    resolved = run_all.resolve_command("inference", spec)
+
+    assert resolved.cmd == [
+        str(Path("/llama/llama-server")),
+        "--model",
+        str(tmp_path / "models" / "m.gguf"),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8005",
+        "-x",
+    ]
+
+
+# -- llama.cpp binary: profile llama.dir, active.json, current/, PATH --------------------
+
+_LLAMA_BIN = "llama-server.exe" if run_all.IS_WINDOWS else "llama-server"
+
+
+@pytest.fixture
+def llama_root(monkeypatch, tmp_path):
+    """An empty repository with no profile and nothing on PATH; returns the install root."""
+    monkeypatch.setattr(run_all, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(run_all, "ACTIVE_PROFILE", None)
+    monkeypatch.setattr(run_all.shutil, "which", lambda name: None)
+    root = tmp_path / "runtime" / "llama.cpp"
+    root.mkdir(parents=True)
+    return root
+
+
+def _install(root: Path, directory: str = "b1-linux-x86_64-cpu", sub: str = "build/bin") -> Path:
+    server = root / directory / sub / _LLAMA_BIN
+    server.parent.mkdir(parents=True)
+    server.write_bytes(b"")
+    record = {"version": "b1", "dir": directory, "server": f"{sub}/{_LLAMA_BIN}"}
+    (root / "active.json").write_text(run_all.json.dumps(record), encoding="utf-8")
+    return server
+
+
+def test_the_install_recorded_in_active_json_is_used(llama_root):
+    server = _install(llama_root)
+    current = llama_root / "current"  # an older install behind the symlink loses
+    current.mkdir()
+    (current / _LLAMA_BIN).write_bytes(b"")
+
+    assert run_all.find_llama_server() == server
+
+
+def test_install_dir_comes_from_llama_yaml(llama_root, tmp_path):
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "llama.yaml").write_text("install_dir: opt/llama\n", encoding="utf-8")
+    elsewhere = tmp_path / "opt" / "llama"
+    elsewhere.mkdir(parents=True)
+    server = _install(elsewhere)
+
+    assert run_all.llama_install_root() == elsewhere
+    assert run_all.find_llama_server() == server
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        ("{not json", "unreadable"),
+        ('{"dir": "b1"}', "no `dir` and `server`"),
+        ('["b1"]', "no `dir` and `server`"),
+        ('{"dir": "b1", "server": "llama-server"}', "does not exist"),
+    ],
+)
+def test_an_unusable_active_json_is_an_error_not_a_fallback(
+    llama_root, monkeypatch, content, message
+):
+    (llama_root / "active.json").write_text(content, encoding="utf-8")
+    monkeypatch.setattr(run_all.shutil, "which", lambda name: "/usr/bin/llama-server")
+
+    with pytest.raises(FileNotFoundError, match=message):
+        run_all.find_llama_server()
+
+
+def test_without_active_json_the_current_link_is_used(llama_root):
+    current = llama_root / "current"
+    current.mkdir()
+    (current / _LLAMA_BIN).write_bytes(b"")
+
+    assert run_all.find_llama_server() == current / _LLAMA_BIN
+
+
+def test_without_an_install_llama_server_on_path_is_used(llama_root, monkeypatch):
+    monkeypatch.setattr(run_all.shutil, "which", lambda name: "/usr/bin/llama-server")
+
+    assert run_all.find_llama_server() == Path("/usr/bin/llama-server")
+
+
+def test_no_llama_server_anywhere_points_at_setup_llama(llama_root):
+    with pytest.raises(FileNotFoundError, match=r"setup-llama\.py"):
+        run_all.find_llama_server()
+
+    missing = run_all._missing_prereqs([("inference", _shipped()["inference"])])
+    assert any("setup-llama.py" in m for m in missing)
+
+
+def test_the_profile_llama_dir_wins_over_active_json(llama_root, tmp_path, monkeypatch):
+    _install(llama_root)
+    external = tmp_path / "gpu-build"
+    (external / "bin").mkdir(parents=True)
+    (external / "bin" / _LLAMA_BIN).write_bytes(b"")
+    profile = run_all.Profile(
+        id="example-gpu", role="serving", runtime={"llama": {"dir": str(external)}}
+    )
+    monkeypatch.setattr(run_all, "ACTIVE_PROFILE", profile)
+
+    assert run_all.find_llama_server() == external / "bin" / _LLAMA_BIN
+
+    monkeypatch.setattr(
+        run_all,
+        "ACTIVE_PROFILE",
+        run_all.Profile(
+            id="example-gpu", role="serving", runtime={"llama": {"dir": str(tmp_path / "x")}}
+        ),
+    )
+    with pytest.raises(FileNotFoundError, match=r"llama\.dir"):
+        run_all.find_llama_server()
+
+
+def test_a_profile_without_llama_dir_uses_the_installed_release(llama_root, monkeypatch):
+    server = _install(llama_root)
+    profile = run_all.Profile(
+        id="example-cpu", role="serving", runtime={"llama": {"backend": "cpu"}}
+    )
+    monkeypatch.setattr(run_all, "ACTIVE_PROFILE", profile)
+
+    assert run_all.find_llama_server() == server
+
+
+def test_a_command_service_keeps_its_argv(tmp_path):
+    resolved = run_all.resolve_command("mlx", {"type": "command", "argv": ["mlx-server", 1]})
+
+    assert resolved.cmd == ["mlx-server", "1"]
+    with pytest.raises(ValueError, match="argv"):
+        run_all.resolve_command("mlx", {"type": "command", "argv": []})
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        run_all.resolve_command("mlx", {"type": "command", "argv": [str(tmp_path / "nope")]})
+
+
+def test_prerequisites_are_reported_once_per_hint(monkeypatch):
+    monkeypatch.setattr(run_all, "resolve_uv", lambda: None)
+    monkeypatch.delenv("POLDER_UV_BIN", raising=False)
+    services = _shipped()
+    selected = [(n, services[n]) for n in ("filesystem-agent", "fusion", "rerank")]
+
+    missing = run_all._missing_prereqs(selected)
+
+    assert len(missing) == 1
+    assert "uv not found" in missing[0]
+
+
+def test_a_missing_workspace_venv_is_a_prerequisite(monkeypatch, tmp_path):
+    monkeypatch.setattr(run_all, "resolve_uv", lambda: ["uv"])
+    monkeypatch.setattr(run_all, "REPO_ROOT", tmp_path)
+
+    missing = run_all._missing_prereqs([("fusion", _shipped()["fusion"])])
+
+    assert len(missing) == 1
+    assert "uv sync --all-packages" in missing[0]
+
+
+def test_missing_node_modules_is_a_prerequisite(monkeypatch, tmp_path):
+    monkeypatch.setattr(run_all, "resolve_pnpm", lambda: ["pnpm"])
+    monkeypatch.setattr(run_all, "REPO_ROOT", tmp_path)
+
+    missing = run_all._missing_prereqs([("api", _shipped()["api"])])
+
+    assert missing == ["node_modules missing: run `pnpm install` at the repository root"]
+
+
+def test_list_shows_port_type_and_command(capsys):
+    run_all.cmd_list(_shipped())
+
+    out = capsys.readouterr().out
+    assert re.search(
+        r"fusion\s+yes\s+on-failure\s+uv\s+127\.0\.0\.1:8001  uv run polder-fusion", out
+    )
+    assert "pnpm @polder-ai/api → dev  [prod: script=start" in out
+    assert re.search(r"proxy\s+no\s+", out)
+
+
+# ---------------------------------------------------------------------------
+# bootstrap_helpers.resolve_uv
+# ---------------------------------------------------------------------------
+
+
+def test_uv_bin_env_wins_and_a_wrong_one_is_not_papered_over(monkeypatch, tmp_path):
+    binary = tmp_path / "uv"
+    binary.write_bytes(b"")
+    monkeypatch.setattr(bootstrap_helpers.shutil, "which", lambda name: "/usr/bin/uv")
+
+    monkeypatch.setenv("POLDER_UV_BIN", str(binary))
+    assert bootstrap_helpers.resolve_uv() == [str(binary)]
+
+    monkeypatch.setenv("POLDER_UV_BIN", str(tmp_path / "missing"))
+    assert bootstrap_helpers.resolve_uv() is None
+
+    monkeypatch.delenv("POLDER_UV_BIN")
+    assert bootstrap_helpers.resolve_uv() == ["/usr/bin/uv"]
+
+
+def test_uv_falls_back_to_the_standalone_installer_location(monkeypatch, tmp_path):
+    monkeypatch.delenv("POLDER_UV_BIN", raising=False)
+    monkeypatch.setattr(bootstrap_helpers.shutil, "which", lambda name: None)
+    monkeypatch.setattr(bootstrap_helpers.Path, "home", classmethod(lambda cls: tmp_path))
+    assert bootstrap_helpers.resolve_uv() is None
+
+    name = "uv.exe" if bootstrap_helpers.IS_WINDOWS else "uv"
+    installed = tmp_path / ".local" / "bin" / name
+    installed.parent.mkdir(parents=True)
+    installed.write_bytes(b"")
+
+    assert bootstrap_helpers.resolve_uv() == [str(installed)]
+
+
+# ---------------------------------------------------------------------------
+# --prod: per-service `prod:` overrides, proxy env, one-off build
+# ---------------------------------------------------------------------------
+
+
+def _inventory() -> dict:
+    return {
+        "api": {
+            "enabled": True,
+            "type": "pnpm",
+            "filter": "@polder-ai/api",
+            "script": "dev",
+            "prod": {"script": "start"},
+        },
+        "web": {
+            "enabled": True,
+            "type": "pnpm",
+            "filter": "@polder-ai/web",
+            "script": "dev",
+            "prod": {"enabled": False},
+        },
+        "proxy": {
+            "enabled": False,
+            "type": "caddy",
+            "caddyfile": "deploy/caddy/Caddyfile",
+            "prod": {"enabled": True},
+        },
+        "jira-agent": {"enabled": True, "type": "uv", "command": "polder-jira-server"},
+    }
+
+
+def test_without_prod_the_inventory_is_left_exactly_as_it_is():
+    services = _inventory()
+
+    result = run_all.apply_prod_overrides(services, prod=False)
+
+    assert result is services
+    assert result == _inventory()
+    names = [n for n, _ in run_all.filter_services(result, None, set())]
+    assert names == ["api", "web", "jira-agent"]
+    assert result["api"]["script"] == "dev"
+
+
+def test_prod_overrides_keys_and_drops_the_prod_block():
+    result = run_all.apply_prod_overrides(_inventory(), prod=True)
+
+    api = result["api"]
+    assert api["script"] == "start"
+    assert api["filter"] == "@polder-ai/api"  # untouched keys survive the merge
+    assert "prod" not in api
+    assert result["jira-agent"] == _inventory()["jira-agent"]
+
+
+def test_prod_toggles_enabled_both_ways():
+    result = run_all.apply_prod_overrides(_inventory(), prod=True)
+
+    names = [n for n, _ in run_all.filter_services(result, None, set())]
+
+    assert names == ["api", "proxy", "jira-agent"]
+
+
+def test_a_prod_block_that_is_no_mapping_is_rejected():
+    services = {"x": {"type": "command", "prod": ["start"]}}
+
+    with pytest.raises(ValueError, match="prod"):
+        run_all.apply_prod_overrides(services, prod=True)
+
+
+def _write_config(directory: Path, api_yaml: str) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "polder.yaml"
+    path.write_text("api:\n" + api_yaml, encoding="utf-8")
+    return path
+
+
+_FULL_API = (
+    "  host: 0.0.0.0\n"
+    "  port: 3443\n"
+    "  tls:\n"
+    "    certPath: certs/site.crt\n"
+    "    keyPath: certs/site.key\n"
+    "  publicUrl: https://polder.example.test\n"
+)
+
+
+def test_proxy_env_is_derived_from_the_api_section(tmp_path):
+    env = run_all.proxy_env(_write_config(tmp_path, _FULL_API), root=tmp_path)
+
+    root = tmp_path.resolve()
+    assert env == {
+        "POLDER_PUBLIC_HOST": "polder.example.test",
+        "POLDER_API_UPSTREAM": "https://127.0.0.1:3443",
+        "POLDER_TLS_CERT": (root / "certs" / "site.crt").as_posix(),
+        "POLDER_TLS_KEY": (root / "certs" / "site.key").as_posix(),
+        "POLDER_WEB_ROOT": (root / "apps" / "web" / "dist" / "web" / "browser").as_posix(),
+    }
+
+
+def test_proxy_env_keeps_absolute_tls_paths(tmp_path):
+    cert = (tmp_path / "elsewhere" / "a.crt").resolve()
+    api = _FULL_API.replace("certs/site.crt", cert.as_posix())
+
+    env = run_all.proxy_env(_write_config(tmp_path, api), root=tmp_path)
+
+    assert env["POLDER_TLS_CERT"] == cert.as_posix()
+
+
+def test_proxy_env_resolves_env_references(tmp_path, monkeypatch):
+    monkeypatch.setenv("POLDER_TEST_PUBLIC_URL", "https://chat.example.test")
+    api = _FULL_API.replace("https://polder.example.test", "${POLDER_TEST_PUBLIC_URL}")
+
+    env = run_all.proxy_env(_write_config(tmp_path, api), root=tmp_path)
+
+    assert env["POLDER_PUBLIC_HOST"] == "chat.example.test"
+
+
+@pytest.mark.parametrize(
+    ("api_yaml", "message"),
+    [
+        (
+            _FULL_API.replace("  publicUrl: https://polder.example.test\n", ""),
+            "publicUrl is missing",
+        ),
+        (_FULL_API.replace("https://polder", "http://polder"), "https URL"),
+        (_FULL_API.replace("example.test\n", "example.test:8443\n"), "port or path"),
+        (_FULL_API.replace("    keyPath: certs/site.key\n", ""), "api.tls"),
+        ("  host: 0.0.0.0\n  port: 3000\n  publicUrl: https://polder.example.test\n", "api.tls"),
+        (_FULL_API.replace("port: 3443", "port: '3443'"), "api.port"),
+        (_FULL_API.replace("host: 0.0.0.0", "host: 192.0.2.6"), "127.0.0.1"),
+    ],
+)
+def test_proxy_env_fails_clearly_on_an_unusable_api_section(tmp_path, api_yaml, message):
+    with pytest.raises(ValueError, match=message):
+        run_all.proxy_env(_write_config(tmp_path, api_yaml), root=tmp_path)
+
+
+def test_proxy_env_fails_clearly_without_an_api_section(tmp_path):
+    path = tmp_path / "polder.yaml"
+    path.write_text("fusion:\n  port: 8001\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="`api:` section is missing"):
+        run_all.proxy_env(path, root=tmp_path)
+
+
+@pytest.mark.parametrize("host_line", ["  host: 127.0.0.1\n", "  host: '::'\n", ""])
+def test_proxy_env_accepts_hosts_that_listen_on_loopback(tmp_path, host_line):
+    api = _FULL_API.replace("  host: 0.0.0.0\n", host_line)
+
+    env = run_all.proxy_env(_write_config(tmp_path, api), root=tmp_path)
+
+    assert env["POLDER_API_UPSTREAM"] == "https://127.0.0.1:3443"
+
+
+def test_caddy_service_gets_the_derived_env_and_its_argv(monkeypatch, tmp_path):
+    monkeypatch.setattr(run_all, "REPO_ROOT", tmp_path)
+    config = _write_config(tmp_path, _FULL_API)
+    monkeypatch.setattr(run_all, "_platform_config", lambda: config)
+    monkeypatch.setattr(run_all, "resolve_caddy", lambda: "/usr/bin/caddy")
+    spec = {**_inventory()["proxy"], "env": {"EXTRA": "1"}}
+
+    resolved = run_all.resolve_command("proxy", spec)
+
+    assert resolved.cmd == [
+        "/usr/bin/caddy",
+        "run",
+        "--config",
+        "deploy/caddy/Caddyfile",
+        "--adapter",
+        "caddyfile",
+    ]
+    assert resolved.cwd == tmp_path
+    assert resolved.env["POLDER_PUBLIC_HOST"] == "polder.example.test"
+    assert resolved.env["EXTRA"] == "1"
+
+
+def test_caddy_bin_env_wins_and_a_wrong_one_is_not_papered_over(monkeypatch, tmp_path):
+    binary = tmp_path / "caddy.exe"
+    binary.write_bytes(b"")
+    monkeypatch.setattr(run_all.shutil, "which", lambda name: "/usr/bin/caddy")
+
+    monkeypatch.setenv("POLDER_CADDY_BIN", str(binary))
+    assert run_all.resolve_caddy() == str(binary)
+
+    monkeypatch.setenv("POLDER_CADDY_BIN", str(tmp_path / "missing.exe"))
+    assert run_all.resolve_caddy() is None
+
+    monkeypatch.delenv("POLDER_CADDY_BIN")
+    assert run_all.resolve_caddy() == "/usr/bin/caddy"
+
+
+def test_missing_caddy_is_reported_as_a_prerequisite(monkeypatch):
+    monkeypatch.setattr(run_all, "resolve_caddy", lambda: None)
+    monkeypatch.delenv("POLDER_CADDY_BIN", raising=False)
+
+    def no_config():
+        raise ValueError("no polder.yaml")
+
+    monkeypatch.setattr(run_all, "_platform_config", no_config)
+
+    missing = run_all._missing_prereqs([("proxy", _inventory()["proxy"])])
+
+    assert len(missing) == 1
+    assert "POLDER_CADDY_BIN" in missing[0]
+    assert "caddyserver.com" in missing[0]
+
+
+class _BuildRecorder:
+    def __init__(self, rc: int = 0) -> None:
+        self.rc = rc
+        self.calls: list[tuple[list[str], object]] = []
+
+    def __call__(self, cmd, cwd=None, env=None) -> int:
+        self.calls.append((cmd, cwd))
+        return self.rc
+
+
+def _prod_selection(*names: str) -> list:
+    services = run_all.apply_prod_overrides(_inventory(), prod=True)
+    return [(n, services[n]) for n in names]
+
+
+def test_prod_build_runs_pnpm_build_once_at_the_repository_root(monkeypatch):
+    recorder = _BuildRecorder()
+    monkeypatch.setattr(run_all, "stream_run", recorder)
+    monkeypatch.setattr(run_all, "resolve_pnpm", lambda: ["pnpm"])
+
+    selection = _prod_selection("api", "proxy")
+    rc = run_all.prepare_prod_build(selection, skip_build=False)
+
+    assert rc == 0
+    assert recorder.calls == [(["pnpm", "build"], run_all.REPO_ROOT)]
+
+
+def test_a_failed_build_aborts_with_its_exit_code(monkeypatch):
+    monkeypatch.setattr(run_all, "stream_run", _BuildRecorder(rc=2))
+    monkeypatch.setattr(run_all, "resolve_pnpm", lambda: ["pnpm"])
+
+    assert run_all.prepare_prod_build(_prod_selection("api"), skip_build=False) == 2
+
+
+def test_no_pnpm_means_no_build_and_a_non_zero_exit(monkeypatch):
+    recorder = _BuildRecorder()
+    monkeypatch.setattr(run_all, "stream_run", recorder)
+    monkeypatch.setattr(run_all, "resolve_pnpm", lambda: None)
+
+    assert run_all.prepare_prod_build(_prod_selection("api"), skip_build=False) == 1
+    assert recorder.calls == []
+
+
+def test_no_build_when_no_pnpm_service_is_selected(monkeypatch):
+    recorder = _BuildRecorder()
+    monkeypatch.setattr(run_all, "stream_run", recorder)
+
+    assert run_all.prepare_prod_build(_prod_selection("jira-agent"), skip_build=False) == 0
+    assert recorder.calls == []
+
+
+def test_skip_build_does_not_build_but_warns_about_missing_output(monkeypatch, tmp_path, capsys):
+    recorder = _BuildRecorder()
+    monkeypatch.setattr(run_all, "stream_run", recorder)
+    monkeypatch.setattr(run_all, "REPO_ROOT", tmp_path)
+    (tmp_path / "apps" / "api").mkdir(parents=True)
+    web_index = tmp_path / "apps" / "web" / "dist" / "web" / "browser" / "index.html"
+    web_index.parent.mkdir(parents=True)
+    web_index.write_text("<!doctype html>", encoding="utf-8")
+
+    rc = run_all.prepare_prod_build(_prod_selection("api"), skip_build=True)
+
+    assert rc == 0
+    assert recorder.calls == []
+    stderr = capsys.readouterr().err
+    assert "main.js" in stderr  # the API build is missing
+    assert "index.html" not in stderr  # the web build is present
+
+
+def test_build_output_of_an_app_that_is_not_checked_out_is_not_expected(tmp_path):
+    (tmp_path / "apps" / "api" / "dist").mkdir(parents=True)
+    (tmp_path / "apps" / "api" / "dist" / "main.js").write_text("", encoding="utf-8")
+
+    assert run_all.missing_build_outputs(tmp_path) == []
+
+
+def test_prod_proxy_check_refuses_to_start_without_caddy(monkeypatch):
+    monkeypatch.setattr(run_all, "resolve_caddy", lambda: None)
+
+    problem = run_all.check_prod_proxy_config(_prod_selection("api", "proxy"))
+
+    assert problem is not None
+    assert "proxy" in problem
+    assert run_all.check_prod_proxy_config(_prod_selection("api")) is None
+
+
+def test_prod_proxy_check_reports_a_bad_config_before_any_build(monkeypatch, tmp_path):
+    monkeypatch.setattr(run_all, "resolve_caddy", lambda: "/usr/bin/caddy")
+    config = _write_config(tmp_path, "  host: 0.0.0.0\n  port: 3000\n")
+    monkeypatch.setattr(run_all, "_platform_config", lambda: config)
+
+    problem = run_all.check_prod_proxy_config(_prod_selection("api", "proxy"))
+
+    assert problem is not None
+    assert "publicUrl" in problem
+    assert run_all.check_prod_proxy_config(_prod_selection("api")) is None
+
+
+def test_the_shipped_inventory_wires_prod_as_intended():
+    services = _shipped()
+
+    dev = [n for n, _ in run_all.filter_services(services, None, set())]
+    prod_services = run_all.apply_prod_overrides(services, prod=True)
+    prod = [n for n, _ in run_all.filter_services(prod_services, None, set())]
+
+    assert "web" in dev
+    assert "proxy" not in dev
+    # The web dev server never runs in production; the reverse proxy stays opt-in.
+    assert "web" not in prod
+    assert "proxy" not in prod
+    assert services["api"]["script"] == "dev"
+    assert prod_services["api"]["script"] == "start"
+    # The gateway picks identity.keycloakProd and api.publicUrl from this.
+    assert prod_services["api"]["env"] == {"POLDER_MODE": "prod"}
+    assert "env" not in services["api"]
+    assert prod_services["proxy"]["type"] == "caddy"
+
+
+# ---------------------------------------------------------------------------
+# Supervisor: restart policy, backoff, budget, skip_if_listening
+# ---------------------------------------------------------------------------
+
+
+def test_policy_defaults_mean_no_supervision():
+    policy = run_all.parse_restart_policy("jira-agent", {"type": "uv"})
+
+    assert policy == run_all.RestartPolicy(
+        mode="no",
+        max_restarts=5,
+        window_s=3600.0,
+        skip_if_listening="",
+    )
+    assert policy.on_failure is False
+
+
+def test_policy_reads_every_key():
+    spec = {
+        "restart": "on-failure",
+        "restart_max": 3,
+        "restart_window_s": 600,
+        "skip_if_listening": "127.0.0.1:11434",
+    }
+
+    policy = run_all.parse_restart_policy("ollama", spec)
+
+    assert policy.on_failure
+    assert (policy.max_restarts, policy.window_s) == (3, 600.0)
+    assert policy.skip_if_listening == "127.0.0.1:11434"
+
+
+def test_an_unquoted_yaml_no_is_read_as_no():
+    spec = run_all.yaml.safe_load("restart: no\n")  # YAML 1.1: the boolean False
+
+    assert run_all.parse_restart_policy("x", spec).mode == "no"
+    assert run_all.restart_label(spec) == "no"
+
+
+@pytest.mark.parametrize(
+    ("spec", "message"),
+    [
+        ({"restart": "always"}, "restart must"),
+        ({"restart": True}, "restart must"),
+        ({"restart": "on-failure", "restart_max": -1}, "restart_max"),
+        ({"restart": "on-failure", "restart_max": "5"}, "restart_max"),
+        ({"restart": "on-failure", "restart_max": 1.5}, "restart_max"),
+        ({"restart": "on-failure", "restart_max": True}, "restart_max"),
+        ({"restart": "on-failure", "restart_window_s": 0}, "restart_window_s"),
+        ({"restart": "on-failure", "restart_window_s": -5}, "restart_window_s"),
+        ({"skip_if_listening": "11434"}, "host:port"),
+        ({"skip_if_listening": "127.0.0.1:abc"}, "host:port"),
+        ({"skip_if_listening": "127.0.0.1:70000"}, "host:port"),
+    ],
+)
+def test_an_invalid_supervisor_key_is_a_hard_error(spec, message):
+    with pytest.raises(ValueError, match=message):
+        run_all.parse_restart_policy("svc", spec)
+
+
+def test_restart_max_zero_is_allowed_and_means_no_restarts():
+    policy = run_all.parse_restart_policy("svc", {"restart": "on-failure", "restart_max": 0})
+
+    assert run_all.RestartBudget(policy, FakeClock()).request() is None
+
+
+def test_main_refuses_to_start_with_an_invalid_restart_value(tmp_path, monkeypatch, capsys):
+    config = tmp_path / "inventory.yaml"
+    config.write_text(
+        "services:\n  svc:\n    type: command\n    argv: [x]\n    restart: sometimes\n",
+        encoding="utf-8",
+    )
+    started: list[object] = []
+    monkeypatch.setattr(run_all, "run", lambda *a, **k: started.append(a) or 0)
+    monkeypatch.delenv("POLDER_PROFILE", raising=False)
+    monkeypatch.setattr(sys, "argv", ["run-all.py", "--config", str(config), "--no-env-file"])
+
+    assert run_all.main() == 1
+
+    assert started == []
+    assert "restart must" in capsys.readouterr().err
+
+
+def test_backoff_starts_at_5_seconds_doubles_and_caps_at_300():
+    policy = run_all.RestartPolicy(mode="on-failure", max_restarts=20, window_s=1e9)
+    budget = run_all.RestartBudget(policy, FakeClock())
+
+    granted = [budget.request() for _ in range(9)]
+
+    assert [d for _, d in granted] == [5, 10, 20, 40, 80, 160, 300, 300, 300]
+    assert [n for n, _ in granted] == list(range(1, 10))
+
+
+def test_the_budget_is_spent_after_restart_max_within_the_window():
+    policy = run_all.RestartPolicy(mode="on-failure", max_restarts=3, window_s=600)
+    budget = run_all.RestartBudget(policy, FakeClock())
+
+    assert [budget.request() is not None for _ in range(4)] == [True, True, True, False]
+
+
+def test_the_budget_window_slides_and_the_backoff_starts_over():
+    clock = FakeClock()
+    policy = run_all.RestartPolicy(mode="on-failure", max_restarts=2, window_s=600)
+    budget = run_all.RestartBudget(policy, clock)
+
+    assert budget.request() == (1, 5)
+    clock.now = 300
+    assert budget.request() == (2, 10)
+    assert budget.request() is None
+    clock.now = 601  # the first restart left the window, the second has not
+    assert budget.request() == (2, 10)
+    clock.now = 2000  # all quiet for longer than the window
+    assert budget.request() == (1, 5)
+
+
+class FakeChild:
+    """A Popen stand-in: running until ``rc`` is set."""
+
+    def __init__(self, cmd=None, **kwargs) -> None:
+        self.cmd = cmd
+        self.kwargs = kwargs
+        self.stdout = iter(())
+        self.pid = 1000
+        self.rc: int | None = None
+
+    def poll(self) -> int | None:
+        return self.rc
+
+
+@pytest.fixture
+def children(monkeypatch):
+    """Every child process the code under test starts, in order."""
+    started: list[FakeChild] = []
+
+    def fake_popen(cmd, **kwargs):
+        started.append(FakeChild(cmd, **kwargs))
+        return started[-1]
+
+    monkeypatch.setattr(run_all.subprocess, "Popen", fake_popen)
+    return started
+
+
+def _supervised(clock, restart="on-failure", **policy_kw):
+    policy = run_all.parse_restart_policy("ollama", {"restart": restart, **policy_kw})
+    resolved = run_all.ResolvedCommand(cmd=["ollama", "serve"], cwd=TOOLS_DIR, env={})
+    service = run_all.Service("ollama", resolved, policy, clock=clock)
+    assert service.start()
+    return service
+
+
+def _tick(service, clock, shutting_down=False):
+    run_all.supervise_tick([service], lambda: shutting_down, clock=clock)
+
+
+def test_a_crashed_service_is_restarted_after_the_backoff(children, capsys):
+    clock = FakeClock()
+    service = _supervised(clock)
+    children[0].rc = 1
+
+    _tick(service, clock)  # notices the crash, schedules the restart in 5 s
+
+    assert len(children) == 1
+    assert service.restart_pending
+    assert not service.running
+    assert "ollama stopped (rc=1); restart 1/5 in 5 s" in capsys.readouterr().err
+    clock.now = 4.9
+    _tick(service, clock)
+    assert len(children) == 1  # not yet
+    clock.now = 5.0
+    _tick(service, clock)
+
+    assert len(children) == 2
+    assert service.running
+    assert not service.restart_pending
+    assert children[1].kwargs["cwd"] == str(TOOLS_DIR)
+
+
+def test_the_second_crash_waits_longer(children, capsys):
+    clock = FakeClock()
+    service = _supervised(clock)
+    children[0].rc = 1
+    _tick(service, clock)
+    clock.now = 5
+    _tick(service, clock)
+    capsys.readouterr()
+    children[1].rc = 2
+
+    _tick(service, clock)
+
+    assert "restart 2/5 in 10 s" in capsys.readouterr().err
+    assert service.restart_at == 15
+
+
+def test_a_spent_budget_stops_the_restarts_and_reports_an_error(children, capsys):
+    clock = FakeClock()
+    service = _supervised(clock, restart_max=2, restart_window_s=3600)
+    for expected_children in (2, 3):
+        children[-1].rc = 1
+        _tick(service, clock)
+        clock.now += 300
+        _tick(service, clock)
+        assert len(children) == expected_children
+    capsys.readouterr()
+
+    children[-1].rc = 1
+    _tick(service, clock)
+    clock.now += 100000
+    _tick(service, clock)
+
+    assert len(children) == 3  # no fourth start
+    assert service.gave_up
+    assert not service.restart_pending
+    assert "ollama stays down after 2 restarts in 60 min" in capsys.readouterr().err
+    assert not run_all.any_alive([service])
+
+
+def test_a_clean_exit_is_never_restarted(children, capsys):
+    clock = FakeClock()
+    service = _supervised(clock)
+    children[0].rc = 0
+
+    _tick(service, clock)
+    clock.now = 1000
+    _tick(service, clock)
+
+    assert len(children) == 1
+    assert not service.restart_pending
+    assert not service.gave_up
+    assert "exited early with rc=0" in capsys.readouterr().err
+
+
+def test_policy_no_never_restarts(children):
+    clock = FakeClock()
+    service = _supervised(clock, restart="no")
+    children[0].rc = 1
+
+    _tick(service, clock)
+    clock.now = 1000
+    _tick(service, clock)
+
+    assert len(children) == 1
+    assert not service.restart_pending
+
+
+def test_nothing_is_restarted_during_shutdown(children):
+    clock = FakeClock()
+    service = _supervised(clock)
+    children[0].rc = 1
+
+    _tick(service, clock, shutting_down=True)  # the child dies while run-all stops
+
+    assert not service.restart_pending
+    assert len(children) == 1
+
+
+def test_a_restart_that_was_already_scheduled_is_dropped_by_a_shutdown(children):
+    clock = FakeClock()
+    service = _supervised(clock)
+    children[0].rc = 1
+    _tick(service, clock)
+    assert service.restart_pending
+
+    clock.now = 60
+    _tick(service, clock, shutting_down=True)
+
+    assert len(children) == 1
+
+
+def test_all_services_exited_waits_for_a_scheduled_restart(children):
+    clock = FakeClock()
+    service = _supervised(clock)
+    children[0].rc = 1
+
+    _tick(service, clock)
+
+    assert run_all.any_alive([service])  # waiting for its restart is not "all gone"
+
+
+def test_a_restart_that_cannot_start_counts_against_the_budget(monkeypatch, children, capsys):
+    clock = FakeClock()
+    service = _supervised(clock, restart_max=2)
+    children[0].rc = 1
+    _tick(service, clock)
+    capsys.readouterr()
+
+    def failing_popen(cmd, **kwargs):
+        raise FileNotFoundError("ollama.exe")
+
+    monkeypatch.setattr(run_all.subprocess, "Popen", failing_popen)
+    clock.now = 5
+    _tick(service, clock)
+
+    err = capsys.readouterr().err
+    assert "failed to start" in err
+    assert "restart 2/2 in 10 s" in err
+    assert service.restart_pending
+
+
+def test_a_restarted_service_gets_its_own_pump_thread(children):
+    clock = FakeClock()
+    service = _supervised(clock)
+    first_reader = service.reader
+    children[0].rc = 1
+    _tick(service, clock)
+    clock.now = 5
+
+    _tick(service, clock)
+
+    assert service.reader is not first_reader
+
+
+def test_skip_if_listening_sees_a_listening_socket_and_a_closed_port():
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        port = server.getsockname()[1]
+        assert run_all.is_listening(f"127.0.0.1:{port}") is True
+    assert run_all.is_listening(f"127.0.0.1:{port}") is False  # closed again
+
+
+def test_run_skips_a_service_whose_port_already_listens(monkeypatch, capsys):
+    monkeypatch.setattr(run_all, "is_listening", lambda address: True)
+    resolved: list[str] = []
+    monkeypatch.setattr(run_all, "resolve_command", lambda name, spec: resolved.append(name))
+    spec = {"type": "command", "argv": ["x"], "skip_if_listening": "127.0.0.1:11434"}
+
+    rc = run_all.run([("ollama", spec)])
+
+    assert rc == 0
+    assert resolved == []
+    out = capsys.readouterr().out
+    assert "ollama skipped: 127.0.0.1:11434 is already listening" in out
+
+
+def test_list_shows_the_restart_column(capsys):
+    services = {
+        "a": {"type": "command", "argv": ["x"], "restart": "on-failure"},
+        "b": {"type": "command", "argv": ["y"], "skip_if_listening": "127.0.0.1:1"},
+    }
+
+    run_all.cmd_list(services)
+
+    lines = capsys.readouterr().out.splitlines()
+    assert "restart" in lines[0]
+    assert "on-failure" in lines[2]
+    assert " no " in lines[3]
+    assert "skip if listening: 127.0.0.1:1" in lines[3]
+
+
+def test_the_shipped_inventory_has_valid_supervisor_keys_and_the_intended_policy():
+    services = _shipped()
+
+    policies = {n: run_all.parse_restart_policy(n, s) for n, s in services.items()}
+
+    # Every long-running backend service restarts on failure; only the development
+    # web server (`ng serve`, disabled under --prod) does not.
+    for name, policy in policies.items():
+        if name == "web":
+            assert not policy.on_failure, name
+        else:
+            assert policy.on_failure, name
+
+
+# ---------------------------------------------------------------------------
+# Ollama as a supervised service
+# ---------------------------------------------------------------------------
+
+
+def _fake_ollama_install(tmp_path, monkeypatch, name="ollama.exe"):
+    """An 'installed' per-user Ollama under a fake %LOCALAPPDATA%."""
+    local = tmp_path / "local"
+    binary = local / "Programs" / "Ollama" / name
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(b"")
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    return binary
+
+
+def test_ollama_bin_env_wins_and_a_wrong_one_is_not_papered_over(monkeypatch, tmp_path):
+    binary = tmp_path / "ollama.exe"
+    binary.write_bytes(b"")
+    monkeypatch.setattr(run_all.shutil, "which", lambda name: "/usr/bin/ollama")
+
+    monkeypatch.setenv("POLDER_OLLAMA_BIN", str(binary))
+    assert run_all.resolve_ollama() == str(binary)
+
+    monkeypatch.setenv("POLDER_OLLAMA_BIN", str(tmp_path / "missing.exe"))
+    assert run_all.resolve_ollama() is None
+
+    monkeypatch.delenv("POLDER_OLLAMA_BIN")
+    assert run_all.resolve_ollama() == "/usr/bin/ollama"
+
+
+def test_ollama_falls_back_to_the_windows_per_user_install(monkeypatch, tmp_path):
+    binary = _fake_ollama_install(tmp_path, monkeypatch)
+    monkeypatch.delenv("POLDER_OLLAMA_BIN", raising=False)
+    monkeypatch.setattr(run_all.shutil, "which", lambda name: None)
+
+    monkeypatch.setattr(run_all, "IS_WINDOWS", True)
+    assert run_all.resolve_ollama() == str(binary)
+
+    monkeypatch.setattr(run_all, "IS_WINDOWS", False)
+    assert run_all.resolve_ollama() is None  # that location only counts on Windows
+
+
+def test_path_beats_the_windows_location(monkeypatch, tmp_path):
+    _fake_ollama_install(tmp_path, monkeypatch)
+    monkeypatch.delenv("POLDER_OLLAMA_BIN", raising=False)
+    monkeypatch.setattr(run_all, "IS_WINDOWS", True)
+    monkeypatch.setattr(run_all.shutil, "which", lambda name: "/on/path/ollama.exe")
+
+    assert run_all.resolve_ollama() == "/on/path/ollama.exe"
+
+
+def test_ollama_service_resolves_to_serve_on_loopback(monkeypatch):
+    monkeypatch.setattr(run_all, "resolve_ollama", lambda: "/usr/bin/ollama")
+    spec = _shipped()["ollama"]
+
+    resolved = run_all.resolve_command("ollama", spec)
+
+    assert resolved.cmd == ["/usr/bin/ollama", "serve"]
+    assert resolved.env == {"OLLAMA_HOST": "127.0.0.1:11434"}
+
+
+def test_a_missing_ollama_binary_is_a_configuration_problem(monkeypatch):
+    monkeypatch.setattr(run_all, "resolve_ollama", lambda: None)
+    monkeypatch.delenv("POLDER_OLLAMA_BIN", raising=False)
+
+    with pytest.raises(FileNotFoundError, match="ollama not found"):
+        run_all.resolve_command("ollama", {"type": "ollama"})
+
+
+def test_a_missing_ollama_binary_is_reported_as_a_prerequisite(monkeypatch):
+    monkeypatch.setattr(run_all, "resolve_ollama", lambda: None)
+    monkeypatch.setattr(run_all, "is_listening", lambda address: False)
+    monkeypatch.delenv("POLDER_OLLAMA_BIN", raising=False)
+    spec = {"type": "ollama", "skip_if_listening": "127.0.0.1:11434"}
+
+    missing = run_all._missing_prereqs([("ollama", spec)])
+
+    assert len(missing) == 1
+    assert "ollama not found" in missing[0]
+
+
+def test_ollama_binary_is_not_required_when_something_already_serves_the_port(monkeypatch):
+    monkeypatch.setattr(run_all, "resolve_ollama", lambda: None)
+    monkeypatch.setattr(run_all, "is_listening", lambda address: True)
+    spec = {"type": "ollama", "skip_if_listening": "127.0.0.1:11434"}
+
+    assert run_all._missing_prereqs([("ollama", spec)]) == []
+
+
+def test_a_wrong_ollama_bin_names_the_variable(monkeypatch, tmp_path):
+    monkeypatch.setenv("POLDER_OLLAMA_BIN", str(tmp_path / "nope.exe"))
+
+    assert "POLDER_OLLAMA_BIN=" in run_all._ollama_missing_hint()
+
+
+def test_the_shipped_ollama_service_is_loopback_only_and_supervised():
+    spec = _shipped()["ollama"]
+    policy = run_all.parse_restart_policy("ollama", spec)
+
+    assert spec["enabled"] is True
+    assert spec["type"] == "ollama"
+    assert spec["env"] == {"OLLAMA_HOST": "127.0.0.1:11434"}
+    assert policy.on_failure
+    assert policy.skip_if_listening == "127.0.0.1:11434"
+
+
+# ---------------------------------------------------------------------------
+# Inventory selection: --config, per-profile file, shared file
+# ---------------------------------------------------------------------------
+
+
+def test_a_per_profile_inventory_wins_when_it_exists(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(run_all, "REPO_ROOT", tmp_path)
+    (tmp_path / "tools").mkdir()
+    own = tmp_path / "tools" / "run-all.example-ingest.yaml"
+    own.write_text("services: {}\n", encoding="utf-8")
+
+    assert run_all._resolve_config_path("", "example-ingest") == own
+    assert run_all._resolve_config_path("", "example-serving") == run_all.DEFAULT_CONFIG
+    assert "no tools/run-all.example-serving.yaml" in capsys.readouterr().out
+    assert run_all._resolve_config_path("x.yaml", "example-ingest") == Path("x.yaml")
+    assert run_all._resolve_config_path("", "") == run_all.DEFAULT_CONFIG
+
+
+# ---------------------------------------------------------------------------
+# Daily log file: emit(), logging config, --log-dir, banner, crashes
+# ---------------------------------------------------------------------------
+
+_ISO = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}"
+
+
+@pytest.fixture(autouse=True)
+def _fresh_logging_state():
+    """Every test starts console-only, and leaves nothing behind."""
+
+    def reset():
+        run_all.set_log_sink(None)
+        run_all._early_lines = []
+        run_all._stop_reason = ""
+
+    reset()
+    yield
+    reset()
+
+
+def _read_log(directory: Path) -> list[str]:
+    [log] = sorted(directory.glob("run-all-*.log"))
+    return log.read_text(encoding="utf-8").splitlines()
+
+
+def _open_sink(tmp_path: Path, **kwargs) -> run_all.DailyFileSink:
+    sink = run_all.DailyFileSink(run_all.SinkConfig(directory=tmp_path / "logs", **kwargs))
+    run_all.set_log_sink(sink)
+    return sink
+
+
+def test_without_a_sink_warnings_and_errors_go_to_stderr(capsys):
+    run_all.info("hello")
+    run_all.warn("careful")
+    run_all.err("broken")
+    run_all.emit("[svc] line")
+
+    captured = capsys.readouterr()
+    assert captured.out == "[run-all] hello\n[svc] line\n"
+    assert captured.err == "[run-all] WARN: careful\n[run-all] ERROR: broken\n"
+
+
+def test_with_a_sink_everything_goes_to_stdout_and_the_file(tmp_path, capsys):
+    _open_sink(tmp_path)
+
+    run_all.info("hello")
+    run_all.warn("careful")
+    run_all.err("broken")
+    run_all.emit("[filesystem-agent] pump line")
+
+    captured = capsys.readouterr()
+    assert captured.err == ""  # the stderr redirect only catches real start-up crashes
+    assert captured.out.splitlines() == [
+        "[run-all] hello",
+        "[run-all] WARN: careful",
+        "[run-all] ERROR: broken",
+        "[filesystem-agent] pump line",
+    ]
+    lines = _read_log(tmp_path / "logs")
+    assert all(re.match(rf"{_ISO} ", ln) for ln in lines)
+    assert [ln.split(" ", 1)[1] for ln in lines] == captured.out.splitlines()
+
+
+def test_the_pump_writes_service_output_through_emit(tmp_path, capsys):
+    _open_sink(tmp_path)
+    child = FakeChild()
+    child.stdout = iter(["first\r\n", "\n", "second\n"])
+    resolved = run_all.ResolvedCommand(cmd=["x"], cwd=TOOLS_DIR, env={})
+    service = run_all.Service("ollama", resolved)
+
+    service._pump(child)
+
+    assert [ln.split(" ", 1)[1] for ln in _read_log(tmp_path / "logs")] == [
+        "[ollama] first",
+        "[ollama] second",
+    ]
+    assert capsys.readouterr().out.splitlines() == ["[ollama] first", "[ollama] second"]
+
+
+def test_a_paused_sink_hands_errors_back_to_stderr(tmp_path, capsys):
+    sink = _open_sink(tmp_path)
+    sink._failed_on = sink._now().date()  # as after an I/O error today
+
+    run_all.warn("careful")
+
+    captured = capsys.readouterr()
+    assert captured.err == "[run-all] WARN: careful\n"
+
+
+def test_console_timestamps_are_optional(tmp_path, capsys):
+    run_all.set_log_sink(None, console_timestamps=True)
+
+    run_all.info("hello")
+
+    assert re.fullmatch(rf"{_ISO} \[run-all\] hello", capsys.readouterr().out.strip())
+
+
+def test_lines_from_before_the_sink_are_replayed_after_the_banner(tmp_path, capsys):
+    run_all.info("profile: example-serving")
+    run_all.warn("early warning")
+    config = run_all.LoggingConfig(dir=str(tmp_path / "logs"))
+
+    sink = run_all.start_file_log("", config, "run-all started (pid=1)")
+
+    assert sink is not None
+    lines = [ln.split(" ", 1)[1] for ln in _read_log(tmp_path / "logs")]
+    assert lines[0].startswith("[run-all] run-all started (pid=1), log=")
+    assert lines[1:] == ["[run-all] profile: example-serving", "[run-all] WARN: early warning"]
+    run_all.info("later")  # collecting has stopped; no double entries
+    assert len(_read_log(tmp_path / "logs")) == 4
+
+
+# -- logging: block -----------------------------------------------------------
+
+
+def test_logging_defaults_match_the_contract():
+    assert run_all.parse_logging_config(None, "x") == run_all.LoggingConfig(
+        dir="",
+        file_prefix="run-all",
+        retention_days=10,
+        max_file_mb=200,
+        console_timestamps=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("block", "message"),
+    [
+        ({"retention_days": -1}, "retention_days"),
+        ({"retention_days": "10"}, "retention_days"),
+        ({"max_file_mb": 1.5}, "max_file_mb"),
+        ({"file_prefix": "../x"}, "file_prefix"),
+        ({"file_prefix": ""}, "file_prefix"),
+        ({"console_timestamps": "yes"}, "console_timestamps"),
+        ({"dir": 5}, "logging.dir"),
+        ({"retention": 10}, "unknown key"),
+        ("nope", "mapping"),
+    ],
+)
+def test_an_invalid_logging_block_is_a_hard_error(block, message):
+    with pytest.raises(ValueError, match=message):
+        run_all.parse_logging_config(block, "inventory.yaml")
+
+
+def test_the_inventory_in_use_wins_and_run_all_yaml_is_the_fallback(tmp_path):
+    own = tmp_path / "own.yaml"
+    own.write_text("logging:\n  retention_days: 3\nservices: {}\n", encoding="utf-8")
+    bare = tmp_path / "bare.yaml"
+    bare.write_text("services: {}\n", encoding="utf-8")
+    shared = tmp_path / "shared.yaml"
+    shared.write_text("logging:\n  retention_days: 7\n  file_prefix: shared\n", encoding="utf-8")
+
+    assert run_all.load_logging_config(own, shared).retention_days == 3
+    assert run_all.load_logging_config(own, shared).file_prefix == "run-all"  # no per-key merge
+    assert run_all.load_logging_config(bare, shared).retention_days == 7
+    assert run_all.load_logging_config(bare, tmp_path / "missing.yaml") == run_all.LoggingConfig()
+
+
+def test_the_shipped_logging_block_keeps_the_defaults():
+    config = run_all.load_logging_config(run_all.DEFAULT_CONFIG)
+
+    assert config == run_all.LoggingConfig(
+        dir="",
+        file_prefix="run-all",
+        retention_days=10,
+        max_file_mb=200,
+        console_timestamps=False,
+    )
+
+
+def test_log_dir_flag_wins_over_the_config_and_variables_are_expanded(monkeypatch, tmp_path):
+    monkeypatch.setenv("POLDER_TEST_LOGS", str(tmp_path))
+
+    assert run_all.resolve_log_dir("", "") == (None, None)
+    assert run_all.resolve_log_dir("", "${POLDER_TEST_LOGS}/cfg") == (tmp_path / "cfg", None)
+    assert run_all.resolve_log_dir("${POLDER_TEST_LOGS}/cli", "/ignored") == (
+        tmp_path / "cli",
+        None,
+    )
+    assert run_all.resolve_log_dir("  ", "") == (None, None)
+
+
+def test_an_unresolved_variable_means_no_file_log_and_a_warning(monkeypatch, tmp_path, capsys):
+    monkeypatch.delenv("POLDER_TEST_UNSET", raising=False)
+    config = run_all.LoggingConfig(dir="${POLDER_TEST_UNSET}/logs")
+
+    sink = run_all.start_file_log("", config, "run-all started")
+
+    assert sink is None
+    assert run_all._log_sink is None
+    assert "POLDER_TEST_UNSET" in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())
+
+
+def test_an_empty_variable_counts_as_unresolved(monkeypatch):
+    monkeypatch.setenv("POLDER_TEST_EMPTY", "")
+
+    assert run_all.expand_vars("${POLDER_TEST_EMPTY}/x") == (
+        "${POLDER_TEST_EMPTY}/x",
+        ["POLDER_TEST_EMPTY"],
+    )
+
+
+def test_a_log_dir_that_cannot_be_created_is_not_fatal(tmp_path, capsys):
+    blocker = tmp_path / "file"
+    blocker.write_text("x", encoding="utf-8")
+    config = run_all.LoggingConfig(dir=str(blocker / "logs"))
+
+    sink = run_all.start_file_log("", config, "run-all started")
+
+    assert sink is None
+    assert run_all._log_sink is None
+    err = capsys.readouterr().err
+    assert "file log disabled" in err
+
+
+# -- .env loading -----------------------------------------------------------------
+
+
+def test_the_env_file_never_overrides_the_shell_and_never_logs_values(
+    tmp_path, monkeypatch, capsys
+):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "# comment\nPOLDER_TEST_NEW='s3cret-value'\nPOLDER_TEST_SHELL=from-file\nbroken line\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("POLDER_TEST_NEW", raising=False)
+    monkeypatch.setenv("POLDER_TEST_SHELL", "from-shell")
+
+    added = run_all.load_env_file(env_file)
+
+    assert added == 1
+    assert run_all.os.environ["POLDER_TEST_NEW"] == "s3cret-value"
+    assert run_all.os.environ["POLDER_TEST_SHELL"] == "from-shell"
+    captured = capsys.readouterr()
+    assert "POLDER_TEST_NEW" in captured.out
+    assert "s3cret-value" not in captured.out
+    assert "malformed line" in captured.err
+
+
+# -- main() / entrypoint --------------------------------------------------------
+
+
+def _inventory_file(tmp_path: Path) -> Path:
+    config = tmp_path / "inventory.yaml"
+    config.write_text(
+        "services:\n  svc:\n    type: command\n    argv: [x]\n",
+        encoding="utf-8",
+    )
+    return config
+
+
+def test_main_with_log_dir_writes_the_banner_first(tmp_path, monkeypatch, capsys):
+    logs = tmp_path / "logs"
+    monkeypatch.setattr(run_all, "run", lambda *a, **k: 0)
+    monkeypatch.delenv("POLDER_PROFILE", raising=False)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run-all.py",
+            "--config",
+            str(_inventory_file(tmp_path)),
+            "--no-env-file",
+            "--prod",
+            "--log-dir",
+            str(logs),
+        ],
+    )
+
+    assert run_all.entrypoint() == 0
+
+    lines = [ln.split(" ", 1)[1] for ln in _read_log(logs)]
+    assert lines[0].startswith("[run-all] run-all started (pid=")
+    assert "profile=-" in lines[0]
+    assert "--prod=yes" in lines[0]
+    assert "inventory=inventory.yaml" in lines[0]
+    assert lines[-1] == "[run-all] run-all stopped (done, rc=0)"
+    assert capsys.readouterr().err == ""
+
+
+def test_main_without_log_dir_writes_no_file_and_no_banner(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(run_all, "run", lambda *a, **k: 0)
+    monkeypatch.delenv("POLDER_PROFILE", raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["run-all.py", "--config", str(_inventory_file(tmp_path)), "--no-env-file"],
+    )
+
+    assert run_all.entrypoint() == 0
+
+    assert not list(tmp_path.glob("**/run-all-*.log"))
+    assert "started" not in capsys.readouterr().out
+
+
+def test_list_never_creates_a_log_file(tmp_path, monkeypatch):
+    logs = tmp_path / "logs"
+    monkeypatch.delenv("POLDER_PROFILE", raising=False)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run-all.py",
+            "--config",
+            str(_inventory_file(tmp_path)),
+            "--no-env-file",
+            "--list",
+            "--log-dir",
+            str(logs),
+        ],
+    )
+
+    assert run_all.entrypoint() == 0
+
+    assert not logs.exists()
+
+
+def test_a_crash_in_main_leaves_a_traceback_and_a_stop_line_in_the_log(
+    tmp_path, monkeypatch, capsys
+):
+    logs = tmp_path / "logs"
+
+    def exploding_run(*args, **kwargs):
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr(run_all, "run", exploding_run)
+    monkeypatch.delenv("POLDER_PROFILE", raising=False)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run-all.py",
+            "--config",
+            str(_inventory_file(tmp_path)),
+            "--no-env-file",
+            "--log-dir",
+            str(logs),
+        ],
+    )
+
+    assert run_all.entrypoint() == 1
+
+    text = "\n".join(_read_log(logs))
+    assert "Traceback (most recent call last)" in text
+    assert "RuntimeError: kaboom" in text
+    assert "run-all stopped (crash (RuntimeError))" in text
+    assert capsys.readouterr().err == ""
+
+
+def test_a_crash_without_a_log_dir_stays_a_normal_python_traceback(tmp_path, monkeypatch):
+    def exploding_run(*args, **kwargs):
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr(run_all, "run", exploding_run)
+    monkeypatch.delenv("POLDER_PROFILE", raising=False)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["run-all.py", "--config", str(_inventory_file(tmp_path)), "--no-env-file"],
+    )
+
+    with pytest.raises(RuntimeError, match="kaboom"):
+        run_all.entrypoint()
+
+
+def test_the_excepthook_writes_uncaught_errors_to_the_log(tmp_path):
+    _open_sink(tmp_path)
+
+    try:
+        raise ValueError("late failure")
+    except ValueError as exc:
+        run_all._excepthook(type(exc), exc, exc.__traceback__)
+
+    assert "ValueError: late failure" in "\n".join(_read_log(tmp_path / "logs"))
+
+
+def test_a_ctrl_c_is_reported_as_the_reason_to_stop(tmp_path, monkeypatch):
+    logs = tmp_path / "logs"
+
+    def interrupted_run(*args, **kwargs):
+        run_all.note_stop_reason("Ctrl+C")
+        return 0
+
+    monkeypatch.setattr(run_all, "run", interrupted_run)
+    monkeypatch.delenv("POLDER_PROFILE", raising=False)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run-all.py",
+            "--config",
+            str(_inventory_file(tmp_path)),
+            "--no-env-file",
+            "--log-dir",
+            str(logs),
+        ],
+    )
+
+    run_all.entrypoint()
+
+    assert _read_log(logs)[-1].endswith("run-all stopped (Ctrl+C)")
+
+
+# -- Windows scheduled task wiring ------------------------------------------------
+
+
+def _installer() -> str:
+    return (WINDOWS_DEPLOY_DIR / "install-run-all-task.ps1").read_text(encoding="utf-8")
+
+
+def test_the_installer_hands_run_all_the_log_dir_and_keeps_stderr_for_boot_crashes():
+    script = _installer()
+
+    assert '--log-dir `"$LogDir`"' in script
+    assert '> NUL 2>> `"$BootLog`"' in script
+    assert "run-all-boot.log" in script
+    assert '>> `"$LogFile`" 2>&1' not in script
+
+
+def test_the_installer_offers_fast_startup_off_and_warns_about_the_ollama_shortcut():
+    script = _installer()
+
+    assert "[switch]$DisableFastStartup" in script
+    assert "powercfg.exe /h off" in script
+    assert "hibernate" in script
+    assert "Ollama.lnk" in script
+    assert "Write-Warning" in script
+    assert "Remove-Item" not in script  # the shortcut is never deleted by the script
+
+
+def test_the_installer_uses_neutral_names_and_paths():
+    script = _installer()
+
+    assert "[string]$TaskName  = 'Polder-RunAll'" in script
+    assert "'Polder\\logs'" in script  # %LOCALAPPDATA%\Polder\logs
+    assert ".venv\\Scripts\\python.exe" in script
+    assert "deploy\\windows\\stop-run-all.ps1" in script
+
+
+def test_the_stop_script_matches_the_installer():
+    script = (WINDOWS_DEPLOY_DIR / "stop-run-all.ps1").read_text(encoding="utf-8")
+
+    assert "[string]$StopTaskName = 'Polder-RunAll-Stop'" in script
+    assert "'Polder\\logs\\stop-run-all.log'" in script
+    assert "GenerateConsoleCtrlEvent(0, 0)" in script
+
+
+# ---------------------------------------------------------------------------
+# Machine profile: consistency warning, installer wiring
+# ---------------------------------------------------------------------------
+
+
+def _write_profile(directory: Path, profile_id: str, role: str = "serving") -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / f"{profile_id}.yaml").write_text(
+        f"profile:\n  id: {profile_id}\n  role: {role}\n", encoding="utf-8"
+    )
+
+
+def test_a_profile_flag_that_differs_from_the_machine_profile_warns():
+    message = run_all.profile_mismatch_warning("example-ingest", "example-serving")
+
+    assert message == (
+        "--profile example-ingest differs from the machine profile example-serving "
+        "(POLDER_PROFILE); --profile wins for this run"
+    )
+
+
+@pytest.mark.parametrize(
+    ("cli", "machine"),
+    [("a", "a"), ("", "a"), ("b", ""), ("", "")],
+)
+def test_no_profile_warning_when_they_agree_or_one_is_absent(cli, machine):
+    assert run_all.profile_mismatch_warning(cli, machine) is None
+
+
+def test_main_warns_about_a_profile_flag_that_differs_and_the_flag_still_wins(
+    tmp_path, monkeypatch, capsys
+):
+    profiles = tmp_path / "profiles"
+    _write_profile(profiles, "example-serving")
+    _write_profile(profiles, "example-ingest", role="ingest")
+    monkeypatch.setenv("POLDER_PROFILES_DIR", str(profiles))
+    monkeypatch.setenv("POLDER_PROFILE", "example-serving")
+    monkeypatch.setattr(run_all, "ACTIVE_PROFILE", None)  # main() sets it; restored afterwards
+    monkeypatch.setattr(run_all, "run", lambda *a, **k: 0)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run-all.py",
+            "--profile",
+            "example-ingest",
+            "--config",
+            str(_inventory_file(tmp_path)),
+            "--no-env-file",
+        ],
+    )
+
+    assert run_all.main() == 0
+
+    captured = capsys.readouterr()
+    assert "--profile example-ingest differs from the machine profile example-serving" in (
+        captured.err
+    )
+    assert "profile: example-ingest (role=ingest)" in captured.out
+    assert run_all.os.environ["POLDER_PROFILE"] == "example-ingest"
+
+
+def test_an_unknown_profile_stops_main(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("POLDER_PROFILES_DIR", str(tmp_path / "profiles"))
+    monkeypatch.delenv("POLDER_PROFILE", raising=False)
+    monkeypatch.setattr(run_all, "ACTIVE_PROFILE", None)
+    monkeypatch.setattr(sys, "argv", ["run-all.py", "--profile", "nope", "--no-env-file"])
+
+    assert run_all.main() == 1
+
+    assert "unknown profile 'nope'" in capsys.readouterr().err
+
+
+def test_the_installer_persists_the_machine_profile_and_guards_against_a_wrong_machine():
+    script = _installer()
+
+    assert "[switch]$ForceProfile" in script
+    assert "[switch]$SkipMachineProfile" in script
+    assert "SetEnvironmentVariable('POLDER_PROFILE', $Profile, 'Machine')" in script
+    # A different existing value stops the script unless -ForceProfile.
+    assert "$currentMachineProfile -ne $Profile -and -not $ForceProfile" in script
+    assert "throw" in script.split("-not $ForceProfile", 1)[1].split("}", 1)[0]
+
+
+def test_pnpm_services_run_silently_so_shutdown_is_not_reported_as_a_failure():
+    """pnpm reports the dev servers' SIGTERM exit (143) as ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL."""
+    resolved = run_all._resolve_pnpm("web", {"filter": "@polder-ai/web", "script": "dev"})
+    assert "--silent" in resolved.cmd  # also when pnpm resolves to `corepack pnpm`

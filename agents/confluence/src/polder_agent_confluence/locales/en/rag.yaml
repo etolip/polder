@@ -1,0 +1,43 @@
+# User-facing text of the answer path (rag/synthesize.py): the LLM prompt, its labels, and the
+# fixed answers returned instead of model output.
+# English is the reference catalog: every key used in code must exist here.
+# Values with {name} placeholders are str.format templates.
+rag:
+  synthesize:
+    system_prompt: >-
+      You are a knowledge assistant for the organization's internal documentation, based on its
+      Confluence pages.
+      Answer the question using only the Confluence sources below.
+      Cite every claim with [n], where n is the source number shown above the fragment.
+      If the sources give no answer or an insufficient one, say so explicitly; do not make
+      anything up.
+      If you are not sure which source supports a statement, do not cite it.
+      Answer in English, structured and concise.
+      Where relevant, mention the Confluence space and page title.
+    followup_context: >-
+      What follows is a follow-up question in an earlier conversation about the organization's
+      internal documentation.
+      Use the Confluence sources given earlier and the earlier conversation as context.
+      Cite sources with [n]. If the sources do not answer the follow-up question, say so
+      explicitly.
+    # Prompt labels, one line each per numbered source.
+    source_label: "Source [{idx}]:"
+    title_label: "  Title: {title}"
+    space_label: "  Space: {space}"
+    page_id_label: "  Page ID: {page_id}"
+    url_label: "  URL: {url}"
+    fragment_label: "  Fragment: {fragment}"
+    question_label: "Question: {question}"
+    answer_label: "Answer (cite sources with [n]):"
+    # Conversation turns in a follow-up prompt.
+    user_turn: "User: {text}"
+    assistant_turn: "Assistant: {text}"
+    conversation_header: "--- Conversation ---"
+    # Title of a source that has none; also returned in the sources payload.
+    untitled: "(untitled)"
+    # Fixed answers.
+    disabled: "Research mode is off in the configuration (research.enabled: false)."
+    no_sources: "No relevant Confluence sources found for this question."
+    generation_failed: "Error while generating the answer: {error}"
+    empty_answer: "The model returned an empty answer. Try asking the question more specifically."
+    followup_no_sources: "No sources available. Ask a new question first."

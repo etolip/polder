@@ -1,0 +1,68 @@
+# cpu-16gb: one machine, no GPU required, 16 GB of RAM. The quickstart profile.
+#
+# Role: serving. This machine answers questions: it runs the agents' HTTP APIs, the fusion and
+# rerank services, the API gateway, the shared embedding server (llama-server with bge-m3 on
+# 127.0.0.1:8010), and the inference server (llama-server on 127.0.0.1:8005). It also indexes
+# small and medium corpora itself: index rebuilds use the shared embedding server, so only the
+# GGUF embedding model is needed. For large corpora, index on a stronger ingest machine (see
+# strix-halo-128gb or apple-silicon-36gb) and copy the shards over.
+#
+# Hardware: any x86-64 or ARM64 machine with 6 or more cores and 16 GB of RAM on Linux, macOS, or
+# Windows. llama.cpp runs on the CPU; on Apple Silicon setup-llama installs the Metal build, which
+# also runs on the CPU. Verified end to end on macOS (Apple Silicon); Linux and Windows are not yet
+# verified.
+#
+# The base config.example.yaml files already describe this setup (shared embedding server,
+# inference server for /ask), so the overlay is deliberately small: only the values that would
+# not fit or would run badly here.
+
+profile:
+  id: cpu-16gb
+  role: serving
+  description: "Single machine, no GPU required: 6 or more cores, 16 GB RAM"
+  # Any platform and CPU vendor.
+  match: {}
+  expect:
+    # Total physical memory; a 16 GB machine reports a little less.
+    unified_memory_gb_min: 16
+
+  # Runtime blocks read by tools/ (not component overlays).
+  llama:
+    backend: cpu
+  ollama:
+    host: "http://127.0.0.1:11434"
+    # Set OLLAMA_NUM_PARALLEL on the Ollama service to at least
+    # filesystem.classifier.max_concurrent_classify below.
+    num_parallel_hint: 1
+  setup:
+    # Optional Python extras tools/setup.py adds for this profile:
+    # classifier = the Ollama client for the filesystem agent,
+    # model = torch and sentence-transformers for the rerank service.
+    extras: [classifier, model]
+
+components:
+  filesystem:
+    classifier:
+      # The base model (qwen3:14b, about 9 GB) does not fit next to the serving
+      # stack in 16 GB. The 4B model of the same family does; treat its
+      # classifications as provisional and re-classify on an ingest machine if
+      # quality matters.
+      model: "qwen3:4b"
+      # Parallel requests only compete for the same CPU cores here.
+      max_concurrent_classify: 1
+    embeddings:
+      # Index rebuilds use the shared embedding server too, so a single machine needs only the
+      # GGUF embedding model and queries and indexes are encoded by the same model.
+      service_for_rebuild: true
+
+  confluence:
+    embeddings:
+      service_for_rebuild: true
+
+  jira:
+    embeddings:
+      service_for_rebuild: true
+
+# No published measurements for this hardware class yet. See profiles/README.md
+# to contribute yours.
+measured: {}

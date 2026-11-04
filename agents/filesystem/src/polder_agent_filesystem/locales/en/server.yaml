@@ -1,0 +1,13 @@
+# User-facing strings of the agent's HTTP server (the HTML status page at GET /).
+# English is the reference catalog: every key used in code must exist here.
+# The values are plain text; the server HTML-escapes them before rendering.
+server:
+  status_page:
+    # Value of the page's <html lang="..."> attribute.
+    html_lang: "en"
+    summary: "Shards: {shards} — {total} files ({missing} missing, {errors} errors)"
+    # Shown in place of the shard list when no shard exists yet.
+    no_shards: "none"
+    column_domain: "Domain"
+    column_files: "Files"
+    endpoints: "Endpoints: {endpoints}"

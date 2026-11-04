@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="t">
+  <title id="t">Polder</title>
+  <defs>
+    <clipPath id="tile"><rect width="64" height="64" rx="14"/></clipPath>
+  </defs>
+  <g clip-path="url(#tile)">
+    <!-- Sky -->
+    <rect width="64" height="64" fill="#2E7D5B"/>
+    <!-- Land below the dike, with fields converging on the horizon -->
+    <rect y="34" width="64" height="30" fill="#215F45"/>
+    <path d="M34 34 L-26 64 H4 Z M34 34 L64 64 H94 Z" fill="#2A7352"/>
+    <!-- Gravel path -->
+    <path d="M33.4 34 H34.6 L46 64 H22 Z" fill="#F3E3B5"/>
+    <!-- Ditches -->
+    <path d="M34 34 L4 64 M34 34 L64 64" stroke="#BFE6F2" stroke-width="1.6"/>
+    <!-- Dike / horizon -->
+    <rect y="31.6" width="64" height="3.2" fill="#9AD3A9"/>
+  </g>
+  <!-- Low sun -->
+  <circle cx="50" cy="17" r="5" fill="#F3E3B5"/>
+  <!-- Holstein cow on the dike -->
+  <g transform="translate(0 2.8)">
+    <g fill="#FFFFFF">
+      <rect x="12.6" y="18.8" width="12.6" height="6.6" rx="2.6"/>
+      <rect x="24" y="17.2" width="5.4" height="5.2" rx="1.8"/>
+      <rect x="13.6" y="24.4" width="1.7" height="4.4" rx="0.8"/>
+      <rect x="16.2" y="24.4" width="1.7" height="4.4" rx="0.8"/>
+      <rect x="20.6" y="24.4" width="1.7" height="4.4" rx="0.8"/>
+      <rect x="23" y="24.4" width="1.7" height="4.4" rx="0.8"/>
+    </g>
+    <g stroke="#FFFFFF" stroke-width="1" stroke-linecap="round" fill="none">
+      <path d="M25.2 17.6 l-0.9 -1.7 M28.2 17.6 l0.9 -1.7"/>
+      <path d="M12.9 19.8 q-1.6 1.6 -1 4.4"/>
+    </g>
+    <g fill="#1E3D31">
+      <ellipse cx="16.8" cy="21.2" rx="2.3" ry="1.6"/>
+      <ellipse cx="21.6" cy="23" rx="1.7" ry="1.2"/>
+      <ellipse cx="26.2" cy="18.8" rx="1.1" ry="0.9"/>
+    </g>
+    <rect x="26.4" y="20.4" width="3" height="2" rx="0.9" fill="#F3C6C6"/>
+  </g>
+</svg>

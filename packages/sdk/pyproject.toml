@@ -1,6 +1,6 @@
 [project]
 name = "polder-sdk"
-version = "0.0.1"
+version = "0.1.0a1"
 description = "Shared library for Polder agents and services: config, profiles, inference clients, retrieval."
 readme = "README.md"
 license = "Apache-2.0"
@@ -17,7 +17,15 @@ classifiers = [
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
   "Typing :: Typed",
 ]
-dependencies = []
+dependencies = [
+  "httpx>=0.27",
+  "numpy>=1.26",
+  "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+# Image handling for media extraction (thumbnails, decompression-bomb guard).
+media = ["pillow>=10.4"]
 
 [project.urls]
 Homepage = "https://github.com/polder-ai/polder"

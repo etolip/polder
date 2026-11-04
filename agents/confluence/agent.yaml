@@ -1,0 +1,27 @@
+# Agent manifest (draft). The schema follows the agent contract draft in
+# docs/architecture/overview.md and may change before v0.1.
+id: confluence
+version: 0.1.0a1
+display_name: Confluence wiki
+description: >-
+  Indexes Confluence space exports (XML/ZIP backups, PDF spaces, and loose documents, with
+  page images and OCR) into one vector shard per space and answers search and ask requests
+  over HTTP.
+capabilities: [search, ask, ingest, media]
+shard_unit: space
+# Default of server.port in config.example.yaml (agents.confluence.endpoint in
+# polder.example.yaml); the server only binds to a loopback address.
+port: 8888
+# Served by server/app.py. There is no /healthz yet: /status reports whether the answer
+# queue is busy. The other endpoints are still unversioned (/search, /ask, /job/{job_id},
+# /media/{media_id}) until the v1 HTTP contract lands.
+health: /status
+entrypoints:
+  server: polder_agent_confluence.cli.run_server:main
+  ingest: polder_agent_confluence.cli.run_pipeline:main
+  rebuild_index: polder_agent_confluence.cli.rebuild_index:main
+# No JSON schema yet: the example is the reference configuration. Load order: --config,
+# POLDER_CONFLUENCE_CONFIG, agents/confluence/config.yaml, then this example.
+config_example: config.example.yaml
+config_env: POLDER_CONFLUENCE_CONFIG
+languages: [en, nl]

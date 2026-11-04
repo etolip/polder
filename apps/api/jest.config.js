@@ -1,0 +1,36 @@
+/**
+ * Jest config for the @polder-ai/api package.
+ *
+ * Uses ts-jest for TypeScript transformation and resolves the workspace
+ * `@polder-ai/shared-types` path mapping to its source. No real network
+ * calls are made — clients are mocked at the global fetch boundary.
+ */
+
+/** @type {import('jest').Config} */
+module.exports = {
+  preset: 'ts-jest',
+  testEnvironment: 'node',
+  rootDir: '.',
+  // Use testRegex (string regex on absolute paths) instead of testMatch
+  // (micromatch glob). testMatch with `**` skips dot-segments by default,
+  // which breaks when the workspace lives inside a `.claude/` worktree.
+  testRegex: '(^|/)(src|test)/.+\\.spec\\.ts$',
+  moduleFileExtensions: ['ts', 'js', 'json'],
+  moduleNameMapper: {
+    '^@polder-ai/shared-types$': '<rootDir>/../../packages/shared-types/src/index.ts',
+  },
+  transform: {
+    '^.+\\.ts$': [
+      'ts-jest',
+      {
+        tsconfig: '<rootDir>/tsconfig.spec.json',
+        // 151002: ts-jest notice for `module: nodenext` without
+        // isolatedModules. Outside ESM mode ts-jest compiles to CommonJS
+        // anyway, so the notice is noise; type errors are still reported.
+        diagnostics: { ignoreCodes: [151002] },
+      },
+    ],
+  },
+  testPathIgnorePatterns: ['/node_modules/', '/dist/'],
+  clearMocks: true,
+};

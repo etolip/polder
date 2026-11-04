@@ -1,0 +1,127 @@
+# Model inventory for tools/download-models.py and tools/setup-ollama.py.
+#
+# Polder ships no model weights. This file lists every model the committed
+# configs and system profiles reference, where it comes from, how it is
+# verified, and under which license it may be used.
+#
+# Fields
+#   name            stable identifier (download-models.py --only <name>)
+#   kind            gguf    one file fetched by download-models.py and pinned by
+#                           sha256; the inference and embedding servers verify
+#                           it before they start
+#                   hf      a Hugging Face repository snapshot loaded in-process
+#                           (sentence-transformers); fetched into the Hugging Face
+#                           cache at the pinned `revision`
+#                   ollama  a model tag pulled into a local Ollama daemon by
+#                           setup-ollama.py; Ollama verifies its own blob digests
+#   repo_id         Hugging Face repository, or the Ollama tag for kind ollama
+#   filename        file inside the repository (gguf only)
+#   revision        repository commit to download from (gguf, hf); null = main
+#   target_path     where the file lands, relative to the repository root (gguf)
+#   sha256          pinned SHA256 of the file (gguf), or null when the kind has
+#                   no single file to pin. A gguf entry with sha256: null is
+#                   refused unless --allow-unpinned is passed. Never guess one.
+#   size            file size in bytes, informational (gguf)
+#   license         SPDX identifier of the model license, or "other"
+#   license_warning set for non-commercial or otherwise restricted licenses.
+#                   download-models.py and setup-ollama.py refuse such a model
+#                   unless you pass --accept-license <license or name> after
+#                   reading the terms. "other" is never accepted as a token;
+#                   name the model instead.
+#   license_note    informational caveat that does not block the download
+#   profiles        system profiles that need the model; empty = every machine
+#
+# Rolling out a new GGUF
+#   1. Add the entry with the upstream repo, filename, and revision.
+#   2. Read the SHA256 from the repository's file listing (the LFS object id),
+#      not from a local download, and pin it before the first download.
+#   3. Run `uv run python tools/download-models.py download --only <name>`; a
+#      mismatch deletes the file and fails.
+#   4. Check the model card license and set `license` (and `license_warning`
+#      when it is not free for commercial use).
+#
+# Storage: GGUF files live in models/ at the repository root (gitignored). Keep
+# that directory read-only for the service account that runs the servers.
+
+models:
+  # --- Embeddings ---------------------------------------------------------------
+  # bge-m3 in F16 for the shared embedding server (llama-server on :8010) that
+  # the agents' embeddings.service_url points at. F16 keeps the vectors
+  # numerically close to the sentence-transformers model; verify parity before
+  # you mix vectors from both engines in one index.
+  - name: bge-m3-f16
+    kind: gguf
+    repo_id: CompendiumLabs/bge-m3-gguf
+    filename: bge-m3-f16.gguf
+    revision: "1864f47f9824dace6802faf1ff83c5558ba8207b"
+    target_path: models/bge-m3-f16.gguf
+    sha256: "08e9d9f201d26c70c605e6ebbd30c06e686adf948c10faf27e1b333a945fb4f3"
+    size: 1157671200
+    license: MIT
+    profiles: [cpu-16gb, strix-halo-128gb]
+
+  # The same model for in-process embedding: on Apple Silicon, where
+  # sentence-transformers runs on Metal (embeddings.service_url: ""), and as the
+  # fallback on machines whose shard rebuild normally uses the embedding server.
+  # Needs the local-models / local-embeddings extras.
+  - name: bge-m3
+    kind: hf
+    repo_id: BAAI/bge-m3
+    revision: "5617a9f61b028005a4858fdac845db406aefb181"
+    sha256: null
+    license: MIT
+    profiles: [apple-silicon-36gb, strix-halo-128gb]
+
+  # --- Answer synthesis (QA) ------------------------------------------------------
+  # Served by the strict and general inference tiers (llama-server on :8005 and
+  # :8006). The GGUF ships a thinking-mode chat template; the server units turn
+  # it off with --jinja --chat-template-kwargs '{"enable_thinking":false}'.
+  - name: qwen3.5-4b-q4_k_m
+    kind: gguf
+    repo_id: unsloth/Qwen3.5-4B-GGUF
+    filename: Qwen3.5-4B-Q4_K_M.gguf
+    revision: "e87f176479d0855a907a41277aca2f8ee7a09523"
+    target_path: models/Qwen3.5-4B-Q4_K_M.gguf
+    sha256: "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4"
+    size: 2740937888
+    license: Apache-2.0
+    profiles: [cpu-16gb]
+
+  # --- Rerank ---------------------------------------------------------------------
+  # Default cross-encoder of services/rerank (rerank.modelName in polder.yaml).
+  - name: mmarco-mminilmv2-l12-h384
+    kind: hf
+    repo_id: cross-encoder/mmarco-mMiniLMv2-L12-H384-v1
+    revision: "1427fd652930e4ba29e8149678df786c240d8825"
+    sha256: null
+    license: Apache-2.0
+    license_note: >-
+      The weights are Apache-2.0. The model was trained on mMARCO, a machine
+      translation of a public passage-ranking dataset that carries its own
+      terms; check them if training-data licensing matters for your use.
+    profiles: [cpu-16gb]
+
+  # --- Domain classifier (filesystem agent, through Ollama) -----------------------
+  # classifier.model in agents/filesystem/config.example.yaml.
+  - name: qwen3-14b
+    kind: ollama
+    repo_id: "qwen3:14b"
+    sha256: null
+    license: Apache-2.0
+    profiles: [strix-halo-128gb, apple-silicon-36gb]
+
+  # The smaller classifier the cpu-16gb profile selects: the 14B model does not
+  # fit next to the serving stack in 16 GB.
+  - name: qwen3-4b
+    kind: ollama
+    repo_id: "qwen3:4b"
+    sha256: null
+    license: Apache-2.0
+    profiles: [cpu-16gb]
+
+# Models you replaced and want tools/cleanup-models.py to remove. Only these
+# are ever deleted from the shared Hugging Face cache (hf: repo ids); for Ollama
+# tags (ollama:) it only prints `ollama rm` suggestions.
+superseded:
+  hf: []
+  ollama: []

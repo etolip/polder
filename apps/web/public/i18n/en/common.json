@@ -1,0 +1,20 @@
+{
+  "actions": {
+    "retry": "Try again",
+    "close": "Close",
+    "cancel": "Cancel",
+    "dismiss": "Dismiss",
+    "confirm": "Confirm"
+  },
+  "yes": "yes",
+  "no": "no",
+  "sources": {
+    "confluence": "Confluence",
+    "jira": "Jira",
+    "filesystem": "Files"
+  },
+  "features": {
+    "localChat": "asking questions",
+    "documents": "document analysis"
+  }
+}

@@ -1,0 +1,158 @@
+/**
+ * AskService — orchestrates the synchronous /api/ask flow.
+ *
+ *   1. resolve or create a thread (when threadId is set, ownership is enforced;
+ *      when absent, a new thread is auto-created from the question).
+ *   2. persist the user message immediately
+ *   3. fan out the question across the granted agents (parallel)
+ *   4. if no snippets came back, short-circuit with the `no_results`
+ *      fallback answer (answerCode set, so the web app can translate it)
+ *   5. otherwise call the fusion service to synthesize a cited answer,
+ *      passing threadSummary built from prior turns when applicable
+ *   6. persist the assistant message and bump thread counters
+ *   7. assemble AskResponse with full meta (latencies, request id, errors)
+ */
+
+import { Injectable } from '@nestjs/common';
+import type { AnswerCode, AskRequest, AskResponse, Snippet } from '@polder-ai/shared-types';
+
+import { GatewayService } from '../gateway/gateway.service';
+import { FusionService } from '../fusion/fusion.service';
+import { RerankService } from '../rerank/rerank.service';
+import { ThreadsService } from '../threads/threads.service';
+
+/** English fallback of the `no_results` answer; the web app shows its own text for the code. */
+export const NO_RESULTS_ANSWER = 'No information found in the sources.';
+export const NO_RESULTS_ANSWER_CODE: AnswerCode = 'no_results';
+
+export interface AskInvocationContext {
+  /** When omitted (e.g. legacy callers / tests), thread persistence is skipped. */
+  userId?: string;
+}
+
+@Injectable()
+export class AskService {
+  constructor(
+    private readonly gateway: GatewayService,
+    private readonly fusion: FusionService,
+    private readonly rerank: RerankService,
+    private readonly threads: ThreadsService,
+  ) {}
+
+  async ask(
+    req: AskRequest,
+    requestId: string,
+    ctx: AskInvocationContext = {},
+  ): Promise<AskResponse> {
+    const start = Date.now();
+
+    let threadId: string | undefined;
+    let threadSummary: string | undefined;
+    if (ctx.userId) {
+      if (req.threadId) {
+        await this.threads.getOwned(ctx.userId, req.threadId);
+        threadId = req.threadId;
+        threadSummary = await this.threads.buildThreadSummary(threadId);
+      } else {
+        const thread = await this.threads.create(
+          ctx.userId,
+          this.threads.deriveTitle(req.question),
+        );
+        threadId = thread.id;
+      }
+      await this.threads.persistMessage({
+        threadId,
+        role: 'user',
+        content: req.question,
+      });
+    }
+
+    const fan = await this.gateway.fanOut(req.question, {
+      sources: req.sources,
+      topK: req.topK,
+      requestId,
+    });
+
+    if (fan.snippets.length === 0) {
+      if (threadId) {
+        await this.threads.persistMessage({
+          threadId,
+          role: 'assistant',
+          content: NO_RESULTS_ANSWER,
+        });
+      }
+      return {
+        ...this.assemble(
+          NO_RESULTS_ANSWER,
+          [],
+          [],
+          fan.latencies,
+          fan.errors,
+          0,
+          requestId,
+          Date.now() - start,
+        ),
+        answerCode: NO_RESULTS_ANSWER_CODE,
+      };
+    }
+
+    // Re-rank the union of agent snippets so a single coherent model picks
+    // the top-K before fusion. On a disabled or unreachable reranker,
+    // RerankService returns the input order unchanged, so the chat flow never
+    // breaks because the rerank service is degraded.
+    const rerankOutcome = await this.rerank.rerank(req.question, fan.snippets, {
+      requestId,
+    });
+    const fusionInputSnippets = rerankOutcome.snippets;
+
+    const { response: fusionRes, fusionLatencyMs } = await this.fusion.synthesize(
+      req.question,
+      fusionInputSnippets,
+      requestId,
+      threadSummary,
+    );
+
+    if (threadId) {
+      await this.threads.persistMessage({
+        threadId,
+        role: 'assistant',
+        content: fusionRes.answer,
+        citations: fusionRes.citations,
+        snippets: fusionInputSnippets,
+      });
+    }
+
+    return this.assemble(
+      fusionRes.answer,
+      fusionRes.citations ?? [],
+      fusionInputSnippets,
+      fan.latencies,
+      fan.errors,
+      fusionLatencyMs,
+      requestId,
+      Date.now() - start,
+    );
+  }
+
+  private assemble(
+    answer: string,
+    citations: AskResponse['citations'],
+    snippets: Snippet[],
+    latencies: AskResponse['meta']['agentLatencies'],
+    errors: NonNullable<AskResponse['meta']['agentErrors']>,
+    fusionLatencyMs: number,
+    requestId: string,
+    durationMs: number,
+  ): AskResponse {
+    const meta: AskResponse['meta'] = {
+      requestId,
+      durationMs,
+      agentLatencies: latencies,
+      fusionLatencyMs,
+    };
+    if (errors && Object.keys(errors).length > 0) {
+      meta.agentErrors = errors;
+    }
+    return { answer, citations, snippets, meta };
+  }
+}

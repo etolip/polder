@@ -1,0 +1,242 @@
+# Polder platform configuration: example.
+#
+# Copy to polder.yaml (gitignored) in the project root, or point POLDER_CONFIG at your own file.
+# Each platform service reads only its own top-level sections; the API gateway also reads the
+# address keys of web, fusion, rerank, and documentTools. Every key is optional and, unless its
+# comment says otherwise, the values below are the defaults. Environment variables win over this
+# file: POLDER_<SERVICE>_<SNAKE_CASE_KEY>, for example POLDER_FUSION_PORT or
+# POLDER_RERANK_MAX_LENGTH; the API gateway adds one _<KEY> per nesting level, for example
+# POLDER_API_SERVICES_FUSION_TIMEOUT_MS. Secrets are never written here; reference them as
+# ${ENV_VAR} (or ${ENV_VAR:-default}).
+
+# --- Fusion: grounded answers with validated citations ------------------------------------
+fusion:
+  # Bind address. Loopback only (127.0.0.1, ::1, or localhost); anything else stops the service.
+  host: 127.0.0.1
+  # HTTP port of the fusion service.
+  port: 8001
+  # Language of the system prompt and fixed answers: a catalog in polder_fusion/locales (en, nl).
+  language: en
+  # OpenAI-compatible inference server; must be on a loopback host, any port.
+  inferenceUrl: http://127.0.0.1:8005
+  # Model name sent with each request; empty omits it (the server's loaded model answers).
+  inferenceModel: ""
+  # Read timeout in seconds: the longest silence allowed from the inference server.
+  inferenceTimeoutS: 120
+  # "chat" (/v1/chat/completions, uses the model's chat template) or "completion" (raw prompt).
+  inferenceMode: chat
+  # Maximum tokens generated per answer.
+  maxTokens: 1024
+  # Approximate token budget per snippet; longer snippet texts are truncated.
+  tokenBudgetPerSource: 2000
+  # Seconds to wait between inference-server probes at startup ([] probes once).
+  startupProbeDelaysS: [1, 2, 4, 8, 8, 8, 8]
+
+# --- Rerank: cross-encoder rescoring of hits from all agents ------------------------------
+rerank:
+  # Read by the API gateway, not by this service: false skips the rerank step entirely.
+  enabled: true
+  # Bind address. Must be a loopback address (127.0.0.1, ::1, localhost); anything else is rejected.
+  host: "127.0.0.1"
+  # Bind port.
+  port: 8004
+  # Cross-encoder from the Hugging Face hub (multilingual, Apache-2.0). Needs the "model" extra.
+  modelName: "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1"
+  # Pinned model revision (commit); keep it equal to tools/models.yaml so the offline cache resolves it.
+  modelRevision: "1427fd652930e4ba29e8149678df786c240d8825"
+  # Number of documents returned when a request carries no topK.
+  topKAfterRerank: 5
+  # Maximum tokens per (query, document) pair; lower it to cut latency on CPU.
+  maxLength: 512
+  # Torch intra-op threads for scoring; 0 = auto (1 on macOS, half the logical cores elsewhere).
+  torchNumThreads: 0
+
+# --- Document tools: on-demand extraction jobs on uploaded files --------------------------
+documentTools:
+  # Bind address. Must be a loopback address (127.0.0.1, ::1, localhost); anything else is rejected.
+  host: "127.0.0.1"
+  # Bind port.
+  port: 8007
+  # Largest accepted upload in megabytes; bigger files are rejected with HTTP 413.
+  maxFileSizeMb: 25
+  # Declared MIME types that may be uploaded (each also needs a magic-byte signature in the code).
+  allowedMimeTypes:
+    - "application/pdf"
+  # How long finished jobs stay pollable before the janitor removes them; 0 keeps them forever.
+  jobRetentionMinutes: 30
+  # How often the janitor wakes up, in seconds.
+  janitorIntervalSeconds: 30
+  # Directory for uploads while a job runs; empty = a private temporary directory per process.
+  uploadDir: ""
+  # Language of tool labels and descriptions: en or nl (locales/<language>/ in the package).
+  language: "en"
+
+# --- API gateway: bind address, TLS, and browser access -----------------------------------
+api:
+  # Bind address. Loopback serves plain HTTP; any other address needs tls below or startup fails.
+  host: 127.0.0.1
+  # HTTP(S) port of the gateway.
+  port: 3000
+  # Log level: trace, debug, info, warn, error, or fatal. POLDER_LOG_LEVEL wins.
+  logLevel: info
+  # Browser origins that may call the API with cookies: the web app's origin.
+  corsOrigins:
+    - http://127.0.0.1:4200
+  # Public https origin behind a reverse proxy, used for sign-in redirects when POLDER_MODE=prod.
+  # publicUrl: https://polder.example.test
+  # TLS certificate and key (PEM) for a non-loopback host; relative paths start at the project root.
+  # tls:
+  #   certPath: certs/server.crt
+  #   keyPath: certs/server.key
+  # Time limits for calls to the platform services; their addresses come from their own sections.
+  services:
+    fusion:
+      # One synchronous answer, in milliseconds.
+      timeoutMs: 120000
+      # One streamed answer including queueing and prompt prefill, in milliseconds.
+      streamTimeoutMs: 600000
+      # Longest silence between two streamed chunks, in milliseconds.
+      streamIdleTimeoutMs: 30000
+    rerank:
+      # One rerank call, in milliseconds; on a timeout the fan-out order is kept.
+      timeoutMs: 5000
+    documentTools:
+      # One request to the document-tools service, in milliseconds.
+      timeoutMs: 60000
+      # Interval between job-status polls, in milliseconds.
+      pollIntervalMs: 1000
+
+# --- Web app: the gateway reads its address for the sign-in redirects ---------------------
+web:
+  # Bind address of the web app.
+  host: 127.0.0.1
+  # Port of the web app; the browser returns here after sign-in.
+  port: 4200
+
+# --- API gateway: data-source agents (an unreachable agent is reported and skipped) -------
+agents:
+  # File-share agent (agents/filesystem).
+  filesystem:
+    # Base URL of the agent's HTTP API.
+    endpoint: http://127.0.0.1:7777
+    # Search timeout in milliseconds.
+    timeoutMs: 90000
+    # Hits requested per question (1 to 50).
+    topK: 5
+    # Drop hits scoring below this before rerank; leave out to keep every hit.
+    # scoreFloor: 0.2
+  # Wiki agent: same keys as filesystem.
+  confluence:
+    endpoint: http://127.0.0.1:8888
+    timeoutMs: 90000
+    topK: 5
+  # Issue-tracker agent: same keys as filesystem.
+  jira:
+    endpoint: http://127.0.0.1:9999
+    timeoutMs: 90000
+    topK: 5
+
+# --- API gateway: chat threads ------------------------------------------------------------
+threads:
+  # SQLite database for threads, roles, and the audit log; relative to the project root.
+  databasePath: data/threads.db
+  # Threads kept per user; the oldest beyond this are deleted.
+  lastN: 20
+  # Earlier question-and-answer turns sent along with a follow-up question.
+  followupContextTurns: 1
+  # Maximum length of the automatic thread title, in characters.
+  autoTitleMaxChars: 60
+  # Minimum rerank score for the thread summary to reach the prompt; 0 always includes it.
+  followupRelevanceThreshold: 0
+
+# --- API gateway: identity and sign-in ----------------------------------------------------
+identity:
+  # Cookie holding the anonymous user id.
+  cookieName: polder_uid
+  # Lifetime of that cookie in milliseconds (one year).
+  cookieMaxAgeMs: 31536000000
+  # Redirect plain-HTTP requests to HTTPS and mark the cookie Secure.
+  requireHttps: false
+  # Not a default (false): single-user mode without sign-in, refused on any non-loopback host.
+  allowAnonymousIdentity: true
+  # OIDC sign-in through Keycloak; when enabled, set allowAnonymousIdentity to false.
+  keycloak:
+    # Turn sign-in on.
+    enabled: false
+    # Issuer URL: the Keycloak base URL plus /realms/<realm> (or POLDER_IDENTITY_KEYCLOAK_ISSUER).
+    issuer: https://sso.example.test/realms/polder
+    # Confidential client registered for the gateway.
+    clientId: polder
+    # Its secret is read from this environment variable, never from this file.
+    clientSecretEnv: POLDER_KEYCLOAK_CLIENT_SECRET
+    # Group a user must be in to use Polder.
+    requiredGroup: Polder_Users
+    # Group whose members manage roles and permissions; leave out to disable admin features.
+    adminGroup: Polder_Admins
+    # Let the web app start the sign-in by itself when there is no session.
+    autoLogin: true
+    # Callback URL registered at the provider (the gateway derives it per request host).
+    redirectUri: http://127.0.0.1:3000/api/auth/callback
+    # Where the browser goes after signing in.
+    postLoginRedirect: http://127.0.0.1:4200/
+    # Name of the session cookie.
+    sessionCookieName: polder_session
+    # Session lifetime in milliseconds (eight hours).
+    sessionMaxAgeMs: 28800000
+    # Provider endpoints; default to Keycloak's paths under the issuer.
+    # jwksUri: https://sso.example.test/realms/polder/protocol/openid-connect/certs
+    # authorizationEndpoint: https://sso.example.test/realms/polder/protocol/openid-connect/auth
+    # tokenEndpoint: https://sso.example.test/realms/polder/protocol/openid-connect/token
+    # endSessionEndpoint: https://sso.example.test/realms/polder/protocol/openid-connect/logout
+  # With POLDER_MODE=prod (and sign-in on), these keys override keycloak; required in that mode.
+  # keycloakProd:
+  #   issuer: https://sso.example.test/realms/polder-prod
+  #   clientSecretEnv: POLDER_KEYCLOAK_PROD_CLIENT_SECRET
+  #   redirectUri: https://polder.example.test/api/auth/callback
+  #   postLoginRedirect: https://polder.example.test/
+
+# --- API gateway: rate limit per user (or per IP before identification) -------------------
+rateLimit:
+  # Window length in milliseconds.
+  ttl: 60000
+  # Requests allowed per window.
+  limit: 30
+
+# --- API gateway: logs --------------------------------------------------------------------
+observability:
+  # Log requests slower than this, in milliseconds; 0 turns it off.
+  slowRequestThresholdMs: 5000
+  logRotation:
+    # Write rotated log files instead of only logging to stdout.
+    enabled: false
+    # Log file; relative to the project root.
+    file: data/api.log
+    # Rotate when a file reaches this size.
+    maxSize: 20M
+    # Rotated files to keep.
+    maxFiles: 14
+    # Rotate at least this often.
+    interval: 1d
+
+# --- API gateway: database migrations -----------------------------------------------------
+persistence:
+  # Apply pending migrations at startup; false requires pnpm --filter @polder-ai/api migration:run.
+  autoMigrate: true
+
+# --- API gateway: images referenced by hits -----------------------------------------------
+media:
+  # Agents whose images the gateway proxies; each needs an agents entry.
+  allowedSources: [confluence, jira, filesystem]
+  # Timeout of one image fetch, in milliseconds.
+  timeoutMs: 15000
+
+# --- API gateway: roles and permissions (needs Keycloak sign-in) --------------------------
+access:
+  # Apply the role policy; false lets everyone in requiredGroup use everything.
+  enabled: false
+  # Who may sign in while enabled: requiredGroup, or requiredGroupOrRole (also custom-role groups).
+  admission: requiredGroupOrRole
+  # Prefixes a group name needs before it can be bound to a custom role (case-insensitive).
+  roleGroupPrefixes: [Polder_, Team_]
+  # Force everyone to sign in again after this moment (quoted ISO-8601 with offset); empty is off.
+  sessionsNotBefore: ""

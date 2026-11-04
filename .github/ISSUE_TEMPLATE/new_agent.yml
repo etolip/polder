@@ -16,6 +16,15 @@ body:
     validations:
       required: true
   - type: textarea
+    id: demand
+    attributes:
+      label: Who needs this, and for which questions?
+      description: |
+        Every agent adds evaluation and maintenance work, so we add one when real questions need it.
+        List 5–10 example questions users would ask that existing agents can't answer.
+    validations:
+      required: true
+  - type: textarea
     id: ingestion
     attributes:
       label: How is the data obtained?

@@ -1,0 +1,392 @@
+"""Per-domain incremental FAISS index builder: ``polder-filesystem-rebuild-index``.
+
+Invoked as a SUBPROCESS by the pipeline command, the scheduler, and the
+/api/rebuild-index endpoint, never in-process: embedding libraries are not
+fork-safe on macOS, so the environment prelude below must run before any of
+them is imported. Also works standalone:
+
+    polder-filesystem-rebuild-index                          # incremental, all dirty domains
+    polder-filesystem-rebuild-index --domain FINANCE         # only FINANCE
+    polder-filesystem-rebuild-index --domain FINANCE --force # wipe + rebuild the FINANCE shard
+    polder-filesystem-rebuild-index --force-full             # wipe + rebuild ALL shards
+    polder-filesystem-rebuild-index --migrate-metadata       # sidecars -> format 2, no embedding
+
+Shard rebuilds are reconstruct-based: vectors of unchanged documents are read
+back out of the previous shard, so only the chunks of changed or new documents
+are embedded. Every shard line reports the split as
+`N reused / M newly embedded`.
+"""
+
+# === macOS fork-safety prelude: MUST run before ANY other import ===
+import contextlib
+import multiprocessing
+import os
+import sys
+
+# sys.platform, not platform.system(): the latter routes through WMI on
+# Windows (Python 3.12+) and hangs indefinitely when Winmgmt is wedged.
+if sys.platform == "darwin":
+    os.environ["OBJC_DISABLE_INITIALIZE_FORK_SAFETY"] = "YES"
+    os.environ["no_proxy"] = "*"
+    with contextlib.suppress(RuntimeError):  # already set
+        multiprocessing.set_start_method("spawn")
+    # Fork-safety: single-threaded BLAS/torch on macOS only.
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+else:
+    # No fork-safety concern off macOS: OMP=1 here would throttle CPU
+    # embedding to a single core (several times slower on a many-core
+    # machine; scaling saturates around 16 threads). A dedicated
+    # POLDER_FILESYSTEM_EMBED_THREADS always wins; otherwise a pre-set
+    # OMP_NUM_THREADS from the environment is respected.
+    if _threads := os.environ.get("POLDER_FILESYSTEM_EMBED_THREADS"):
+        os.environ["OMP_NUM_THREADS"] = _threads
+        os.environ["MKL_NUM_THREADS"] = _threads
+    else:
+        _threads = str(min(os.cpu_count() or 4, 16))
+        os.environ.setdefault("OMP_NUM_THREADS", _threads)
+        os.environ.setdefault("MKL_NUM_THREADS", _threads)
+    # An inherited OMP_THREAD_LIMIT (e.g. "1", meant for tesseract children
+    # of the pipeline process) silently overrides OMP_NUM_THREADS: libiomp
+    # then warns 'Cannot form a team with N threads, using 1 instead' and
+    # embeds single-threaded. Align it with the effective thread count;
+    # POLDER_FILESYSTEM_EMBED_THREADS=1 is the supported way to throttle.
+    os.environ["OMP_THREAD_LIMIT"] = os.environ["OMP_NUM_THREADS"]
+
+os.environ["LOKY_MAX_CPU_COUNT"] = "1"
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
+import argparse
+import logging
+from datetime import UTC
+from pathlib import Path
+from typing import Any
+
+# Windows subprocess pipes default to cp1252: reconfigure so non-ASCII text and
+# glyphs in log lines survive the pipe back to the parent process.
+if os.name == "nt":
+    for _stream in (sys.stdout, sys.stderr):
+        _reconfigure = getattr(_stream, "reconfigure", None)
+        if _reconfigure is not None:
+            with contextlib.suppress(OSError):
+                _reconfigure(encoding="utf-8", errors="replace")
+
+logger = logging.getLogger("filesystem.rebuild_index")
+
+
+def _to_doc(row: dict[str, Any], settings: Any, db: Any) -> dict[str, Any]:
+    """Map a files row to the IndexManager document format.
+
+    ``_images_by_name`` is a BUILD-TIME field: add_documents uses it to resolve
+    the image markers inside each chunk and then drops it; underscore-prefixed
+    keys are never persisted into a shard.
+    """
+    from datetime import datetime
+
+    from polder_agent_filesystem.links import build_file_url, display_path
+
+    def _iso(ts: float | None) -> str:
+        if not ts:
+            return ""
+        return datetime.fromtimestamp(ts, tz=UTC).date().isoformat()
+
+    filename = row["relpath"].replace("/", "\\").rsplit("\\", 1)[-1]
+    images_by_name = {
+        m["file_name"]: {
+            "media_id": m["media_id"],
+            "file_name": m["file_name"],
+            "mime": m["mime"],
+            "caption": m["caption"] or "",
+            "width": m["width"],
+            "height": m["height"],
+        }
+        for m in db.get_media_for_file(row["abspath"])
+        if m["file_name"]
+    }
+    return {
+        "title": filename,
+        "text": row["full_text"],
+        "_images_by_name": images_by_name,
+        "metadata": {
+            "domain": row["domain"],
+            "root_key": row["root_key"],
+            "relpath": row["relpath"],
+            "abspath": row["abspath"],
+            "extension": row["extension"],
+            "mtime": row["mtime"],
+            "modified_at": _iso(row["mtime"]),
+            "created_at": _iso(row.get("file_created")),
+            "url": build_file_url(row["abspath"], settings.links),
+            "path": display_path(row["abspath"], settings.links),
+        },
+    }
+
+
+def _process_domain(db: Any, domain: str, settings: Any, force: bool) -> tuple[str, int, int, int]:
+    """Process one domain shard.
+
+    Returns (status_label, vectors_in_shard, reused_vectors, embedded_vectors).
+    The last two feed the `N reused / M newly embedded` reporting.
+    """
+    from polder_agent_filesystem.rag.index_manager import IndexManager
+    from polder_agent_filesystem.rag.versioning import EMBEDDING_VERSION
+    from polder_agent_filesystem.storage.database import compute_text_hash
+
+    max_images = settings.media.max_per_source
+
+    def _rebuild() -> tuple[str, int, int, int]:
+        all_files = db.get_files_with_text_for_domain(domain)
+        mgr = IndexManager(settings.embeddings, domain=domain, max_images_per_chunk=max_images)
+        if not all_files:
+            # Domain emptied out (all moved/deleted): remove the shard files.
+            mgr.rebuild_from([])
+            mgr.save()
+            db.finalize_domain_rebuild(domain)
+            logger.info("[%s] rebuild: domain empty -> shard cleared", domain)
+            return "rebuild", 0, 0, 0
+        mgr.rebuild_from([_to_doc(f, settings, db) for f in all_files])
+        mgr.save()
+        for f in all_files:
+            db.mark_embedded(f["id"], EMBEDDING_VERSION, compute_text_hash(f["full_text"]))
+        db.finalize_domain_rebuild(domain)
+        stats = mgr.last_rebuild_stats
+        logger.info(
+            "[%s] rebuild: %d files -> %d vectors (%s)",
+            domain,
+            len(all_files),
+            mgr.total_vectors,
+            stats.as_log_fragment(),
+        )
+        return "rebuild", mgr.total_vectors, stats.reused, stats.embedded
+
+    if force or db.domain_needs_full_rebuild(domain, EMBEDDING_VERSION):
+        return _rebuild()
+
+    candidates = db.get_files_to_embed_for_domain(domain, EMBEDDING_VERSION)
+    mgr = IndexManager(settings.embeddings, domain=domain, max_images_per_chunk=max_images)
+    if not candidates:
+        logger.info("[%s] up-to-date (%d vectors), skip", domain, mgr.total_vectors)
+        return "skip", mgr.total_vectors, 0, 0
+
+    # Pure append: all candidates are new (never embedded).
+    mgr.add_documents_incremental([_to_doc(f, settings, db) for f in candidates])
+    mgr.save()
+    for f in candidates:
+        db.mark_embedded(f["id"], EMBEDDING_VERSION, compute_text_hash(f["full_text"]))
+    stats = mgr.last_rebuild_stats
+    logger.info(
+        "[%s] incremental: +%d files -> %d vectors (%s)",
+        domain,
+        len(candidates),
+        mgr.total_vectors,
+        stats.as_log_fragment(),
+    )
+    return "incremental", mgr.total_vectors, stats.reused, stats.embedded
+
+
+def _known_domains_from_disk(settings: Any) -> list[str]:
+    """Discover shard domains from the metadata sidecars on disk.
+
+    Deliberately database-free: the sidecar migration touches nothing but the
+    JSON files, so it must not open (and thus dirty) the SQLite database.
+    """
+    index_dir = Path(settings.embeddings.index_dir)
+    prefix = settings.embeddings.index_prefix
+    offset = len(prefix) + len("_meta_")
+    return sorted(p.stem[offset:] for p in index_dir.glob(f"{prefix}_meta_*.json"))
+
+
+def _migrate_metadata(settings: Any, domains: list[str]) -> None:
+    """Stamp every metadata sidecar with doc_keys and the format version.
+
+    Embedding-free and index-free: only the JSON sidecars are rewritten.
+    """
+    from polder_agent_filesystem.rag.index_manager import IndexManager
+
+    changed = 0
+    for domain in domains:
+        mgr = IndexManager(settings.embeddings, domain=domain)
+        try:
+            did_change, message = mgr.migrate_metadata_format()
+        except Exception as e:  # one bad sidecar must not stop the rest
+            logger.error("[%s] metadata migration FAILED: %s", domain, e, exc_info=True)
+            continue
+        changed += int(did_change)
+        logger.info("[%s] metadata migration: %s", domain, message)
+    logger.info(
+        "[done] metadata migration finished: %d of %d sidecars updated", changed, len(domains)
+    )
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Rebuild the dirty (or the named) domain shards."""
+    parser = argparse.ArgumentParser(
+        description="Per-domain incremental FAISS index builder (filesystem agent)"
+    )
+    parser.add_argument(
+        "--config",
+        "-c",
+        default=None,
+        help="Configuration file (default: POLDER_FILESYSTEM_CONFIG, then config.yaml, "
+        "then config.example.yaml in the agent directory)",
+    )
+    parser.add_argument(
+        "--domain",
+        "-d",
+        action="append",
+        default=None,
+        help="Only process this domain (repeatable). Default: all dirty domains.",
+    )
+    parser.add_argument(
+        "--force", action="store_true", help="With --domain: wipe and rebuild the named shard(s)."
+    )
+    parser.add_argument(
+        "--force-full",
+        action="store_true",
+        help="Wipe and rebuild ALL domain shards (after EMBEDDING_VERSION bump).",
+    )
+    parser.add_argument(
+        "--migrate-metadata",
+        action="store_true",
+        help="Only upgrade the metadata sidecars to format 2 "
+        "(adds doc_key per record). Embedding-free: no "
+        "model is loaded and no .faiss file is touched.",
+    )
+    args = parser.parse_args(argv)
+
+    from polder_agent_filesystem.config import load_config
+    from polder_agent_filesystem.logging_config import setup_logging
+    from polder_agent_filesystem.rag.versioning import EMBEDDING_VERSION
+    from polder_agent_filesystem.storage.database import Database
+
+    settings = load_config(args.config)
+    setup_logging(settings.logging)
+
+    if args.migrate_metadata:
+        # Sidecar-only: no database, no embedding model, no .faiss write.
+        _migrate_metadata(settings, args.domain or _known_domains_from_disk(settings))
+        return
+
+    db = Database(settings.storage.database_path)
+    db.initialize()
+
+    if args.force_full:
+        stats = db.get_stats()
+        # Union with the dirty-shard planner: get_stats only counts
+        # status='active' rows, which would skip a domain whose files were
+        # all deleted, leaving its stale shard on disk to serve results.
+        domains = sorted(
+            {d["domain"] for d in stats["by_domain"] if d["domain"]}
+            | set(db.get_domains_needing_embedding(EMBEDDING_VERSION))
+        )
+        force_domains = set(domains)
+        if not domains:
+            logger.info("[done] Nothing to do: no indexed domains in the database.")
+            db.close()
+            return
+        logger.info("[plan] --force-full: rebuilding %d shards: %s", len(domains), domains)
+    elif args.domain:
+        domains = args.domain
+        force_domains = set(args.domain) if args.force else set()
+        logger.info(
+            "[plan] --domain %s: %s", domains, "force rebuild" if args.force else "incremental"
+        )
+    else:
+        domains = db.get_domains_needing_embedding(EMBEDDING_VERSION)
+        force_domains = set()
+        if not domains:
+            logger.info("[done] Nothing to do: all shards are up-to-date.")
+            db.close()
+            return
+        logger.info("[plan] %d dirty shards: %s", len(domains), domains)
+
+    # Preflight: resolve the embedding engine ONCE before touching any shard.
+    # get_corpus_embedder logs whether this rebuild runs on the local
+    # sentence-transformers model or on the shared embedding server, and
+    # the decision is sticky for the process, so every shard below inherits it.
+    # On a local cache-miss under HF_HUB_OFFLINE=1 every domain would otherwise
+    # fail with the same traceback wall; fail fast with one actionable message.
+    from polder_agent_filesystem.rag.embedder import get_corpus_embedder
+
+    try:
+        dim = get_corpus_embedder(settings.embeddings).dimension
+    except Exception as e:
+        logger.error("Embedding model preflight failed: %s", e, exc_info=True)
+        if isinstance(e, OSError):
+            # HF hub cache-miss / download failure (transformers raises OSError)
+            offline = os.environ.get("HF_HUB_OFFLINE", "")
+            print(
+                f"[fatal] Embedding model '{settings.embeddings.model}' cannot be "
+                f"loaded (HF_HUB_OFFLINE={offline!r}); no shard was touched.\n"
+                "First run on this machine? Fetch the model into the Hugging Face "
+                "cache once, explicitly, with network access:\n"
+                "    (POSIX)      HF_HUB_OFFLINE=0 polder-filesystem-rebuild-index\n"
+                "    (PowerShell) $env:HF_HUB_OFFLINE='0'; polder-filesystem-rebuild-index\n"
+                "or set embeddings.service_url to use a shared embedding server."
+            )
+        else:
+            # Not a cache miss: broken install, a bad embeddings.device in the
+            # configuration, out of memory, ...: point at the real cause.
+            first_line = (str(e).splitlines() or [type(e).__name__])[0]
+            print(
+                f"[fatal] Embedding model '{settings.embeddings.model}' failed "
+                f"to load: {first_line}\n"
+                "Not an offline cache-miss — see the traceback above for the "
+                "actual cause; no shard was touched."
+            )
+        db.close()
+        sys.exit(1)
+    logger.info("[preflight] embedding model ready (dim=%d)", dim)
+
+    # Route log lines through tqdm.write while progress bars are live, so the
+    # periodic ETA log lines don't garble the bar. Point it at the "filesystem"
+    # logger explicitly: setup_logging() attaches the console handler there,
+    # not to the root logger, so the default `loggers=[logging.root]` would
+    # miss it (and duplicate records via a second, unformatted handler).
+    from tqdm.contrib.logging import logging_redirect_tqdm
+
+    summary: list[tuple[str, str, int, int, int]] = []
+    with logging_redirect_tqdm(loggers=[logging.getLogger("filesystem")]):
+        for i, domain in enumerate(domains, start=1):
+            logger.info("[%d/%d] processing domain %s ...", i, len(domains), domain)
+            try:
+                label, vectors, reused, embedded = _process_domain(
+                    db, domain, settings, force=(domain in force_domains)
+                )
+                summary.append((domain, label, vectors, reused, embedded))
+            except Exception as e:
+                logger.error("[%s] FAILED: %s", domain, e, exc_info=True)
+                # Single-line label: multi-line exception texts break the
+                # summary table below; the full traceback is already in the
+                # log line above.
+                first_line = (str(e).splitlines() or [type(e).__name__])[0]
+                summary.append((domain, f"ERROR: {first_line[:70]}", 0, 0, 0))
+
+    logger.info("=== Summary ===")
+    total = total_reused = total_embedded = 0
+    for domain, label, vectors, reused, embedded in summary:
+        logger.info(
+            "  %-20s %-15s %8d vectors  %8d reused  %8d newly embedded",
+            domain,
+            label,
+            vectors,
+            reused,
+            embedded,
+        )
+        total += vectors
+        total_reused += reused
+        total_embedded += embedded
+    logger.info(
+        "  %-20s %-15s %8d vectors  %8d reused  %8d newly embedded",
+        "TOTAL",
+        "",
+        total,
+        total_reused,
+        total_embedded,
+    )
+    db.close()
+
+
+if __name__ == "__main__":
+    main()

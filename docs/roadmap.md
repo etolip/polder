@@ -9,15 +9,26 @@ This roadmap describes intent, not commitments. Discuss changes in
 documents, and chat with cited answers.
 
 - [x] Repository skeleton: license, governance, Gitflow, CI, security scanning, docs site
-- [ ] `polder-sdk`: config loader with strict keys, system profile overlays, device detection,
-      OpenAI-compatible inference and embedding clients, chunking, vector shard store
-- [ ] Agent contract v1: `agent.yaml` manifest, HTTP API (OpenAPI), shared contract test suite
-- [ ] Agents: file shares (PDF, Office, HTML, text with OCR), wiki exports, issue-tracker backups
-- [ ] Services: answer fusion with citation validation, cross-encoder reranking, document tools
-- [ ] Web UI and API gateway with generic OpenID Connect and a local single-user mode
-- [ ] System profiles v1: CPU-only, Apple Silicon, AMD unified memory, NVIDIA
-- [ ] Process supervisor for native installs and a `docker compose` quickstart
-- [ ] English UI with an i18n layer
+- [x] `polder-sdk` core modules: system profiles, device detection, inference and embedding
+      clients, VLM OCR, chunking, retrieval helpers, shard metadata and reuse, media store,
+      locale catalogs, platform config
+- [ ] Agent contract v1 and registry (agents are still listed in the gateway): `agent.yaml`
+      manifest, HTTP API (OpenAPI), shared contract test suite, and a `Document` type with
+      required metadata (timestamps, author, source URL, access list)
+- [ ] Document-level access control: hits are filtered by the caller's groups *before* ranking
+- [ ] Guardrail pipeline (rule-based, local): prompt-injection heuristics, PII redaction, graceful
+      fallback answers
+- [ ] Tracing with OpenTelemetry, off by default and exported only to a self-hosted collector
+- [ ] Evaluation sets per agent (synthetic corpus + questions) and an end-to-end citation check
+- [x] Agents: file shares (PDF, Office, HTML, text with OCR), wiki exports, issue-tracker backups
+- [x] Services: answer fusion with citation validation, cross-encoder reranking, document tools
+- [x] Web UI and API gateway with OIDC (Keycloak-compatible) and a local single-user mode
+- [ ] Generic OpenID Connect discovery and claim-to-role mapping
+- [x] System profiles: CPU-only, Apple Silicon, AMD unified memory
+- [ ] System profile for NVIDIA GPUs, and a published profile schema
+- [x] Process supervisor for native installs
+- [ ] `docker compose` quickstart
+- [x] English UI with an i18n layer (Dutch included)
 
 ## v0.2.0: monitoring and domain packs
 
@@ -26,11 +37,17 @@ documents, and chat with cited answers.
 - [ ] Domain packs: taxonomy, prompts, keywords, and sources as configuration, with a gold
       evaluation set per pack
 - [ ] Digest service: scheduled summaries and operational alerts over email, Slack, and Teams
-- [ ] Hybrid retrieval (BM25 plus dense with reciprocal rank fusion) and retrieval eval sets
+- [ ] Hybrid retrieval (BM25 plus dense with reciprocal rank fusion)
+- [ ] Structure-aware parsing: tables and heading paths preserved in chunks
+- [ ] Optional local embedding- or LLM-based guardrails
+- [ ] Answer feedback (opt-in) that flows back into the evaluation sets
+- [ ] Bounded concurrency with backpressure, request deadlines, and schema-constrained decoding
+      for every structured LLM output
 
 ## Later
 
 - More runtimes as plugins (vLLM, MLX, LM Studio)
-- Query routing across agents
+- Query routing across agents, and model routing per system profile (small model for routing and
+  classification, larger model for synthesis)
 - Signed releases and SBOMs for every image
 - Helm chart

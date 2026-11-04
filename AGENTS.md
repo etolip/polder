@@ -44,5 +44,5 @@ applies here too.
 ```bash
 uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run pytest
 pnpm -r lint && pnpm -r test && pnpm -r build
-python tools/check_public_hygiene.py
+python3 tools/check_public_hygiene.py
 ```
