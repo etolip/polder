@@ -3,17 +3,35 @@
 Shared Python library for Polder agents and services.
 
 > [!NOTE]
-> Pre-alpha. The SDK grows during v0.1. It will hold the configuration loader, system profile
-> overlays, device detection, OpenAI-compatible inference and embedding clients, chunking, and
-> vector shard storage.
+> Pre-alpha. Module APIs may still change before v0.1.0.
 
-## Available today
+## Install
 
-### Environment references
+```bash
+uv add polder-sdk            # core: config, profiles, clients, retrieval helpers
+uv add "polder-sdk[media]"   # adds Pillow for image extraction and thumbnails
+```
 
-Configuration files reference secrets and per-host values as `${NAME}` or `${NAME:-default}`.
-`resolve_env_refs` resolves them recursively and **fails loudly** on missing variables, so an unset
-secret can never end up as a literal placeholder string at runtime.
+## Modules
+
+| Module | Purpose |
+|---|---|
+| `polder_sdk.env` | Resolve `${NAME}` / `${NAME:-default}` references in config; missing variables fail loudly |
+| `polder_sdk.profile` | System profiles: sparse, strict overlays on a component's base config (`POLDER_PROFILE`) |
+| `polder_sdk.device` | Device, dtype, batch-size, and CPU-thread detection with platform-specific safety rules |
+| `polder_sdk.inference_client` | Sync and async client for OpenAI-compatible `/v1/chat/completions`, with streaming |
+| `polder_sdk.embedding_client` | Client for OpenAI-compatible `/v1/embeddings`, with token-window truncation |
+| `polder_sdk.vlm_ocr` | Vision-language OCR and image descriptions through a local VLM |
+| `polder_sdk.chunking` | Paragraph-aware chunking that splits long paragraphs instead of truncating them |
+| `polder_sdk.document_context` | Document context (labels, ancestors, categories) for retrieval |
+| `polder_sdk.retrieval_boost` | Query-time context boost (labels, ancestors) on top of dense scores |
+| `polder_sdk.language` | Lightweight language detection with stopword tables (en, nl, de, fr) |
+| `polder_sdk.metadata` | Versioned sidecar format for vector shard metadata |
+| `polder_sdk.shard_reuse` | Incremental shard rebuilds that reuse vectors of unchanged documents |
+| `polder_sdk.mediastore` | Content-addressed image store with thumbnails and an OCR cache |
+| `polder_sdk.imageguard` | Decompression-bomb guard for untrusted images |
+
+## Environment references
 
 ```python
 from polder_sdk.env import resolve_env_refs
@@ -22,3 +40,14 @@ config = resolve_env_refs({"smtp": {"password": "${SMTP_PASSWORD}", "port": "${S
 ```
 
 Write `$${` to produce a literal `${`.
+
+## System profiles
+
+A profile is a YAML overlay selected with `POLDER_PROFILE=<id>`. Profiles are read from
+`POLDER_PROFILES_DIR` if set, otherwise from `profiles/` under the project root. The project root
+is `POLDER_ROOT` if set, otherwise the nearest ancestor of the working directory that contains a
+`profiles/` directory.
+
+An overlay may only override keys that already exist in the base configuration. An unknown key
+is an error by default; set `POLDER_PROFILE_STRICT=0` to downgrade it to a warning. Lists are
+replaced as a whole, and every component logs the active profile and the keys it overrode.

@@ -10,7 +10,9 @@ dependencies = []
 dev = [
   "mkdocs-material>=9.5",
   "mypy>=1.13",
+  "pillow>=10.4",
   "pytest>=8.3",
+  "types-pyyaml>=6.0",
   "pytest-cov>=6.0",
   "ruff>=0.8",
 ]

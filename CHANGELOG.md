@@ -11,6 +11,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Repository skeleton: Apache-2.0 license, governance and contribution guides, Gitflow branch model.
 - `polder-sdk` Python package with strict `${VAR}` environment reference resolution.
+- `polder-sdk`: system profile overlays, device detection, OpenAI-compatible inference and
+  embedding clients, VLM OCR with a configurable description language, chunking, document
+  context, retrieval boosts, language detection, shard metadata and incremental shard reuse,
+  media store, and decompression-bomb guard.
 - `@polder-ai/shared-types` TypeScript package with the draft v1 search hit contract.
 - Public-hygiene check that blocks private IP addresses, non-example email addresses, and Windows
   drive paths from being committed.
