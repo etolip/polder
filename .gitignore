@@ -23,9 +23,12 @@ coverage/
 site/
 
 # Runtime data: never commit models, indices, databases, or exports
-models/
-data/
-exports/
+# Anchored on purpose: an unanchored `models/` also hid apps/web/src/app/models/.
+/models/
+/data/
+/exports/
+agents/*/data/
+agents/*/exports/
 *.gguf
 *.safetensors
 *.faiss
