@@ -149,7 +149,16 @@ An agent will consist of:
   storage, retrieval, and the server.
 - `agents/<id>/config.example.yaml`: a complete, runnable example configuration
 - `agents/<id>/tests/`: unit tests plus the shared contract test suite
+- `agents/<id>/eval/`: a small synthetic corpus and questions with their expected documents, used
+  to measure retrieval quality (recall@k, MRR) in CI
 - `docs/agents/<id>.md`: what it indexes, how to configure it, and known limitations
+
+Every `Document` must carry its metadata (timestamps, author, source URL) and, if the source has
+permissions, an access list. Retrieval filters on it before ranking.
+
+Every agent adds evaluation and maintenance work. We add one when real questions need it, so the
+proposal should show the questions it will answer that existing agents can't. New agents are
+disabled by default.
 
 ## Adding a system profile
 

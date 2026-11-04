@@ -54,8 +54,8 @@
 An agent is a directory under `agents/` with a manifest:
 
 ```yaml
-# agents/files/agent.yaml
-id: files
+# agents/filesystem/agent.yaml
+id: filesystem
 version: 0.1.0
 display_name: File shares
 capabilities: [search, ask, ingest, media]
@@ -63,8 +63,8 @@ shard_unit: domain
 port: 7777
 health: /healthz
 entrypoints:
-  server: polder_agent_files.server:main
-  ingest: polder_agent_files.pipeline:main
+  server: polder_agent_filesystem.server:main
+  ingest: polder_agent_filesystem.pipeline:main
 config_schema: config.schema.json
 ```
 
@@ -120,6 +120,32 @@ A system profile is a **sparse overlay** on the base configuration for one hardw
   prompt. Answers may only cite hits that were actually retrieved.
 - **External providers are opt-in.** Calls to hosted LLM APIs are disabled by default, isolated
   from local data paths, and audited when enabled.
+
+## Quality, safety, and observability (draft)
+
+These are design commitments for v0.1. The detailed designs will be recorded as ADRs.
+
+- **Access control travels with the data.** Every `Document` carries an access list. Agents filter
+  by the caller's groups before ranking, so a user never receives, or pays latency for, a hit they
+  may not see. Source-level role access in the gateway stays as a second layer.
+- **Metadata from day one.** Timestamps, author, source URL, access list, and the heading path are
+  part of the `Document` contract and are inherited by every chunk. Adding them later would mean
+  re-indexing every corpus.
+- **Guardrails are a pipeline, and they run locally.** Input guards (prompt-injection heuristics,
+  PII redaction) and output guards (citation validation, PII checks) are pluggable and configured
+  per deployment, so organization-specific compliance rules are configuration, not code. Every
+  block or "don't know" ends in a clear fallback answer.
+- **Observability is not telemetry.** Tracing uses OpenTelemetry, is off by default, and exports
+  only to a collector the operator runs. Spans cover each agent's retrieval, reranking, and fusion
+  (latency, token counts, hit ids). Prompt and chunk *content* is recorded only when explicitly
+  enabled, with redaction and a retention limit.
+- **Evaluate before optimizing.** Each agent ships a synthetic evaluation set (retrieval
+  recall@k and MRR), and an end-to-end set checks answer citations. CI runs them against a tiny
+  model, and maintainers run them nightly against real models. Latency work starts from measured
+  per-stage p50/p95, for example prompt-prefix caching and model routing per system profile.
+- **Every structured output is validated.** Structured LLM output is decoded against a JSON schema
+  and validated with Pydantic. Every call has a timeout and a request deadline, and each backend
+  has a concurrency cap that answers `429` with `Retry-After` instead of queueing without limit.
 
 ## Deployment
 
