@@ -1,0 +1,1610 @@
+"""Parser registry: extension -> text extractor, gated by config.
+
+Each parser produces plain ``full_text`` with section prefixes (page numbers,
+sheet names) that aid both retrieval and source attribution. Parser VERSIONS
+live in polder_agent_filesystem.pipeline.versioning (PARSER_VERSIONS); this
+module only holds the implementations. Adding a new file type = parser function
+here + registry entry + config toggle + version constant.
+
+Magic-byte sniffing guards against renamed files (a .pdf that is really a
+zip/docx is rejected rather than mis-parsed).
+
+PyMuPDF (``fitz``) is an OPTIONAL dependency: it is AGPL-licensed and only
+installed through the ``pdf-fallback-agpl`` extra. It is imported lazily, and
+every PDF path that uses it degrades to "skip, with one warning per process"
+when it is missing. pypdf still extracts the text layer; what is lost is the
+PyMuPDF text fallback, embedded-image harvesting for PDFs, the page-render
+fallback and OCR of scanned PDFs.
+
+Embedded images: pdf/docx/xlsx parsing ALWAYS harvests the raster images inside
+the document — not only in the zero-text OCR fallback. The bytes go to the
+shared content-addressed MediaStore and a readable marker
+
+    [afbeelding: pagina3-afbeelding1.png — first ~200 characters of OCR text]
+
+is inserted at the position where the image sits, so the embedding model embeds
+the OCR content in place. Parsing runs in ProcessPoolExecutor workers, which is
+why the workers write the bytes themselves (idempotent, safe cross-process) and
+only RETURN the row-shaped metadata; the orchestrator writes media/media_refs in
+the main process, where the single DB connection lives.
+
+The same reasoning applies to OCR text: a worker cannot read ``media.ocr_text``,
+so the OCR result is cached in the store next to the bytes and keyed on the OCR
+settings that produced it. A re-parse of unchanged bytes therefore costs zero
+Tesseract calls. Harvest and drop counts travel back the same way, in a
+MediaCounters the caller passes in.
+
+Selection is two-phase: every image that passes the harvest filters becomes a
+CANDIDATE, and only then does the cap pick the most useful ones — OCR-bearing
+first, then by area, spread over the pages. First-come-first-served threw away
+every image after the first N, which in a 200-page manual means everything past
+the title page and the table of contents. Candidates that lose the cap still
+reach the store (the digest is the store's own to compute, and their OCR text is
+cached for the next run); a separate prune pass removes the ones no document
+ends up referencing.
+"""
+
+import atexit
+import json
+import logging
+import os
+import shutil
+import subprocess
+import tempfile
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from polder_agent_filesystem.config import (
+    MediaConfig,
+    OcrConfig,
+    ParserExtensionConfig,
+    ParsersConfig,
+    RedactionConfig,
+)
+from polder_agent_filesystem.processor.ocr import (
+    get_ocr_engine,
+    hybrid_image_bytes_to_text,
+    ocr_params_fingerprint,
+)
+from polder_agent_filesystem.processor.redaction import redact_text
+from polder_agent_filesystem.storage.models import MediaCounters
+from polder_sdk.imageguard import probe_pixels
+from polder_sdk.mediastore import MediaStore, mime_for_extension
+
+logger = logging.getLogger("filesystem.parser")
+
+_RASTER_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".gif")
+
+# Lazily created per-process LibreOffice user profile — see _libreoffice_profile_uri().
+_LO_PROFILE_DIR: str | None = None
+
+# Set once the "PyMuPDF is not installed" warning has been logged in this process.
+_FITZ_MISSING_LOGGED = False
+
+# --- Embedded image harvesting (markers + filters) ---------------------------
+
+# Leading bytes -> extension. The declared extension (zip member suffix, or
+# PyMuPDF's reported ext) is only a hint: an OOXML package happily carries a
+# JPEG named .png, and indexing it under the wrong content type would make the
+# media endpoint serve an image no browser renders.
+_IMAGE_MAGIC: tuple[tuple[bytes, str], ...] = (
+    (b"\x89PNG\r\n\x1a\n", "png"),
+    (b"\xff\xd8\xff", "jpg"),
+    (b"GIF87a", "gif"),
+    (b"GIF89a", "gif"),
+)
+
+# First N characters of OCR text carried inside the marker.
+MARKER_EXCERPT_CHARS = 200
+
+# --- Page-render fallback ----------------------------------------------------
+
+# Longest side of a rendered page, in pixels. An A0 floor plan at 300 dpi is
+# ~140 megapixels; decoding that inside a parse worker (times
+# parsers.max_concurrent_parse) is a host memory event, not a harvest.
+PAGE_RENDER_MAX_PIXELS = 4000
+
+# Render resolution when OCR is disabled and there is no parsers.ocr.dpi to
+# follow. Matching _ocr_pdf's default keeps the two renders byte-identical.
+PAGE_RENDER_DEFAULT_DPI = 300
+
+# Minimum share of non-white pixels for a rendered page to count as content.
+# An EMPTY A4 renders to a ~16 KB PNG — comfortably above media.min_bytes — so
+# the byte filter alone would index every blank page in the corpus as a scan and
+# hang a white thumbnail under an answer. Measured on A4 at 300 dpi: a blank
+# page 0.0, a bare page number 0.00006, one line of text 0.0006, a five-line
+# paragraph 0.008, a full page of body text 0.13. The threshold sits between
+# "page number" and "one line", which is where a page stops being empty.
+PAGE_RENDER_MIN_INK = 0.0005
+
+# Cap on the page numbers spelled out in the fallback log line; the count in
+# front of them is the number that matters.
+_MAX_LOGGED_PAGES = 20
+
+
+def _import_fitz() -> Any:
+    """Import PyMuPDF lazily; None when the optional AGPL extra is not installed.
+
+    Logs one warning per process (parse workers are separate processes, so each
+    worker reports once) naming what is switched off, instead of letting every
+    PDF fail with an ImportError.
+    """
+    global _FITZ_MISSING_LOGGED
+    try:
+        import fitz  # PyMuPDF (AGPL, optional extra "pdf-fallback-agpl")
+    except ImportError:
+        if not _FITZ_MISSING_LOGGED:
+            _FITZ_MISSING_LOGGED = True
+            logger.warning(
+                "PyMuPDF is not installed: PDF image harvesting, the PyMuPDF text "
+                "fallback and OCR of scanned PDFs are disabled (pypdf text "
+                "extraction still works). Install the optional extra "
+                "'pdf-fallback-agpl' (AGPL-3.0) to enable them."
+            )
+        return None
+    return fitz
+
+
+class ParseError(RuntimeError):
+    """Raised when a file cannot be parsed into text."""
+
+
+class EmptyContentError(ParseError):
+    """Raised when parsing succeeded but yielded no text (e.g. a scanned PDF).
+
+    Distinct from ParseError so callers can log this expected outcome at a
+    lower level than a genuine parse failure (corrupt file, unsupported
+    encoding, LibreOffice crash, ...).
+    """
+
+
+class OversizedError(ParseError):
+    """Raised when a file exceeds this extension's own max_bytes_mb.
+
+    Distinct from ParseError: nothing failed and nothing is wrong with the
+    file — we chose not to read it. The orchestrator gives it status
+    'oversized' so 'what did we skip for size?' stays a query rather than a
+    log grep, and raising the cap later is an informed decision.
+    """
+
+
+def _sniff_pdf(path: Path) -> bool:
+    with open(path, "rb") as f:
+        return f.read(5) == b"%PDF-"
+
+
+def _read_text(path: Path, max_bytes: int) -> str:
+    """Read a text file, tolerating the encodings a file share actually holds.
+
+    UTF-8 with BOM first (Windows tooling loves it), then cp1252 (legacy Windows
+    Office/editor output), then UTF-8 with replacement so a single bad byte
+    never costs the whole document.
+    """
+    raw = path.read_bytes()[:max_bytes] if max_bytes else path.read_bytes()
+    for enc in ("utf-8-sig", "cp1252"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _check_byte_cap(path: Path, cfg: ParserExtensionConfig) -> None:
+    """Reject a file above this extension's own cap.
+
+    sources.max_file_size_mb already gates the scan; this is the per-extension
+    cap for formats whose in-memory representation dwarfs the file (an XML DOM
+    runs ~10x the byte size, times max_concurrent_parse workers — a host memory
+    event rather than one failed file).
+    """
+    if not cfg.max_bytes_mb:
+        return
+    size = path.stat().st_size
+    cap = cfg.max_bytes_mb * 1024 * 1024
+    if size > cap:
+        raise OversizedError(
+            f"oversized: {size / 1024 / 1024:.1f} MB > max_bytes_mb={cfg.max_bytes_mb}"
+        )
+
+
+def _sniff_json(path: Path) -> bool:
+    with open(path, "rb") as f:
+        head = f.read(512).lstrip(b"\xef\xbb\xbf").lstrip()
+    return head[:1] in (b"{", b"[")
+
+
+def _sniff_xml(path: Path) -> bool:
+    with open(path, "rb") as f:
+        head = f.read(512).lstrip(b"\xef\xbb\xbf").lstrip()
+    return head[:1] == b"<"
+
+
+def _is_credential_store(root_tag: str, attrib: dict) -> bool:
+    """True for a remote-connection-manager export (stored RDP/SSH credentials).
+
+    Recognises the XML shape such exports share: a ``Connections`` root carrying
+    encryption attributes. Second belt next to the sources.roots[].exclude
+    entry: this predicate is based on the documented schema rather than on every
+    real-world export, so it can miss a variant. The directory exclude is the
+    guarantee that does not depend on it.
+    """
+    if _local(root_tag) != "Connections":
+        return False
+    return any(
+        k.split("}")[-1] in ("ConfVersion", "EncryptionEngine", "BlockCipherMode", "Protected")
+        for k in attrib
+    )
+
+
+def _local(tag: str) -> str:
+    return tag.split("}")[-1] if "}" in tag else tag
+
+
+def _sniff_ooxml(path: Path, marker: str) -> bool:
+    """OOXML files are zips containing a characteristic member."""
+    if not zipfile.is_zipfile(path):
+        return False
+    try:
+        with zipfile.ZipFile(path) as zf:
+            return any(n.startswith(marker) for n in zf.namelist())
+    except (zipfile.BadZipFile, OSError):
+        return False
+
+
+@dataclass
+class ParsedDocument:
+    """One parsed file: its text plus the images harvested out of it."""
+
+    text: str
+    media: list[dict] = field(default_factory=list)
+    media_stats: MediaCounters = field(default_factory=MediaCounters)
+
+
+@dataclass
+class _HarvestedImage:
+    """One embedded image that passed the harvest filters and reached the store."""
+
+    media_id: str
+    ext: str
+    mime: str
+    byte_size: int
+    width: int | None
+    height: int | None
+    ocr_text: str
+    file_name: str
+    position: int
+    marker: str
+    member: str = ""  # zip member name (OOXML only); lets the OCR fallback
+    # reuse this image's OCR instead of running it twice
+
+    def to_meta(self) -> dict:
+        """Row-shaped, picklable metadata for the orchestrator (no marker)."""
+        return {
+            "media_id": self.media_id,
+            "ext": self.ext,
+            "mime": self.mime,
+            "byte_size": self.byte_size,
+            "width": self.width,
+            "height": self.height,
+            "ocr_text": self.ocr_text,
+            "file_name": self.file_name,
+            "position": self.position,
+        }
+
+
+@dataclass
+class _ImageCandidate:
+    """One image that passed the harvest filters, before the cap has spoken.
+
+    Carries no bytes on purpose: the store write happens the moment a candidate
+    is accepted, so a document holding hundreds of screenshots costs disk (which
+    tools/prune-media.py reclaims) instead of resident memory in every parse
+    worker at once.
+    """
+
+    media_id: str
+    ext: str
+    mime: str
+    byte_size: int
+    width: int
+    height: int
+    ocr_text: str
+    order: int  # position in document order; unique per document
+    page: int = 0  # 1-based PDF page; 0 for formats without pages
+    member: str = ""  # zip member name (OOXML)
+    rendered: bool = False  # a render of the page itself, not an XObject
+
+    @property
+    def area(self) -> int:
+        return self.width * self.height
+
+
+def _relevance_key(candidate: _ImageCandidate) -> tuple[int, int, int]:
+    """Ranking key for the cap: OCR text first, then area descending, then position.
+
+    The trailing ``order`` is what makes the whole selection deterministic. It
+    is unique within a document, so no two candidates ever tie and ``sorted``
+    never has to fall back on input order to break one. That matters beyond
+    tidiness: a re-parse that produced a different marker sequence for unchanged
+    bytes would read as a content change downstream and cost the index its
+    vector reuse — every chunk of the document would be re-embedded for nothing.
+    """
+    return (0 if candidate.ocr_text else 1, -candidate.area, candidate.order)
+
+
+def _select_images(
+    candidates: list[_ImageCandidate], cap: int, counters: MediaCounters, source: Path
+) -> list[_ImageCandidate]:
+    """Rank all candidates, then cap — returned in DOCUMENT order.
+
+    The old cap took the first ``cap`` images in document order, so a 200-page
+    manual kept its title page and lost every screenshot after page four. This
+    collects every candidate first and only then decides:
+
+    1. images WITH OCR text outrank images without — a screenshot carrying text
+       instructs the reader, a decorative rule does not;
+    2. then area, descending;
+    3. spread: at most ``ceil(cap / pages_with_images)`` per page, so one
+       image-heavy page cannot claim the entire budget. The quota is relaxed in
+       a second pass when it would otherwise leave slots unfilled — an unused
+       slot helps nobody.
+
+    Formats without pages (OOXML) put every candidate on page 0, which makes the
+    quota equal to the cap and the spread rule a no-op.
+
+    The winners are sorted back into document order before the caller names and
+    marks them: the reader follows the document, not the ranking.
+    """
+    if len(candidates) <= cap:
+        return sorted(candidates, key=lambda c: c.order)
+
+    logger.info("Media harvest cap reached (%d of %d candidates): %s", cap, len(candidates), source)
+    per_page = -(-cap // len({c.page for c in candidates}))  # ceil
+    ranked = sorted(candidates, key=_relevance_key)
+
+    selected: list[_ImageCandidate] = []
+    taken: dict[int, int] = {}
+    for candidate in ranked:
+        if len(selected) >= cap:
+            break
+        if taken.get(candidate.page, 0) >= per_page:
+            continue
+        selected.append(candidate)
+        taken[candidate.page] = taken.get(candidate.page, 0) + 1
+
+    if len(selected) < cap:
+        # The images cluster on a few pages and the quota left the cap
+        # unfilled; top it up from the same ranking, quota ignored.
+        chosen = {c.order for c in selected}
+        for candidate in ranked:
+            if len(selected) >= cap:
+                break
+            if candidate.order not in chosen:
+                selected.append(candidate)
+
+    counters.drop("max_per_doc", len(candidates) - len(selected))
+    return sorted(selected, key=lambda c: c.order)
+
+
+def _marker_safe(value: str) -> str:
+    """Strip characters that would break the image-marker regex."""
+    return value.replace("[", "(").replace("]", ")").replace("\n", " ")
+
+
+def _media_marker(file_name: str, ocr_text: str) -> str:
+    """Build the image marker; the ' — excerpt' half is omitted without OCR text.
+
+    The literal 'afbeelding' (Dutch for 'image') is the on-disk contract with
+    ``rag.index_manager._IMAGE_MARKER_RE``, which parses it back out of every
+    chunk. Change the two together or not at all.
+    """
+    name = _marker_safe(file_name).strip()
+    excerpt = _marker_safe(" ".join(ocr_text.split()))[:MARKER_EXCERPT_CHARS].strip()
+    return f"[afbeelding: {name} — {excerpt}]" if excerpt else f"[afbeelding: {name}]"
+
+
+def _sniff_image_ext(data: bytes, fallback: str = "") -> str:
+    """Extension from the leading bytes, falling back to the declared one."""
+    for magic, ext in _IMAGE_MAGIC:
+        if data.startswith(magic):
+            return ext
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    fallback = fallback.lower().lstrip(".")
+    return "jpg" if fallback in ("jpeg", "jpe") else fallback
+
+
+def _accept_image(
+    data: bytes, ext_hint: str, cfg: MediaConfig, counters: MediaCounters, source: str = ""
+) -> tuple[str, int, int] | None:
+    """Apply the harvest filters. Returns (ext, width, height) or None.
+
+    Every rejection is tallied per reason: without that, a filter set one
+    notch too strict silently empties the harvest and the only symptom is an
+    index that answers without pictures. ``source`` only labels the WARNING
+    line; the counters are the channel that reliably survives the
+    ProcessPoolExecutor boundary.
+    """
+    if len(data) < cfg.min_bytes:
+        counters.drop("min_bytes")
+        return None
+    if len(data) > cfg.max_bytes:
+        counters.drop("max_bytes")
+        return None
+    allowed = {e.lower().lstrip(".") for e in cfg.allowed_ext}
+    # jpg/jpeg name the same format; accepting one means accepting the other.
+    if allowed & {"jpg", "jpeg"}:
+        allowed |= {"jpg", "jpeg"}
+    ext = _sniff_image_ext(data, ext_hint)
+    if ext not in allowed:
+        counters.drop("allowed_ext")
+        return None
+    # max_pixels: too expensive to decode, whatever the byte size says.
+    # undecodable: not a filter verdict but a decode failure (truncated stream,
+    # exotic TIFF variant); its own bucket so it never reads as "too small".
+    probe = probe_pixels(data, max_pixels=cfg.max_pixels)
+    if not probe.accepted:
+        counters.drop(probe.reason)
+        logger.warning(
+            "Image refused | reason=%s | source=%s | bytes=%d | dims=%s",
+            probe.reason,
+            source or ext,
+            len(data),
+            probe.describe(),
+        )
+        return None
+    width, height = probe.width, probe.height
+    if width is None or height is None:  # unreachable: an accepted probe has both
+        counters.drop("undecodable")
+        return None
+    if width < cfg.min_dimensions or height < cfg.min_dimensions:
+        counters.drop("min_dimensions")
+        return None
+    return ext, width, height
+
+
+def _ocr_harvested_image(
+    engine,
+    store: MediaStore,
+    media_id: str,
+    data: bytes,
+    params: str,
+    counters: MediaCounters,
+    ocr_cfg: OcrConfig | None = None,
+    ext: str = "png",
+    max_pixels: int | None = None,
+) -> str:
+    """OCR one harvested image, reusing the store's cached text.
+
+    The parse workers deliberately have no database connection, so
+    ``media.ocr_text`` is out of reach; the sidecar next to the bytes in the
+    content-addressed store is. ``get_ocr`` returning None means "not cached,
+    or cached under different OCR settings" — only then does Tesseract run,
+    which is what keeps the next parser bump from re-OCR-ing the whole corpus.
+
+    ``ocr_cfg`` feeds the optional VLM second pass (hybrid OCR): when enabled
+    and the Tesseract text is too short, the vision model's text replaces it.
+    A FAILED second pass keeps the Tesseract text but skips the cache write,
+    for the same reason a failed OCR run is never cached: the poor result must
+    not be pinned under the vlm-enabled fingerprint forever.
+
+    Nothing is cached when the engine is unavailable: writing "" there would
+    mark the image permanently text-free, and installing Tesseract afterwards
+    would never fix it.
+    """
+    if engine is None:
+        return ""
+    cached = store.get_ocr(media_id, params=params)
+    if cached is not None:
+        counters.ocr_cache_hits += 1
+        return cached
+    text, cache_ok = hybrid_image_bytes_to_text(engine, ocr_cfg, data, ext, max_pixels=max_pixels)
+    counters.ocred += 1
+    if not cache_ok:
+        return text
+    try:
+        store.put_ocr(media_id, text, params=params)
+    except OSError as e:
+        # A failed cache write costs the cache, never the image.
+        logger.debug("Could not cache OCR text for %s: %s", media_id, e)
+    return text
+
+
+def _ocr_engine_or_none(ocr_cfg: OcrConfig | None):
+    """The process-wide OCR engine, or None when disabled/unavailable.
+
+    A missing Tesseract binary is not an error here: the image is still stored
+    and still marked, the marker simply carries the file name alone.
+    """
+    if ocr_cfg is None:
+        return None
+    engine = get_ocr_engine(ocr_cfg)
+    if engine is None or not engine.available():
+        return None
+    return engine
+
+
+def _harvest_zip_images(
+    path: Path,
+    member_prefix: str,
+    extension: str,
+    media_cfg: MediaConfig | None,
+    ocr_cfg: OcrConfig | None,
+    counters: MediaCounters | None = None,
+) -> tuple[list[_HarvestedImage], dict[str, str]]:
+    """Harvest the embedded images of an OOXML container (word/, xl/ media).
+
+    Returns the images the cap kept, plus the OCR text of EVERY candidate
+    keyed on its zip member. The zero-text fallback reuses that map: those
+    bytes already went through Tesseract during ranking, and running
+    them again would produce the identical string at twice the price.
+    """
+    cap = media_cfg.cap_for(extension) if media_cfg is not None else 0
+    if media_cfg is None or cap <= 0:
+        return [], {}
+    counters = counters if counters is not None else MediaCounters()
+    engine = _ocr_engine_or_none(ocr_cfg)
+    ocr_params = ocr_params_fingerprint(ocr_cfg) if ocr_cfg is not None else ""
+    store = MediaStore(Path(media_cfg.dir))
+    candidates: list[_ImageCandidate] = []
+    try:
+        with zipfile.ZipFile(path) as zf:
+            # Sorted member order is the document order this format offers, and
+            # it is stable across re-parses — the anchor the ranking falls back
+            # on when two images are equally relevant.
+            members = [
+                n
+                for n in sorted(zf.namelist())
+                if n.startswith(member_prefix) and not n.endswith("/")
+            ]
+            for name in members:
+                try:
+                    data = zf.read(name)
+                    accepted = _accept_image(
+                        data,
+                        name.rsplit(".", 1)[-1],
+                        media_cfg,
+                        counters,
+                        source=f"{path.name}!{name}",
+                    )
+                    if accepted is None:
+                        continue
+                    ext, width, height = accepted
+                    record = store.put(data, ext=ext, mime=mime_for_extension(ext))
+                    ocr_text = _ocr_harvested_image(
+                        engine,
+                        store,
+                        record.media_id,
+                        data,
+                        ocr_params,
+                        counters,
+                        ocr_cfg,
+                        ext,
+                        media_cfg.max_pixels,
+                    )
+                except Exception as e:
+                    # One unreadable member must not cost the other images.
+                    logger.debug("Skipping image %s in %s: %s", name, path, e)
+                    continue
+                candidates.append(
+                    _ImageCandidate(
+                        media_id=record.media_id,
+                        ext=record.ext,
+                        mime=record.mime,
+                        byte_size=record.byte_size,
+                        width=width,
+                        height=height,
+                        ocr_text=ocr_text,
+                        order=len(candidates),
+                        member=name,
+                    )
+                )
+    except Exception as e:
+        # Never fail a document over its decoration: log and index the text.
+        logger.warning("Image harvest failed for %s: %s", path, e)
+
+    pre_ocr = {c.member: c.ocr_text for c in candidates if c.ocr_text}
+    out: list[_HarvestedImage] = []
+    for position, c in enumerate(_select_images(candidates, cap, counters, path)):
+        file_name = c.member.rsplit("/", 1)[-1]
+        out.append(
+            _HarvestedImage(
+                media_id=c.media_id,
+                ext=c.ext,
+                mime=c.mime,
+                byte_size=c.byte_size,
+                width=c.width,
+                height=c.height,
+                ocr_text=c.ocr_text,
+                file_name=file_name,
+                position=position,
+                marker=_media_marker(file_name, c.ocr_text),
+                member=c.member,
+            )
+        )
+        counters.harvested += 1
+    return out, pre_ocr
+
+
+def _render_page_png(page, dpi: int) -> bytes:
+    """Render a whole PDF page to grayscale PNG bytes.
+
+    Same colorspace and dpi as the OCR fallback in :func:`_ocr_pdf`, so for an
+    ordinary page size the bytes are IDENTICAL to the ones that path produces:
+    one render, one Tesseract call and one cache entry serve both. Pages too
+    large for that (A0 floor plans) are scaled to PAGE_RENDER_MAX_PIXELS
+    instead — their OCR text then comes from the smaller render, which is the
+    trade that keeps a parse worker inside its memory budget.
+
+    Deterministic for a given file, page and dpi, so the digest of the result —
+    and with it the media id and the OCR cache key — is stable across runs.
+    """
+    import fitz  # PyMuPDF
+
+    longest = max(page.rect.width, page.rect.height) or 1.0
+    if longest * dpi / 72.0 <= PAGE_RENDER_MAX_PIXELS:
+        pix = page.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY, alpha=False)
+    else:
+        zoom = PAGE_RENDER_MAX_PIXELS / longest
+        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), colorspace=fitz.csGRAY, alpha=False)
+    return pix.tobytes("png")
+
+
+def _ink_coverage(data: bytes) -> float:
+    """Share of non-white pixels in a rendered page (0.0 when undecodable)."""
+    import io
+
+    from PIL import Image
+
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            histogram = im.convert("L").histogram()
+    except Exception:
+        return 0.0
+    total = sum(histogram)
+    return sum(histogram[:250]) / total if total else 0.0
+
+
+def _page_render_candidate(
+    page,
+    page_no: int,
+    order: int,
+    dpi: int,
+    media_cfg: MediaConfig,
+    store: MediaStore,
+    engine,
+    ocr_params: str,
+    counters: MediaCounters,
+    source: Path,
+    ocr_cfg: OcrConfig | None = None,
+) -> _ImageCandidate | None:
+    """Harvest the page itself as an image; None when it does not qualify.
+
+    Subject to the same filters as an embedded image, plus an ink check the
+    byte filter cannot stand in for (see PAGE_RENDER_MIN_INK): an empty page
+    renders well above ``min_bytes`` and would otherwise be indexed as a scan.
+    A page that is blank is not a harvest that failed, so it is not tallied as
+    a drop either.
+    """
+    try:
+        data = _render_page_png(page, dpi)
+        if _ink_coverage(data) < PAGE_RENDER_MIN_INK:
+            logger.debug("Page %d in %s renders blank; not harvested", page_no, source)
+            return None
+        accepted = _accept_image(
+            data, "png", media_cfg, counters, source=f"{source} p{page_no} (render)"
+        )
+        if accepted is None:
+            return None
+        ext, width, height = accepted
+        record = store.put(data, ext=ext, mime=mime_for_extension(ext))
+        ocr_text = _ocr_harvested_image(
+            engine,
+            store,
+            record.media_id,
+            data,
+            ocr_params,
+            counters,
+            ocr_cfg,
+            ext,
+            media_cfg.max_pixels,
+        )
+    except Exception as e:
+        # A page that will not render must not cost the rest of the document.
+        logger.debug("Page render fallback failed for page %d in %s: %s", page_no, source, e)
+        return None
+    return _ImageCandidate(
+        media_id=record.media_id,
+        ext=record.ext,
+        mime=record.mime,
+        byte_size=record.byte_size,
+        width=width,
+        height=height,
+        ocr_text=ocr_text,
+        order=order,
+        page=page_no,
+        rendered=True,
+    )
+
+
+def _harvest_pdf_images(
+    path: Path,
+    cfg: ParserExtensionConfig,
+    media_cfg: MediaConfig | None,
+    ocr_cfg: OcrConfig | None,
+    counters: MediaCounters | None = None,
+) -> tuple[dict[int, list[str]], list[_HarvestedImage], dict[int, str]]:
+    """Harvest embedded PDF images per page.
+
+    Returns (markers per 1-based page, harvested images, OCR text per page).
+    The last one lets the scanned-PDF OCR fallback reuse this pass instead of
+    rendering and OCR-ing the very same page image a second time.
+
+    An xref is harvested once per document: a header logo repeated on 200 pages
+    is one image, and letting it consume the cap 200 times would push out the
+    screenshots that carry the actual content.
+
+    Pages that yield NEITHER text NOR an image fall back to a render of the page
+    itself. Those are the CCITT/JBIG2-encoded scans that
+    ``page.get_images()`` does not surface: with no text layer and no
+    detectable image they would be invisible in the index. A
+    repeat of an xref already harvested elsewhere counts as "this page has an
+    image": rendering a page whose only content is the header logo adds nothing.
+    Rendering stops once ``cap`` pages have been harvested this way; page
+    renders of one document share a page size and therefore an area, so beyond
+    the cap the ranking could only fall back on document order anyway, and
+    rendering plus OCR-ing the rest would cost hours for candidates that cannot
+    win.
+
+    Every candidate is collected before the cap decides — see
+    :func:`_select_images` — so the harvest walks the whole document instead of
+    stopping at the first ``cap`` images.
+    """
+    cap = media_cfg.cap_for("pdf") if media_cfg is not None else 0
+    if media_cfg is None or cap <= 0:
+        return {}, [], {}
+    fitz = _import_fitz()
+    if fitz is None:
+        return {}, [], {}
+
+    counters = counters if counters is not None else MediaCounters()
+    engine = _ocr_engine_or_none(ocr_cfg)
+    ocr_params = ocr_params_fingerprint(ocr_cfg) if ocr_cfg is not None else ""
+    render_dpi = ocr_cfg.dpi if ocr_cfg is not None else PAGE_RENDER_DEFAULT_DPI
+    store = MediaStore(Path(media_cfg.dir))
+    candidates: list[_ImageCandidate] = []
+    seen_xrefs: set[int] = set()
+    rendered_pages: list[int] = []
+    try:
+        with fitz.open(str(path)) as doc:
+            for i, page in enumerate(doc):
+                if i >= cfg.max_pages:
+                    break
+                page_no = i + 1
+                page_has_image = False
+                for info in page.get_images(full=True):
+                    xref = int(info[0])
+                    if xref in seen_xrefs:
+                        page_has_image = True  # harvested on an earlier page
+                        continue
+                    seen_xrefs.add(xref)
+                    try:
+                        extracted = doc.extract_image(xref)
+                        if not extracted:
+                            continue
+                        data = extracted.get("image") or b""
+                        accepted = _accept_image(
+                            data,
+                            extracted.get("ext", ""),
+                            media_cfg,
+                            counters,
+                            source=f"{path.name} p{page_no}",
+                        )
+                        if accepted is None:
+                            continue
+                        ext, width, height = accepted
+                        record = store.put(data, ext=ext, mime=mime_for_extension(ext))
+                        ocr_text = _ocr_harvested_image(
+                            engine,
+                            store,
+                            record.media_id,
+                            data,
+                            ocr_params,
+                            counters,
+                            ocr_cfg,
+                            ext,
+                            media_cfg.max_pixels,
+                        )
+                    except Exception as e:
+                        # One undecodable XObject must not cost the whole page.
+                        logger.debug("Skipping image xref %d in %s: %s", xref, path, e)
+                        continue
+                    page_has_image = True
+                    candidates.append(
+                        _ImageCandidate(
+                            media_id=record.media_id,
+                            ext=record.ext,
+                            mime=record.mime,
+                            byte_size=record.byte_size,
+                            width=width,
+                            height=height,
+                            ocr_text=ocr_text,
+                            order=len(candidates),
+                            page=page_no,
+                        )
+                    )
+                if (
+                    media_cfg.page_render_fallback
+                    and not page_has_image
+                    and len(rendered_pages) < cap
+                    and not page.get_text().strip()
+                ):
+                    rendered = _page_render_candidate(
+                        page,
+                        page_no,
+                        len(candidates),
+                        render_dpi,
+                        media_cfg,
+                        store,
+                        engine,
+                        ocr_params,
+                        counters,
+                        path,
+                        ocr_cfg,
+                    )
+                    if rendered is not None:
+                        candidates.append(rendered)
+                        rendered_pages.append(page_no)
+    except Exception as e:
+        logger.warning("Image harvest failed for %s: %s", path, e)
+
+    if rendered_pages:
+        # The operator needs to see this category shrink: these files were the
+        # ones that produced neither text nor an image on the previous run.
+        logger.info(
+            "Page render fallback harvested %d page(s) without a text "
+            "layer or an extractable image in %s: pages %s",
+            len(rendered_pages),
+            path,
+            rendered_pages[:_MAX_LOGGED_PAGES],
+        )
+
+    markers: dict[int, list[str]] = {}
+    page_ocr: dict[int, list[str]] = {}
+    harvested: list[_HarvestedImage] = []
+    on_page: dict[int, int] = {}
+    for position, c in enumerate(_select_images(candidates, cap, counters, path)):
+        # PDFs carry no file names for embedded images; a stable, readable
+        # position-based name is what the marker and the thumbnail caption end
+        # up showing. Numbering follows the SELECTED images, so it
+        # stays contiguous per page.
+        index = on_page.get(c.page, 0) + 1
+        on_page[c.page] = index
+        file_name = (
+            f"pagina{c.page}-scan.{c.ext}"
+            if c.rendered
+            else f"pagina{c.page}-afbeelding{index}.{c.ext}"
+        )
+        marker = _media_marker(file_name, c.ocr_text)
+        harvested.append(
+            _HarvestedImage(
+                media_id=c.media_id,
+                ext=c.ext,
+                mime=c.mime,
+                byte_size=c.byte_size,
+                width=c.width,
+                height=c.height,
+                ocr_text=c.ocr_text,
+                file_name=file_name,
+                position=position,
+                marker=marker,
+            )
+        )
+        counters.harvested += 1
+        markers.setdefault(c.page, []).append(marker)
+        if c.ocr_text:
+            page_ocr.setdefault(c.page, []).append(c.ocr_text)
+    return (markers, harvested, {p: "\n".join(t) for p, t in page_ocr.items()})
+
+
+def _assemble_pdf_text(blocks: list[tuple[int, str]], markers_by_page: dict[int, list[str]]) -> str:
+    """Join per-page text blocks, appending each page's image markers to it.
+
+    A page whose only content is an image has no text block at all; it still
+    gets a ``[pagina N]`` header so the marker keeps its position in the
+    document instead of drifting to the end.
+    """
+    by_page: dict[int, list[str]] = {}
+    for page_no, block in blocks:
+        by_page.setdefault(page_no, []).append(block)
+    for page_no in markers_by_page:
+        by_page.setdefault(page_no, [f"[pagina {page_no}]"])
+
+    out: list[str] = []
+    for page_no in sorted(by_page):
+        chunk = "\n\n".join(by_page[page_no])
+        markers = markers_by_page.get(page_no)
+        if markers:
+            chunk = chunk + "\n" + "\n".join(markers)
+        out.append(chunk)
+    return "\n\n".join(out)
+
+
+def _parse_pdf_with_pymupdf(
+    path: Path,
+    cfg: ParserExtensionConfig,
+) -> tuple[list[tuple[int, str]], bool]:
+    """Fallback text extraction via PyMuPDF for pages pypdf can't decode.
+
+    pypdf returns "" for pages using fonts without a proper ToUnicode CMap
+    (common in PDFs from legacy/technical print drivers), even though the
+    page has real, non-scanned text. PyMuPDF handles a broader range of
+    font encodings. Returns (page blocks, looks_scanned) where looks_scanned
+    is only True when no page yielded text AND every empty page contains an
+    image XObject (i.e. genuinely image-only pages, not an encoding gap).
+    """
+    fitz = _import_fitz()
+    if fitz is None:
+        return [], False
+
+    try:
+        blocks: list[tuple[int, str]] = []
+        any_images = False
+        any_text = False
+        with fitz.open(str(path)) as doc:
+            for i, page in enumerate(doc):
+                if i >= cfg.max_pages:
+                    break
+                text = page.get_text().strip()
+                if text:
+                    any_text = True
+                    blocks.append((i + 1, f"[pagina {i + 1}]\n{text}"))
+                elif page.get_images(full=True):
+                    any_images = True
+        return blocks, (not any_text and any_images)
+    except Exception as e:
+        logger.debug("PyMuPDF fallback failed for %s: %s", path, e)
+        return [], False
+
+
+def _ocr_pdf(
+    path: Path,
+    cfg: ParserExtensionConfig,
+    ocr_cfg: OcrConfig,
+    pre_ocr_by_page: dict[int, str] | None = None,
+) -> list[tuple[int, str]]:
+    """Render PDF pages and OCR them (scans and vector-only PDFs alike).
+
+    Pages whose embedded image was already OCR'd during the media harvest are
+    reused from ``pre_ocr_by_page`` — for a scanned PDF that is literally the
+    same bitmap, and re-rendering it at 300 dpi would double the OCR bill of
+    the slowest step in the pipeline.
+    """
+    engine = get_ocr_engine(ocr_cfg)
+    if engine is None or not engine.available():
+        return []
+    fitz = _import_fitz()
+    if fitz is None:
+        return []
+
+    pre_ocr = pre_ocr_by_page or {}
+    blocks: list[tuple[int, str]] = []
+    try:
+        with fitz.open(str(path)) as doc:
+            for i, page in enumerate(doc):
+                if i >= min(cfg.max_pages, ocr_cfg.max_pages):
+                    break
+                page_no = i + 1
+                text = pre_ocr.get(page_no, "")
+                if not text:
+                    pix = page.get_pixmap(dpi=ocr_cfg.dpi, colorspace=fitz.csGRAY, alpha=False)
+                    # Hybrid pass; this path is uncached, so cache_ok is moot.
+                    text, _ = hybrid_image_bytes_to_text(engine, ocr_cfg, pix.tobytes("png"))
+                if text:
+                    blocks.append((page_no, f"[pagina {page_no} (OCR)]\n{text}"))
+    except Exception as e:
+        logger.warning("OCR failed for %s: %s", path, e)
+        return []
+    total = sum(len(b) for _, b in blocks) + max(0, 2 * (len(blocks) - 1))
+    return blocks if total >= ocr_cfg.min_chars else []
+
+
+def _ocr_zip_images(
+    path: Path,
+    member_prefix: str,
+    ocr_cfg: OcrConfig,
+    pre_ocr_by_member: dict[str, str] | None = None,
+    max_pixels: int | None = None,
+) -> str:
+    """OCR embedded raster images of an OOXML container (word/media, xl/media).
+
+    Images already OCR'd by the media harvest are reused via
+    ``pre_ocr_by_member`` (keyed on the zip member name) rather than sent
+    through Tesseract twice.
+
+    This is the one OCR path whose bytes never passed ``_accept_image``: they
+    come straight out of the zip, so ``max_pixels`` is the only thing standing
+    between a 100 MP page scan and a full decode inside a parse worker.
+    """
+    engine = get_ocr_engine(ocr_cfg)
+    if engine is None or not engine.available():
+        return ""
+    pre_ocr = pre_ocr_by_member or {}
+    parts: list[str] = []
+    try:
+        with zipfile.ZipFile(path) as zf:
+            names = [
+                n
+                for n in sorted(zf.namelist())
+                if n.startswith(member_prefix) and n.lower().endswith(_RASTER_EXTS)
+            ]
+            for i, name in enumerate(names):
+                if i >= ocr_cfg.max_images:
+                    logger.info("OCR image cap reached (%d): %s", ocr_cfg.max_images, path)
+                    break
+                text = pre_ocr.get(name)
+                if not text:
+                    # Hybrid pass; this path is uncached, so cache_ok is moot.
+                    text, _ = hybrid_image_bytes_to_text(
+                        engine,
+                        ocr_cfg,
+                        zf.read(name),
+                        name.rsplit(".", 1)[-1].lower(),
+                        max_pixels=max_pixels,
+                    )
+                if text:
+                    parts.append(f"[afbeelding {i + 1} (OCR)]\n{text}")
+    except (zipfile.BadZipFile, OSError) as e:
+        logger.warning("OCR failed for %s: %s", path, e)
+        return ""
+    text = "\n\n".join(parts)
+    return text if len(text) >= ocr_cfg.min_chars else ""
+
+
+def parse_pdf(
+    path: Path,
+    cfg: ParserExtensionConfig,
+    ocr_cfg: OcrConfig | None = None,
+    media_cfg: MediaConfig | None = None,
+    counters: MediaCounters | None = None,
+) -> tuple[str, list[dict]]:
+    from pypdf import PdfReader
+
+    if not _sniff_pdf(path):
+        raise ParseError("not a PDF (magic bytes mismatch)")
+
+    # Harvest first: its per-page OCR is reused by the scanned-PDF fallback
+    # below, and the markers are merged into the page blocks at the end.
+    markers_by_page, harvested, page_ocr = _harvest_pdf_images(
+        path, cfg, media_cfg, ocr_cfg, counters
+    )
+
+    reader = PdfReader(str(path))
+    blocks: list[tuple[int, str]] = []
+    unreadable_pages: list[int] = []
+    for i, page in enumerate(reader.pages):
+        if i >= cfg.max_pages:
+            logger.info("PDF page cap reached (%d): %s", cfg.max_pages, path)
+            break
+        try:
+            text = page.extract_text() or ""
+        except Exception as e:  # pypdf raises assorted per-page errors
+            unreadable_pages.append(i + 1)
+            logger.debug("PDF page %d unreadable in %s: %s", i + 1, path, e)
+            continue
+        text = text.strip()
+        if text:
+            blocks.append((i + 1, f"[pagina {i + 1}]\n{text}"))
+
+    if not blocks:
+        fallback_blocks, looks_scanned = _parse_pdf_with_pymupdf(path, cfg)
+        if fallback_blocks:
+            logger.info("Recovered text via PyMuPDF fallback (pypdf found none): %s", path)
+            blocks = fallback_blocks
+        else:
+            if not looks_scanned:
+                logger.info(
+                    "No text layer found and no images detected (scan or vector-only PDF): %s", path
+                )
+            if ocr_cfg is not None:
+                # No text layer at all — scanned or vector-only PDF. Render
+                # the pages and OCR them; this covers both cases.
+                blocks = _ocr_pdf(path, cfg, ocr_cfg, page_ocr)
+                if blocks:
+                    logger.info("Recovered text via OCR: %s", path)
+    if unreadable_pages:
+        # One summary line per file instead of one per bad page — malformed
+        # filters (e.g. corrupt Ascii85 streams) can affect dozens of pages
+        # in a single low-quality PDF. Only a WARNING when nothing was
+        # recovered: whole families of generated PDFs trip pypdf per page
+        # yet read fine via the fallback chain.
+        if blocks:
+            logger.info(
+                "PDF had %d unreadable page(s), text recovered via fallback in %s: pages %s",
+                len(unreadable_pages),
+                path,
+                unreadable_pages,
+            )
+        else:
+            logger.warning(
+                "PDF has %d unreadable page(s) in %s: pages %s",
+                len(unreadable_pages),
+                path,
+                unreadable_pages,
+            )
+    return (_assemble_pdf_text(blocks, markers_by_page), [h.to_meta() for h in harvested])
+
+
+def _docx_table_rows(table) -> list[str]:
+    """One pipe-joined line per table row, resilient to malformed tables.
+
+    python-docx raises ValueError("no tr above topmost tr in w:tbl") when a
+    table's first row carries a vertical-merge *continuation* — structurally
+    invalid, yet Word renders it and LibreOffice emits it when converting
+    legacy .doc files. Losing the whole document over one such table costs
+    every paragraph too, so fall back to that table's raw text runs: the
+    cell grid is gone but the words survive for retrieval.
+    """
+    rows: list[str] = []
+    try:
+        for row in table.rows:
+            cells = [c.text.strip() for c in row.cells]
+            if any(cells):
+                rows.append(" | ".join(cells))
+        return rows
+    except ValueError as e:
+        logger.debug("Unreadable table structure (%s); using raw text runs", e)
+
+    ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    runs = [el.text for el in table._tbl.iter(f"{ns}t") if el.text and el.text.strip()]
+    return [" ".join(runs)] if runs else []
+
+
+def _append_media_markers(text: str, harvested: list[_HarvestedImage]) -> str:
+    """Append one trailing block per harvested image.
+
+    OOXML gives no reliable way to place an image between two paragraphs of the
+    extracted text without rebuilding the whole document body from the XML, so
+    the markers trail the text — one block each, so every image gets its own
+    chunk and its OCR excerpt is retrievable on its own terms.
+    """
+    if not harvested:
+        return text
+    block = "\n\n".join(h.marker for h in harvested)
+    return f"{text}\n\n{block}" if text else block
+
+
+def parse_docx(
+    path: Path,
+    cfg: ParserExtensionConfig,
+    ocr_cfg: OcrConfig | None = None,
+    media_cfg: MediaConfig | None = None,
+    counters: MediaCounters | None = None,
+) -> tuple[str, list[dict]]:
+    import docx
+
+    if not _sniff_ooxml(path, "word/"):
+        raise ParseError("not a DOCX (missing word/ zip member)")
+    harvested, pre_ocr = _harvest_zip_images(
+        path, "word/media/", "docx", media_cfg, ocr_cfg, counters
+    )
+    document = docx.Document(str(path))
+    parts: list[str] = []
+    for para in document.paragraphs:
+        text = para.text.strip()
+        if text:
+            parts.append(text)
+    for table in document.tables:
+        rows = _docx_table_rows(table)
+        if rows:
+            parts.append("\n".join(rows))
+    text = "\n\n".join(parts)
+    if not text and ocr_cfg is not None:
+        # Screenshot-only documents: all content lives in word/media images.
+        text = _ocr_zip_images(
+            path,
+            "word/media/",
+            ocr_cfg,
+            pre_ocr,
+            max_pixels=media_cfg.max_pixels if media_cfg else None,
+        )
+        if text:
+            logger.info("Recovered text via OCR of embedded images: %s", path)
+    return _append_media_markers(text, harvested), [h.to_meta() for h in harvested]
+
+
+def _read_xlsx_text(path: Path, cfg: ParserExtensionConfig, data_only: bool) -> str:
+    from openpyxl import load_workbook
+
+    wb = load_workbook(str(path), read_only=True, data_only=data_only)
+    parts: list[str] = []
+    try:
+        for ws in wb.worksheets:
+            rows: list[str] = []
+            for r_idx, row in enumerate(ws.iter_rows(values_only=True)):
+                if r_idx >= cfg.max_rows_per_sheet:
+                    logger.info(
+                        "Sheet row cap reached (%d) in %s [%s]",
+                        cfg.max_rows_per_sheet,
+                        path,
+                        ws.title,
+                    )
+                    break
+                cells = [str(c).strip() for c in row if c is not None and str(c).strip()]
+                if cells:
+                    rows.append(" | ".join(cells))
+            if rows:
+                parts.append(f"[sheet: {ws.title}]\n" + "\n".join(rows))
+    finally:
+        wb.close()
+    return "\n\n".join(parts)
+
+
+def _read_xlsx_drawings_text(path: Path) -> str:
+    """Extract text from Excel drawing shapes (text boxes).
+
+    openpyxl only reads cell values; documents built entirely out of text
+    boxes (common for mapping/diagram sheets) come back empty. Drawing text
+    lives in xl/drawings/drawing*.xml as DrawingML <a:t> runs.
+    """
+    import xml.etree.ElementTree as ET
+
+    ns = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+    parts: list[str] = []
+    try:
+        with zipfile.ZipFile(path) as zf:
+            for name in sorted(zf.namelist()):
+                if not (name.startswith("xl/drawings/") and name.endswith(".xml")):
+                    continue
+                try:
+                    root = ET.fromstring(zf.read(name))
+                except ET.ParseError:
+                    continue
+                runs = [el.text for el in root.iter(f"{ns}t") if el.text and el.text.strip()]
+                if runs:
+                    parts.append(" ".join(runs))
+    except (zipfile.BadZipFile, OSError):
+        return ""
+    return "\n".join(parts)
+
+
+def parse_xlsx(
+    path: Path,
+    cfg: ParserExtensionConfig,
+    ocr_cfg: OcrConfig | None = None,
+    media_cfg: MediaConfig | None = None,
+    counters: MediaCounters | None = None,
+) -> tuple[str, list[dict]]:
+    if not _sniff_ooxml(path, "xl/"):
+        raise ParseError("not a XLSX (missing xl/ zip member)")
+
+    harvested, pre_ocr = _harvest_zip_images(
+        path, "xl/media/", "xlsx", media_cfg, ocr_cfg, counters
+    )
+    text = _read_xlsx_text(path, cfg, data_only=True)
+    if not text:
+        # data_only=True reads cached formula results. A workbook whose
+        # formulas were never recalculated/saved by Excel (e.g. generated
+        # programmatically) has no cached values and every formula cell
+        # reads back as None, even when the sheet has real content. Retry
+        # reading the raw formulas/literals as a fallback.
+        text = _read_xlsx_text(path, cfg, data_only=False)
+        if text:
+            logger.info(
+                "Recovered text via data_only=False fallback (no cached formula values): %s", path
+            )
+    if not text:
+        # Workbooks whose content is entirely in text-box shapes have no
+        # cell values at all; pull the DrawingML text runs instead.
+        text = _read_xlsx_drawings_text(path)
+        if text:
+            logger.info("Recovered text via drawings/text-box fallback: %s", path)
+    if not text and ocr_cfg is not None:
+        # Screenshot-only workbooks: all content lives in xl/media images.
+        text = _ocr_zip_images(
+            path,
+            "xl/media/",
+            ocr_cfg,
+            pre_ocr,
+            max_pixels=media_cfg.max_pixels if media_cfg else None,
+        )
+        if text:
+            logger.info("Recovered text via OCR of embedded images: %s", path)
+    return _append_media_markers(text, harvested), [h.to_meta() for h in harvested]
+
+
+def _libreoffice_profile_uri() -> str:
+    """Return a file:// URI for this process's private LibreOffice profile.
+
+    LibreOffice serializes on its user profile directory: a second soffice
+    process started while another holds the default profile exits 1 and
+    writes NOTHING to stderr. Parse workers are separate processes
+    (ProcessPoolExecutor, parsers.max_concurrent_parse), so every worker
+    needs its own profile or roughly half the conversions fail at random.
+
+    The profile is created once per process and reused for that process's
+    whole lifetime: building a fresh one costs ~2.4s per conversion versus
+    ~0.9s when reused. Conversions within a worker are sequential, so a
+    single profile per process is collision-free.
+    """
+    global _LO_PROFILE_DIR
+    if _LO_PROFILE_DIR is None:
+        _LO_PROFILE_DIR = tempfile.mkdtemp(prefix=f"fsagent-lo-profile-{os.getpid()}-")
+        # Best-effort: pool workers exiting cleanly run atexit; a killed
+        # worker leaves the dir for the OS temp sweeper.
+        atexit.register(shutil.rmtree, _LO_PROFILE_DIR, ignore_errors=True)
+    return "file:///" + _LO_PROFILE_DIR.replace("\\", "/")
+
+
+def parse_json(
+    path: Path, cfg: ParserExtensionConfig, redaction: RedactionConfig | None = None
+) -> str:
+    """JSON -> structure-aware flattened text (node-red / openapi / generic)."""
+    from polder_agent_filesystem.processor import structured
+
+    _check_byte_cap(path, cfg)
+    if not _sniff_json(path):
+        raise ParseError("not JSON (magic bytes mismatch)")
+
+    text = _read_text(path, cfg.max_bytes_mb * 1024 * 1024)
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as e:
+        # JSONL / NDJSON: one object per line. Common for exports and logs.
+        rows = []
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError:
+                rows = []
+                break
+        if not rows:
+            raise ParseError(f"invalid JSON: {e}") from e
+        logger.info("Recovered text via JSONL fallback: %s", path)
+        data = rows
+
+    shape = structured.detect_shape(data)
+    logger.info("Detected shape=%s for %s", shape, path)
+    return structured.emit(data, cfg, title=path.stem, redaction=redaction)
+
+
+def parse_xml(
+    path: Path, cfg: ParserExtensionConfig, redaction: RedactionConfig | None = None
+) -> str:
+    """XML/XSL/XSLT -> structure-aware flattened text.
+
+    Uses defusedxml: stdlib ElementTree does not expand external entities, but
+    it IS vulnerable to entity-expansion blowups (billion laughs), and a
+    MemoryError in a parse worker takes the process down rather than the file.
+    """
+    from defusedxml.common import DefusedXmlException
+    from defusedxml.ElementTree import fromstring
+
+    from polder_agent_filesystem.processor import structured
+
+    _check_byte_cap(path, cfg)
+    if not _sniff_xml(path):
+        raise ParseError("not XML (magic bytes mismatch)")
+
+    # Bytes, not str: ElementTree raises ValueError on a str carrying an
+    # encoding declaration, which most of these files have.
+    raw = path.read_bytes()
+    try:
+        root = fromstring(raw)
+    except DefusedXmlException as e:
+        raise ParseError(f"unsafe XML rejected: {type(e).__name__}") from e
+    except Exception as e:
+        raise ParseError(f"invalid XML: {type(e).__name__}: {e}") from e
+
+    if _is_credential_store(root.tag, root.attrib):
+        # Deliberate refusal, not a failure: report it as empty so it never
+        # hides among genuine parse errors. The directory exclude in
+        # config.yaml is the primary guard; this is defence in depth.
+        logger.warning("Refusing credential-store XML (remote connection manager export): %s", path)
+        return ""
+
+    data = structured.element_to_node(root, cfg)
+    if isinstance(data, dict):
+        data = {_local(root.tag): data}
+    return structured.emit(data, cfg, title=path.stem, redaction=redaction)
+
+
+def parse_html(path: Path, cfg: ParserExtensionConfig) -> str:
+    """HTML -> visible text, headings kept as section markers."""
+    from bs4 import BeautifulSoup
+
+    _check_byte_cap(path, cfg)
+    text = _read_text(path, cfg.max_bytes_mb * 1024 * 1024)
+    soup = BeautifulSoup(text, "html.parser")
+
+    # Read the title BEFORE stripping <head> — it lives inside it.
+    title = (soup.title.string or "").strip() if soup.title and soup.title.string else ""
+
+    for tag in soup(["script", "style", "noscript", "head", "meta", "link"]):
+        tag.decompose()
+
+    parts: list[str] = []
+    if title:
+        parts.append(f"[titel] {title}")
+
+    for el in soup.find_all(
+        ["h1", "h2", "h3", "h4", "p", "li", "td", "th", "pre", "caption", "dt", "dd"]
+    ):
+        t = " ".join(el.get_text(" ", strip=True).split())
+        if not t:
+            continue
+        if el.name in ("h1", "h2", "h3", "h4"):
+            parts.append(f"\n[{el.name}] {t}")
+        else:
+            parts.append(t)
+
+    if not parts:
+        # No structural tags — fall back to the whole visible body.
+        body = " ".join(soup.get_text(" ", strip=True).split())
+        return body
+
+    out: list[str] = []
+    buf: list[str] = []
+    size = 0
+    for p in parts:
+        if size + len(p) > cfg.block_max_chars and buf:
+            out.append("\n".join(buf))
+            buf, size = [], 0
+        buf.append(p)
+        size += len(p) + 1
+    if buf:
+        out.append("\n".join(buf))
+    return "\n\n".join(b.strip() for b in out if b.strip())
+
+
+def parse_legacy_office(
+    path: Path,
+    cfg: ParserExtensionConfig,
+    parsers: ParsersConfig,
+    media_cfg: MediaConfig | None = None,
+    counters: MediaCounters | None = None,
+) -> tuple[str, list[dict]]:
+    """Legacy .doc/.xls via LibreOffice headless pre-conversion.
+
+    Converts to the OOXML equivalent in a temp dir, then delegates to the
+    native parser. Requires parsers.libreoffice_path in config.
+
+    soffice runs with PYTHONHOME/PYTHONPATH stripped from its environment.
+    Inheriting them from the agent's venv makes LibreOffice's bundled Python
+    resolve against the wrong prefix and print "Could not find platform
+    independent libraries <prefix>". Note that damaged files can ALSO report
+    "source file could not be loaded", which is a different complaint:
+    removing the env leak removes one cause, it does not make a broken file
+    convert.
+
+    Images are harvested through the converted file. The conversion already
+    produces a .docx/.xlsx carrying the embedded images, so routing the media
+    config through is all it takes; the bytes reach the store before the temp
+    directory disappears.
+    """
+    if not parsers.libreoffice_path:
+        raise ParseError("legacy office parsing requires parsers.libreoffice_path in config.yaml")
+    target_ext = "docx" if path.suffix.lower() == ".doc" else "xlsx"
+    with tempfile.TemporaryDirectory(prefix="fsagent-lo-") as tmp:
+        cmd = [
+            parsers.libreoffice_path,
+            f"-env:UserInstallation={_libreoffice_profile_uri()}",
+            "--headless",
+            "--convert-to",
+            target_ext,
+            "--outdir",
+            tmp,
+            str(path),
+        ]
+        # Copy-and-strip rather than a bare env={}: soffice still needs PATH,
+        # TEMP and the user profile variables to start at all.
+        env = os.environ.copy()
+        env.pop("PYTHONHOME", None)
+        env.pop("PYTHONPATH", None)
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=120, env=env)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise ParseError(f"LibreOffice conversion failed: {e}") from e
+        if proc.returncode != 0:
+            # A profile clash prints nothing at all, so an empty stderr would
+            # otherwise yield a bare "LibreOffice exit 1:" with no diagnosis.
+            detail = (
+                proc.stderr.decode(errors="replace").strip()
+                or proc.stdout.decode(errors="replace").strip()
+                or "no output on stdout/stderr"
+            )
+            raise ParseError(f"LibreOffice exit {proc.returncode}: {detail[:300]}")
+        converted = Path(tmp) / (path.stem + "." + target_ext)
+        if not converted.exists():
+            raise ParseError("LibreOffice produced no output file")
+        if target_ext == "docx":
+            return parse_docx(converted, cfg, parsers.ocr, media_cfg, counters)
+        return parse_xlsx(converted, cfg, parsers.ocr, media_cfg, counters)
+
+
+def extract_document(
+    abspath: str,
+    extension: str,
+    parsers: ParsersConfig,
+    media_cfg: MediaConfig | None = None,
+    counters: MediaCounters | None = None,
+) -> ParsedDocument:
+    """Dispatch a file to its configured parser. Raises ParseError on failure.
+
+    With ``media_cfg`` set, pdf/docx/xlsx and the legacy doc/xls that convert
+    into them also harvest their embedded images into the MediaStore and return
+    the row-shaped metadata; the caller (the orchestrator, on the main process)
+    writes media/media_refs.
+
+    ``counters`` may be supplied by the caller so the harvest tally survives a
+    ParseError: a screenshot-only PDF harvests images and THEN raises
+    EmptyContentError, and those images would otherwise never show up in the
+    run summary.
+    """
+    ext = extension.lower().lstrip(".")
+    cfg = parsers.extensions.get(ext)
+    if cfg is None or not cfg.enabled:
+        raise ParseError(f"no enabled parser for extension '{ext}'")
+
+    counters = counters if counters is not None else MediaCounters()
+    path = Path(abspath)
+    media: list[dict] = []
+    try:
+        if ext == "pdf":
+            text, media = parse_pdf(path, cfg, parsers.ocr, media_cfg, counters)
+        elif ext == "docx":
+            text, media = parse_docx(path, cfg, parsers.ocr, media_cfg, counters)
+        elif ext == "xlsx":
+            text, media = parse_xlsx(path, cfg, parsers.ocr, media_cfg, counters)
+        elif ext in ("doc", "xls"):
+            text, media = parse_legacy_office(path, cfg, parsers, media_cfg, counters)
+        elif ext == "json":
+            text = parse_json(path, cfg, parsers.redaction)
+        elif ext in ("xml", "xsl", "xslt"):
+            text = parse_xml(path, cfg, parsers.redaction)
+        elif ext in ("html", "htm"):
+            text = parse_html(path, cfg)
+        else:
+            raise ParseError(f"unsupported extension '{ext}'")
+    except ParseError:
+        raise
+    except Exception as e:
+        raise ParseError(f"{type(e).__name__}: {e}") from e
+
+    text = text.strip()
+
+    # THE choke point: every parser's output passes here, and this is the only
+    # place that dominates all five downstream consumers of full_text (the
+    # files table, the file_versions archive, the classifier excerpt, the plain
+    # chunk written into the shard metadata, and the chat answer).
+    # Redacting in a parser, or in update_after_parse, would miss the others.
+    if parsers.redaction.enabled:
+        try:
+            text, hits = redact_text(text, parsers.redaction)
+        except Exception as e:
+            # A bad config regex or a MemoryError must fail this one file, not
+            # take the worker process down. This block sits outside the try
+            # above, so without its own guard it would escape unwrapped.
+            raise ParseError(f"redaction failed: {type(e).__name__}: {e}") from e
+        if hits and parsers.redaction.log_hits:
+            # Counts only. A redaction module that logs the secret it redacted
+            # is the same bug in a different file.
+            logger.info("Redacted %d secret-like value(s) in %s", hits, abspath)
+
+    # Redact BEFORE the empty check, so a document that is 100% secret reports
+    # as empty rather than indexing a wall of placeholders.
+    if not text:
+        raise EmptyContentError("no extractable text (empty or scanned document)")
+    return ParsedDocument(text=text, media=media, media_stats=counters)
+
+
+def extract_text(
+    abspath: str, extension: str, parsers: ParsersConfig, media_cfg: MediaConfig | None = None
+) -> str:
+    """Text-only view of extract_document (callers that ignore media)."""
+    return extract_document(abspath, extension, parsers, media_cfg).text

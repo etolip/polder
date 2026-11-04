@@ -1,0 +1,62 @@
+# Domain taxonomy of the filesystem agent: a small generic EXAMPLE.
+#
+# Copy it to domains.yaml (gitignored), adapt it to your organization, and point
+# domains.known_file in the configuration at the copy.
+#
+# Each domain becomes one vector-index shard. Its keywords and path_hints serve
+# both the classifier's keyword pre-pass and query-to-shard routing:
+#
+# - Matching is a case-insensitive substring match.
+# - path_hints and keywords are matched against "\<relative path>\<file name>"
+#   with backslash separators, so "\\legal\\" matches a folder named "legal" at
+#   any depth, including the first path segment.
+# - keywords are also matched against a text excerpt. A path match is strong
+#   evidence; content keywords alone only decide when no other domain matched.
+# - Avoid short bare terms that occur inside unrelated words ("hr" is in
+#   "three"); anchor them with backslashes or use longer phrases.
+#
+# Keep domain keys UPPERCASE: the classifier upper-cases the keys the LLM emits.
+# The fallback domain (domains.fallback_domain, GENERAL here) receives
+# low-confidence classifications; keep it in the list with empty keywords.
+#
+# Changing the taxonomy changes classification outcomes: bump
+# CLASSIFICATION_VERSION in polder_agent_filesystem/pipeline/versioning.py and
+# add a history entry.
+
+known:
+  - key: "FINANCE"
+    name: "Finance and accounting"
+    keywords: ["invoice", "accounts payable", "accounts receivable", "general ledger", "balance sheet", "budget", "expense report", "tax return"]
+    path_hints: ["\\finance\\", "\\accounting\\", "\\invoices\\"]
+  - key: "HR"
+    name: "Human resources"
+    keywords: ["human resources", "employee handbook", "onboarding checklist", "leave policy", "payroll", "job description", "performance review", "curriculum vitae"]
+    path_hints: ["\\hr\\", "\\personnel\\", "\\recruitment\\"]
+  - key: "IT_INFRASTRUCTURE"
+    name: "IT infrastructure"
+    keywords: ["active directory", "domain controller", "firewall rule", "vpn", "virtual machine", "backup schedule", "network diagram", "patch management"]
+    path_hints: ["\\it\\", "\\infrastructure\\", "\\network\\"]
+  - key: "ENGINEERING"
+    name: "Software engineering"
+    keywords: ["source code", "api specification", "architecture decision", "release notes", "pull request", "unit test", "deployment pipeline", "technical design"]
+    path_hints: ["\\engineering\\", "\\development\\", "\\src\\"]
+  - key: "SALES"
+    name: "Sales"
+    keywords: ["quotation", "price list", "sales order", "customer proposal", "sales forecast", "account plan", "discount approval"]
+    path_hints: ["\\sales\\", "\\quotes\\", "\\proposals\\"]
+  - key: "LEGAL"
+    name: "Legal and compliance"
+    keywords: ["non-disclosure agreement", "terms and conditions", "service agreement", "privacy policy", "data processing agreement", "intellectual property", "power of attorney"]
+    path_hints: ["\\legal\\", "\\contracts\\", "\\compliance\\"]
+  - key: "OPERATIONS"
+    name: "Operations and logistics"
+    keywords: ["standard operating procedure", "work instruction", "inventory count", "supply chain", "shipping schedule", "quality control", "incident report"]
+    path_hints: ["\\operations\\", "\\logistics\\", "\\procedures\\"]
+  - key: "FACILITIES"
+    name: "Facilities"
+    keywords: ["floor plan", "maintenance schedule", "fire safety", "evacuation plan", "access badge", "cleaning schedule", "office move"]
+    path_hints: ["\\facilities\\", "\\floor plans\\", "\\buildings\\"]
+  - key: "GENERAL"
+    name: "General"
+    keywords: []
+    path_hints: []

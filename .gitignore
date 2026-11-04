@@ -57,3 +57,8 @@ Thumbs.db
 !.vscode/extensions.json
 *.swp
 *~
+
+# Local agent configuration (copy from config.example.yaml)
+agents/*/config.yaml
+agents/*/domains.yaml
+agents/*/sample-data/

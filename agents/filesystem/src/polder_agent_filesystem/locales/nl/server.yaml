@@ -1,0 +1,10 @@
+# Dutch strings of the agent's HTTP server. Keys mirror locales/en/server.yaml; a key missing
+# here falls back to English.
+server:
+  status_page:
+    html_lang: "nl"
+    summary: "Shards: {shards} — {total} bestanden ({missing} missing, {errors} errors)"
+    no_shards: "geen"
+    column_domain: "Domein"
+    column_files: "Bestanden"
+    endpoints: "Endpoints: {endpoints}"

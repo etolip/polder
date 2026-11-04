@@ -1,0 +1,17 @@
+# User-facing text of the RAG answer path (rag/synthesize.py).
+# English is the reference catalog: every key used in code must exist here.
+rag:
+  synthesize:
+    system_prompt: >-
+      You are an assistant that answers questions about the organization's internal documents.
+      Use ONLY the numbered sources below. Cite a source as [n].
+      If the answer is not in the sources, say so explicitly.
+      Answer in English.
+    sources_header: "SOURCES:"
+    # Appended to a source line when the document has a modification date.
+    modified_note: ", last modified {modified}"
+    question_label: "QUESTION:"
+    answer_label: "ANSWER:"
+    disabled: "Answer synthesis is disabled (research.enabled/qa_inference_url)."
+    inference_unavailable: >-
+      The inference server is unreachable; here are the sources found, without a summary.

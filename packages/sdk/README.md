@@ -17,6 +17,7 @@ uv add "polder-sdk[media]"   # adds Pillow for image extraction and thumbnails
 | Module | Purpose |
 |---|---|
 | `polder_sdk.env` | Resolve `${NAME}` / `${NAME:-default}` references in config; missing variables fail loudly |
+| `polder_sdk.locale` | Message catalogs per language (`locales/<lang>.yaml` or `locales/<lang>/*.yaml`), English fallback per key |
 | `polder_sdk.profile` | System profiles: sparse, strict overlays on a component's base config (`POLDER_PROFILE`) |
 | `polder_sdk.device` | Device, dtype, batch-size, and CPU-thread detection with platform-specific safety rules |
 | `polder_sdk.inference_client` | Sync and async client for OpenAI-compatible `/v1/chat/completions`, with streaming |

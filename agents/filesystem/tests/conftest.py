@@ -1,0 +1,39 @@
+"""Pytest fixtures for the filesystem agent test suite.
+
+Keeps the suite machine-independent: without these guards the outcome would depend on whether a
+``POLDER_PROFILE`` or ``POLDER_FILESYSTEM_CONFIG`` happens to be set in the environment.
+"""
+
+import os
+
+import pytest
+
+_MACHINE_ENV = ("POLDER_PROFILE", "POLDER_FILESYSTEM_CONFIG")
+
+
+@pytest.fixture(autouse=True)
+def _no_machine_profile(monkeypatch):
+    """Run every test without a system profile and without a configuration override.
+
+    On a machine with a system profile, ``POLDER_PROFILE`` is set permanently. ``load_config``
+    would then apply that overlay to the small synthetic configurations the tests build, and
+    because an overlay may only override EXISTING keys, that raises ``ProfileKeyError`` on keys
+    such a test configuration simply does not have (``embeddings``, for example). That is not a
+    bug in the code under test but in its environment: the overlay is meant to be that strict.
+
+    ``POLDER_FILESYSTEM_CONFIG`` would likewise change which file ``load_config()`` picks.
+
+    Tests that exercise these variables themselves set them explicitly; they are unaffected,
+    because this fixture only clears the variables before the test and monkeypatch restores
+    them afterwards.
+    """
+    for name in _MACHINE_ENV:
+        monkeypatch.delenv(name, raising=False)
+
+
+def pytest_report_header(config):
+    """Show in the test output that the environment overrides are deliberately ignored."""
+    active = [f"{name}={os.environ[name]!r}" for name in _MACHINE_ENV if os.environ.get(name)]
+    if active:
+        return f"ignored during tests: {', '.join(active)}"
+    return None

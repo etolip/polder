@@ -1,0 +1,173 @@
+"""Multi-shard semantic search with keyword-based DOMAIN routing.
+
+Per-domain FAISS shards are loaded on demand with mtime invalidation, so a
+rebuild by the subprocess is picked up without a server restart. The query
+vector is computed once and fanned out to the selected shards.
+
+Domain selection reuses the SAME keywords as classification (config
+domains.known[*].keywords) — one taxonomy drives both learning and querying.
+"""
+
+import logging
+import threading
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+
+from polder_agent_filesystem.config import EmbeddingsConfig, RecencyBoostConfig, Settings
+from polder_agent_filesystem.links import build_file_url, display_path
+from polder_agent_filesystem.rag.embedder import get_query_embedder
+from polder_agent_filesystem.rag.index_manager import IndexManager, _shard_paths
+
+logger = logging.getLogger("filesystem.rag.search")
+
+
+def apply_recency_boost(
+    hits: list[dict], cfg: RecencyBoostConfig, now_ts: float | None = None
+) -> None:
+    """Boost scores of recent documents in place (raw score kept alongside).
+
+    multiplier = 1 + weight * 0.5 ** (age_days / half_life_days) — a brand-new
+    document gets at most `weight` extra; the bonus halves every half-life.
+    Semantic similarity stays dominant; this only breaks near-ties in favor
+    of documents more likely to be current.
+    """
+    if not cfg.enabled or cfg.weight <= 0:
+        return
+    now = now_ts if now_ts is not None else time.time()
+    for h in hits:
+        h["raw_score"] = h.get("score", 0.0)
+        mtime = h.get("mtime")
+        if not mtime:
+            continue
+        age_days = max(0.0, (now - float(mtime)) / 86400.0)
+        multiplier = 1.0 + cfg.weight * (0.5 ** (age_days / cfg.half_life_days))
+        h["score"] = h["raw_score"] * multiplier
+
+
+# domain -> (IndexManager, mtime_of_index_file_when_loaded)
+_shard_cache: dict[str, tuple[IndexManager, float]] = {}
+_cache_lock = threading.Lock()
+
+
+def discover_shards(config: EmbeddingsConfig) -> list[str]:
+    """Find all domain keys with a shard on disk ({prefix}_*.faiss)."""
+    index_dir = Path(config.index_dir)
+    prefix = config.index_prefix
+    expected = f"{prefix}_"
+    domains = []
+    for path in sorted(index_dir.glob(f"{prefix}_*.faiss")):
+        stem = path.stem
+        if stem.startswith(expected):
+            domain = stem[len(expected) :]
+            if domain:
+                domains.append(domain)
+    return domains
+
+
+def route_query_to_domains(query: str, settings: Settings) -> list[str] | None:
+    """Match query keywords against the domain taxonomy.
+
+    Returns a sorted list of domain keys, or None for "search all shards".
+    """
+    q_lower = query.lower()
+    matched: set[str] = set()
+    for d in settings.domains.known:
+        if any(kw.lower() in q_lower for kw in d.keywords):
+            matched.add(d.key)
+
+    if not matched:
+        return None if settings.routing.fallback_all_domains else []
+
+    available = set(discover_shards(settings.embeddings))
+    overlap = matched & available
+    if not overlap and settings.routing.fallback_all_domains:
+        return None
+    return sorted(overlap)
+
+
+def _get_shard(config: EmbeddingsConfig, domain: str) -> IndexManager | None:
+    """Fetch a cached IndexManager; mtime change invalidates the entry."""
+    index_path, _ = _shard_paths(config, domain)
+    if not index_path.exists():
+        return None
+    current_mtime = index_path.stat().st_mtime
+
+    cached = _shard_cache.get(domain)
+    if cached is not None and cached[1] == current_mtime:
+        return cached[0]
+
+    with _cache_lock:
+        cached = _shard_cache.get(domain)
+        if cached is not None and cached[1] == current_mtime:
+            return cached[0]
+        mgr = IndexManager(config, domain=domain)
+        _ = mgr.total_vectors  # force load so stored mtime matches memory
+        _shard_cache[domain] = (mgr, current_mtime)
+        return mgr
+
+
+def invalidate_shard_cache(domain: str | None = None) -> None:
+    with _cache_lock:
+        if domain is None:
+            _shard_cache.clear()
+        else:
+            _shard_cache.pop(domain, None)
+
+
+def search(
+    query: str, settings: Settings, k: int = 5, domains: list[str] | None = None
+) -> list[dict]:
+    """Multi-shard search with optional explicit domain restriction.
+
+    Hits carry url/path fields built from the links config so the UI can
+    render clickable sources.
+    """
+    config = settings.embeddings
+    routed = route_query_to_domains(query, settings) if domains is None else (domains or None)
+    available = discover_shards(config)
+
+    if routed is None:
+        targets = available
+    else:
+        targets = [d for d in routed if d in available]
+        if not targets and routed:
+            logger.info(
+                "search: requested domains %s have no shards (available %s)", routed, available
+            )
+            return []
+
+    if not targets:
+        logger.info("search: no shards available")
+        return []
+
+    logger.info("search: routed to domains %s (of %d available)", targets, len(available))
+
+    # get_query_embedder routes via the shared embedding-server when
+    # embeddings.service_url is set and healthy (local model otherwise).
+    embedder = get_query_embedder(config)
+    q_emb = embedder.embed([query])
+
+    all_hits: list[dict] = []
+    for domain in targets:
+        mgr = _get_shard(config, domain)
+        if mgr is None or mgr.total_vectors == 0:
+            continue
+        all_hits.extend(mgr.search_with_embedded_query(q_emb, k=k))
+
+    apply_recency_boost(all_hits, settings.search.recency_boost)
+    all_hits.sort(key=lambda h: h.get("score", 0.0), reverse=True)
+    hits = all_hits[:k]
+
+    for h in hits:
+        abspath = h.get("abspath", "")
+        if abspath:
+            h["url"] = build_file_url(abspath, settings.links)
+            h["path"] = display_path(abspath, settings.links)
+        # Back-compat: shards built before the date columns lack the ISO field
+        if not h.get("modified_at") and h.get("mtime"):
+            h["modified_at"] = datetime.fromtimestamp(float(h["mtime"]), tz=UTC).date().isoformat()
+        # Always present, so a client never has to branch on whether the
+        # shard predates image harvesting.
+        h["images"] = h.get("images") or []
+    return hits

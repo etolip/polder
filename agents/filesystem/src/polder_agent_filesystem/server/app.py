@@ -1,0 +1,230 @@
+"""FastAPI server for the filesystem agent (binds to loopback by default).
+
+Endpoints:
+    GET  /                    minimal HTML status page
+    POST /search              synchronous FAISS search (the primary retrieval contract)
+    POST /ask                 search + LLM synthesis (serialized, one at a time)
+    GET  /media/{media_id}    bytes of one harvested image
+    GET  /healthz             liveness + shard inventory
+    GET  /status              last pipeline run, counters, potential domains
+    POST /api/run             trigger a pipeline run (essential when the scheduler
+                              is disabled with schedule.enabled: false)
+    POST /api/rebuild-index   rebuild dirty shards in a subprocess
+
+The status page text comes from the message catalog of ``settings.language``; every value
+interpolated into its HTML is escaped. JSON responses and error details are English API text.
+"""
+
+import asyncio
+import hmac
+import logging
+import re
+from html import escape
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, Response
+from pydantic import BaseModel, Field
+
+from polder_agent_filesystem.config import Settings, message_catalog
+from polder_agent_filesystem.pipeline.scheduler import PipelineScheduler
+from polder_agent_filesystem.rag import search as search_mod
+from polder_agent_filesystem.rag.media_filter import filter_boilerplate_images
+from polder_agent_filesystem.rag.synthesize import synthesize
+from polder_agent_filesystem.storage.database import Database
+from polder_sdk.mediastore import (
+    VARIANT_MIME,
+    MediaStore,
+    mime_for_extension,
+    parse_variant_width,
+)
+
+logger = logging.getLogger("filesystem.server")
+
+# A media id is a sha256 hex digest and nothing else: this is what keeps the
+# store lookup from ever becoming a path-traversal primitive.
+_MEDIA_ID_RE = re.compile(r"^[a-f0-9]{64}$")
+
+# Listed on the status page.
+_ENDPOINTS = (
+    "POST /search",
+    "POST /ask",
+    "GET /media/{media_id}",
+    "GET /healthz",
+    "GET /status",
+    "POST /api/run",
+    "POST /api/rebuild-index",
+)
+
+
+class SearchRequest(BaseModel):
+    query: str
+    top_k: int = Field(default=5, ge=1, le=50)
+    domains: list[str] | None = None
+
+
+class AskRequest(BaseModel):
+    question: str
+    top_k: int = Field(default=5, ge=1, le=20)
+    domains: list[str] | None = None
+
+
+def create_app(
+    settings: Settings, db: Database, scheduler: PipelineScheduler | None = None
+) -> FastAPI:
+    app = FastAPI(title=settings.pipeline.name)
+    ask_lock = asyncio.Lock()
+    media_store = MediaStore(Path(settings.media.dir))
+    messages = message_catalog(settings.language)
+
+    def _check_api_key(request: Request) -> None:
+        expected = settings.server.api_key
+        provided = request.headers.get("X-API-Key", "")
+        if expected and not hmac.compare_digest(provided.encode(), expected.encode()):
+            raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
+
+    @app.get("/healthz")
+    def healthz() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "shards": search_mod.discover_shards(settings.embeddings),
+            "schedule_enabled": settings.schedule.enabled,
+        }
+
+    @app.get("/status")
+    def status() -> dict[str, Any]:
+        return {
+            "last_run": db.get_last_run(),
+            "stats": db.get_stats(),
+            "pipeline_running": scheduler.is_running if scheduler else False,
+            "potential_domains": db.get_potential_domains_summary(),
+            "schedule": {
+                "enabled": settings.schedule.enabled,
+                "cron": settings.schedule.cron,
+            },
+        }
+
+    @app.post("/search")
+    async def search_endpoint(req: SearchRequest) -> dict[str, Any]:
+        hits = await asyncio.to_thread(
+            search_mod.search, req.query, settings, req.top_k, req.domains
+        )
+        # Corpus dedupe on the way out: logos and letterheads shared by
+        # dozens of documents are house style, not an answer to anything.
+        dropped = await asyncio.to_thread(
+            filter_boilerplate_images, hits, db, settings.media.boilerplate_ref_threshold
+        )
+        if dropped:
+            logger.info("Boilerplate filter dropped %d image(s) from /search", dropped)
+        return {"hits": hits}
+
+    @app.post("/ask")
+    async def ask_endpoint(req: AskRequest) -> dict[str, Any]:
+        async with ask_lock:  # LLM calls are serialized
+            hits = await asyncio.to_thread(
+                search_mod.search, req.question, settings, req.top_k, req.domains
+            )
+            result = await asyncio.to_thread(synthesize, req.question, hits, settings, db)
+        return result
+
+    @app.get("/media/{media_id}")
+    async def media(media_id: str, w: str | None = None) -> Response:
+        """Serve one harvested image by content hash.
+
+        Content-addressed, so the bytes for an id can never change: the
+        response is immutable-cacheable for a year and the ETag is the id
+        itself. An unknown or malformed id is a 404: the same answer either
+        way, so probing tells a caller nothing.
+
+        ``?w=`` asks for a downscaled thumbnail. Every reason not to downscale
+        (an unlisted width, a vector or animated format, a source already
+        smaller) falls back to the original rather than failing, so a stray
+        query parameter can never break an <img>. The ETag then carries the
+        width, because the thumbnail is different bytes under the same id.
+        """
+        if not _MEDIA_ID_RE.match(media_id):
+            raise HTTPException(status_code=404, detail="Unknown media id")
+        path = await asyncio.to_thread(media_store.find, media_id)
+        if path is None:
+            raise HTTPException(status_code=404, detail="Unknown media id")
+        row = db.get_media(media_id)
+        mime = (
+            (row or {}).get("mime") or mime_for_extension(path.suffix) or "application/octet-stream"
+        )
+        etag = media_id
+
+        width = parse_variant_width(w)
+        if width is not None:
+            # Rendering decodes the original, so it goes off the event loop.
+            variant = await asyncio.to_thread(
+                media_store.ensure_variant, media_id, width, max_pixels=settings.media.max_pixels
+            )
+            if variant is not None:
+                path, mime, etag = variant, VARIANT_MIME, f"{media_id}-w{width}"
+
+        data = await asyncio.to_thread(path.read_bytes)
+        return Response(
+            content=data,
+            media_type=mime,
+            headers={
+                "ETag": etag,
+                "Cache-Control": "public, max-age=31536000, immutable",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    @app.post("/api/run")
+    async def run_pipeline(request: Request) -> dict[str, str]:
+        _check_api_key(request)
+        if scheduler is None:
+            raise HTTPException(status_code=503, detail="Scheduler not initialized")
+        if scheduler.is_running:
+            return {"status": "already-running"}
+        scheduler.spawn(scheduler.run_pipeline_job())
+        return {"status": "started"}
+
+    @app.post("/api/rebuild-index")
+    async def rebuild_index(request: Request) -> dict[str, str]:
+        _check_api_key(request)
+        if scheduler is None:
+            raise HTTPException(status_code=503, detail="Scheduler not initialized")
+        scheduler.spawn(scheduler._rebuild_index_in_subprocess())
+        return {"status": "started"}
+
+    @app.get("/", response_class=HTMLResponse)
+    def index() -> str:
+        # Everything interpolated below is escaped: domain keys can come from
+        # LLM output stored in the database, shard names from file names on
+        # disk, and the title from configuration.
+        shards = search_mod.discover_shards(settings.embeddings)
+        stats = db.get_stats()
+
+        def text(key: str, **params: Any) -> str:
+            return escape(messages.get(f"server.status_page.{key}", **params))
+
+        rows = "".join(
+            f"<tr><td>{escape(str(d['domain'] or '-'))}</td><td>{escape(str(d['files']))}</td></tr>"
+            for d in stats["by_domain"]
+        )
+        title = escape(settings.pipeline.name)
+        summary = text(
+            "summary",
+            shards=", ".join(shards) or messages.get("server.status_page.no_shards"),
+            total=stats["total"],
+            missing=stats["missing"],
+            errors=stats["errors"],
+        )
+        endpoints = text("endpoints", endpoints=" · ".join(_ENDPOINTS))
+        return f"""<!doctype html><html lang="{text("html_lang")}"><head><meta charset="utf-8">
+<title>{title}</title>
+<style>body{{font-family:system-ui;margin:2rem;background:#1a1b26;color:#c0caf5}}
+table{{border-collapse:collapse}}td,th{{padding:.3rem .8rem;border:1px solid #3b4261}}
+h1{{color:#7aa2f7}}</style></head><body>
+<h1>{title}</h1>
+<p>{summary}</p>
+<table><tr><th>{text("column_domain")}</th><th>{text("column_files")}</th></tr>{rows}</table>
+<p>{endpoints}</p>
+</body></html>"""
+
+    return app

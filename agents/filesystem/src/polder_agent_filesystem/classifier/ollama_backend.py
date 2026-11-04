@@ -1,0 +1,180 @@
+"""Ollama backend for LLM domain classification."""
+
+import json
+import logging
+from typing import Any
+
+from tenacity import retry, stop_after_attempt, wait_exponential
+
+from polder_agent_filesystem.config import ClassifierConfig, message_catalog
+from polder_sdk.locale import Catalog
+
+logger = logging.getLogger("filesystem.classifier.ollama")
+
+
+class OllamaBackend:
+    """Classification backend using the Ollama chat API (format=json).
+
+    With ``classifier.structured_output`` on and a taxonomy passed in, ``format``
+    carries a JSON schema instead of the bare string ``"json"``, and the schema
+    pins ``domain`` to an enum of the known keys. The decoder can then no longer
+    emit a mangled key (for example "FINANCE DEPT" or "FINANSE" for FINANCE) that
+    ``DomainClassifier._resolve_key`` has to repair afterwards.
+
+    ``suggested_new_domain`` stays deliberately UNCONSTRAINED: its whole purpose
+    is to propose keys that are NOT in the taxonomy yet, so putting it in the
+    enum would freeze the taxonomy forever.
+
+    The corrective instruction sent after an unparsable answer comes from the
+    message catalog (``classifier.invalid_json_retry``); without a catalog the
+    English one is used.
+    """
+
+    def __init__(
+        self,
+        config: ClassifierConfig,
+        known_keys: list[str] | None = None,
+        catalog: Catalog | None = None,
+    ):
+        # Deferred import: `import ollama` instantiates a default client whose
+        # User-Agent needs platform.machine(). On Windows that is a WMI query
+        # which hangs INDEFINITELY when the Winmgmt service is wedged. Keeping
+        # it out of module scope means server/pipeline/tests never touch it;
+        # only actual LLM classification does (with a log line right before).
+        logger.info("Connecting to Ollama at %s (model %s)...", config.ollama_host, config.model)
+        import ollama as ollama_lib
+
+        self.config = config
+        self._client = ollama_lib.Client(host=config.ollama_host)
+        self._format = self._build_format(config, known_keys)
+        catalog = catalog if catalog is not None else message_catalog()
+        self._retry_instruction = catalog.get("classifier.invalid_json_retry")
+
+    @staticmethod
+    def _build_format(
+        config: ClassifierConfig, known_keys: list[str] | None
+    ) -> str | dict[str, Any]:
+        """Return the Ollama ``format`` argument: "json" or a JSON schema."""
+        if not getattr(config, "structured_output", False):
+            return "json"
+        if not known_keys:
+            logger.warning(
+                "classifier.structured_output is on but the taxonomy is empty; "
+                "falling back to free-form JSON."
+            )
+            return "json"
+        logger.info("Structured output: `domain` pinned to %d taxonomy keys.", len(known_keys))
+        return {
+            "type": "object",
+            "properties": {
+                "domain": {"type": "string", "enum": sorted(known_keys)},
+                "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+                # NOT enum-constrained on purpose; see the class docstring.
+                "suggested_new_domain": {"type": ["string", "null"]},
+                "rationale": {"type": "string"},
+            },
+            "required": ["domain", "confidence"],
+        }
+
+    def is_available(self) -> bool:
+        """Check if Ollama is reachable and the model is present."""
+        try:
+            models = self._client.list()
+            model_names = [m.model for m in models.models]
+            available = any(self.config.model in name for name in model_names)
+            if not available:
+                logger.warning(
+                    "Model '%s' not found. Available: %s", self.config.model, model_names
+                )
+            return available
+        except Exception:
+            logger.error("Ollama not reachable at %s", self.config.ollama_host)
+            return False
+
+    def _options(self) -> dict:
+        """Sampling options for one call.
+
+        num_ctx is not a detail: leave it out and Ollama loads the model's full
+        declared window and sizes the KV cache for OLLAMA_NUM_PARALLEL slots of
+        it, which can multiply the memory footprint of the model several times.
+        """
+        options: dict[str, Any] = {
+            "temperature": self.config.temperature,
+            "num_predict": self.config.max_tokens,
+        }
+        num_ctx = getattr(self.config, "num_ctx", 0)
+        if num_ctx:
+            options["num_ctx"] = num_ctx
+        return options
+
+    def _chat(self, system_prompt: str, user_message: str) -> str:
+        """One Ollama chat call; returns the raw message content.
+
+        think=False is essential: qwen3 is a hybrid-reasoning model that by
+        default emits <think>...</think> tokens before the answer. Those
+        tokens count against num_predict, so on a small max_tokens budget the
+        model can exhaust it entirely on reasoning and return empty content
+        (an "Invalid JSON from LLM: " log line with nothing after the colon).
+        Classification doesn't need chain-of-thought.
+        """
+        response = self._client.chat(
+            model=self.config.model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_message},
+            ],
+            format=self._format,
+            think=False,
+            options=self._options(),
+        )
+        return (response.message.content or "").strip()
+
+    @staticmethod
+    def _extract_json(raw_text: str) -> dict[str, Any] | None:
+        """Best-effort JSON extraction: direct parse, then fence/prose stripping."""
+        text = raw_text.strip()
+        if not text:
+            return None
+        if text.startswith("```"):
+            text = text.strip("`")
+            if text.lower().startswith("json"):
+                text = text[4:]
+            text = text.strip()
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            pass
+        start, end = text.find("{"), text.rfind("}")
+        if start != -1 and end > start:
+            try:
+                return json.loads(text[start : end + 1])
+            except json.JSONDecodeError:
+                return None
+        return None
+
+    @retry(
+        stop=stop_after_attempt(4),
+        wait=wait_exponential(multiplier=2, min=5, max=60),
+        reraise=True,
+    )
+    def classify(self, system_prompt: str, user_message: str) -> dict[str, Any]:
+        """Send a classification request; returns the parsed JSON dict.
+
+        On unparsable output, retries once with an explicit corrective
+        instruction before giving up (the outer @retry then still covers
+        transport-level failures such as a dropped connection).
+        """
+        raw_text = self._chat(system_prompt, user_message)
+        parsed = self._extract_json(raw_text)
+        if parsed is not None:
+            return parsed
+
+        logger.debug("Unparsable LLM response, retrying with correction: %s", raw_text[:500])
+        corrective_message = f"{user_message}\n\n{self._retry_instruction}"
+        raw_text = self._chat(system_prompt, corrective_message)
+        parsed = self._extract_json(raw_text)
+        if parsed is not None:
+            return parsed
+
+        logger.warning("Invalid JSON from LLM after correction retry: %s", raw_text[:200])
+        raise ValueError(f"LLM returned invalid JSON: {raw_text[:200]}")

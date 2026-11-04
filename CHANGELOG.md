@@ -15,6 +15,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   embedding clients, VLM OCR with a configurable description language, chunking, document
   context, retrieval boosts, language detection, shard metadata and incremental shard reuse,
   media store, and decompression-bomb guard.
+- `polder-sdk`: `locale` message catalogs (English reference language with per-key fallback) for
+  prompts, UI strings, and fallback answers.
+- `polder-agent-filesystem`: file-share agent (PDF, Office, HTML, text, structured files, images
+  with OCR) with domain sharding, secret redaction, scheduled ingestion, and search/ask endpoints.
+  English and Dutch catalogs. PyMuPDF is an opt-in extra (`pdf-fallback-agpl`) because of its
+  AGPL license.
 - `@polder-ai/shared-types` TypeScript package with the draft v1 search hit contract.
 - Public-hygiene check that blocks private IP addresses, non-example email addresses, and Windows
   drive paths from being committed.

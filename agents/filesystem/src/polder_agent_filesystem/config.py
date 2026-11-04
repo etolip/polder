@@ -1,0 +1,675 @@
+"""Configuration loader for the filesystem agent.
+
+Loads the agent's YAML configuration into typed dataclasses. Operational parameters (source
+roots, domain taxonomy, parser toggles, thresholds, model names) live in the configuration file,
+not in code.
+
+Which file is loaded (the first match wins):
+
+1. the path passed to :func:`load_config` (the ``--config`` option of every command);
+2. the file named by the ``POLDER_FILESYSTEM_CONFIG`` environment variable;
+3. ``config.yaml`` in the agent directory (a local, gitignored copy of the example);
+4. ``config.example.yaml`` in the agent directory, with a warning.
+
+``${VAR}`` references are resolved with :func:`polder_sdk.env.resolve_env_refs`, so an unset
+variable without a default stops the process. The active system profile is then applied with
+:func:`polder_sdk.profile.apply_overlay`.
+
+Relative paths in the file (taxonomy file, source roots, database, index and media directories,
+log files) resolve against the directory that holds the configuration file, so the server, the
+pipeline, and the index rebuild see the same files regardless of their working directory.
+
+Usage:
+    from polder_agent_filesystem.config import load_config
+    settings = load_config()
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from dataclasses import dataclass, field
+from importlib import resources
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from polder_sdk.env import resolve_env_refs
+from polder_sdk.locale import Catalog, load_catalog
+from polder_sdk.profile import apply_overlay, project_root
+
+logger = logging.getLogger("filesystem.config")
+
+#: Package that ships the message catalogs (``locales/<language>/*.yaml``).
+CATALOG_PACKAGE = "polder_agent_filesystem"
+#: Environment variable that names the configuration file (step 2 of the load order).
+ENV_CONFIG = "POLDER_FILESYSTEM_CONFIG"
+#: Local configuration file in the agent directory (gitignored).
+LOCAL_CONFIG_NAME = "config.yaml"
+#: Example configuration shipped in the agent directory.
+EXAMPLE_CONFIG_NAME = "config.example.yaml"
+#: Component key of this agent in a system profile's ``components:`` block.
+PROFILE_COMPONENT = "filesystem"
+#: Language of UI strings and prompts when the configuration does not set ``language``.
+DEFAULT_LANGUAGE = "en"
+
+
+@dataclass
+class PipelineConfig:
+    name: str = "Polder filesystem agent"
+
+
+@dataclass
+class SourceRootConfig:
+    key: str = ""
+    path: str = ""
+    enabled: bool = True
+    # Root-relative fnmatch patterns; matching folders and files are skipped entirely,
+    # for example ["archive/old", "*.bak"].
+    exclude: list[str] = field(default_factory=list)
+
+
+@dataclass
+class SourcesConfig:
+    roots: list[SourceRootConfig] = field(default_factory=list)
+    exclude_patterns: list[str] = field(default_factory=list)
+    follow_symlinks: bool = False
+    max_file_size_mb: int = 100
+
+
+@dataclass
+class DomainConfig:
+    key: str = ""
+    name: str = ""
+    keywords: list[str] = field(default_factory=list)
+    path_hints: list[str] = field(default_factory=list)
+
+
+@dataclass
+class DomainsConfig:
+    fallback_domain: str = "GENERAL"
+    known_file: str = ""  # external taxonomy file (see domains.example.yaml)
+    known: list[DomainConfig] = field(default_factory=list)
+
+    def keys(self) -> list[str]:
+        return [d.key for d in self.known]
+
+
+@dataclass
+class RoutingConfig:
+    fallback_all_domains: bool = True
+
+
+@dataclass
+class ParserExtensionConfig:
+    enabled: bool = True
+    method: str = "native"  # "native" | "libreoffice"
+    max_pages: int = 200  # pdf only
+    max_rows_per_sheet: int = 2000  # xlsx only
+
+    # --- Structured formats (xml/json/xsl/xslt) and html ---------------------
+    # An EMPTY include_globs means NO restriction. Set it for extensions whose
+    # corpus is mostly machine noise (build trees, record dumps) so only the
+    # paths named here are scanned at all: a file that is never scanned gets no
+    # database row, no LLM classification, and no chunk in a shard.
+    include_globs: list[str] = field(default_factory=list)
+    max_bytes_mb: int = 0  # 0 = fall back to sources.max_file_size_mb
+    block_max_chars: int = 900  # emitted text is packed into blocks of this size
+    max_depth: int = 20  # give up below this nesting level
+    max_records: int = 5000  # stop after N records/leaves
+    max_value_chars: int = 400  # truncate a single value at this length
+
+
+@dataclass
+class OcrConfig:
+    """OCR fallback for image-only documents (scans, screenshots, vector PDFs).
+
+    Only consulted when the normal extraction chain yields no text. A missing
+    Tesseract binary logs one warning and skips OCR; it never fails the run.
+    """
+
+    enabled: bool = False
+    engine: str = "tesseract"  # currently only "tesseract"
+    tesseract_path: str = ""  # "" = resolve through PATH
+    languages: list[str] = field(default_factory=lambda: ["eng"])
+    max_pages: int = 10  # OCR at most the first N pages of a PDF
+    max_images: int = 20  # OCR at most N embedded images per docx/xlsx
+    dpi: int = 300  # render resolution for PDF pages
+    timeout_s: int = 60  # per-page/image Tesseract timeout
+    min_chars: int = 25  # OCR output shorter than this counts as empty
+    # Optional VLM second pass (Ollama vision model) over images whose
+    # Tesseract result is too short to be useful. Tesseract ALWAYS stays the
+    # first pass; the VLM only runs where it failed. Off by default: enabling it
+    # changes full_text and therefore requires a PARSER_VERSIONS bump.
+    vlm_enabled: bool = False
+    vlm_host: str = "http://127.0.0.1:11434"
+    vlm_model: str = "qwen3-vl:8b"
+    vlm_min_tesseract_chars: int = 32  # stripped Tesseract text shorter than this triggers the VLM
+    vlm_timeout_s: int = 120  # per-image VLM request timeout
+    # Language of the short image description the VLM appends after the verbatim
+    # transcription (the transcription itself is never translated). Changing it
+    # changes full_text for VLM-processed images.
+    vlm_description_language: str = "English"
+
+
+@dataclass
+class MediaConfig:
+    """Embedded-image harvesting.
+
+    Every parsed document's embedded raster images are stored content-addressed
+    under ``dir`` (``polder_sdk.mediastore``) and referenced from ``full_text``
+    with an image marker that carries an OCR excerpt, so the OCR content is
+    embedded at the position where the image actually sits.
+
+    The filters below are deliberately blunt: they exist to keep bullet points,
+    logos, and 1x1 spacer GIFs out of the store, not to judge content.
+    ``max_per_doc`` caps the harvest per document (mirrors
+    ``parsers.ocr.max_images``, which caps the OCR-only fallback);
+    ``max_per_source`` caps how many images one chunk may carry in an API answer.
+    """
+
+    dir: str = "data/media"  # relative paths resolve next to the config file
+    min_bytes: int = 5120  # below this it is decoration, not content
+    max_bytes: int = 10_485_760
+    # Pixels, not bytes, decide what a decode costs: a flat 10000x7000 diagram
+    # compresses well under max_bytes and still expands to hundreds of MB as
+    # RGB, times max_concurrent_parse workers. See polder_sdk.imageguard.
+    # 0 disables the ceiling.
+    max_pixels: int = 80_000_000
+    min_dimensions: int = 64  # width AND height must reach this
+    allowed_ext: list[str] = field(default_factory=lambda: ["png", "jpg", "jpeg", "gif", "webp"])
+    max_per_doc: int = 20  # harvest cap per document
+    # Per-extension override of max_per_doc: a 200-page manual is almost
+    # entirely screenshots, a spreadsheet is not. 0 = no override.
+    max_per_doc_pdf: int = 40
+    # When a PDF page has NO text layer AND no extractable image (the
+    # CCITT/JBIG2 page scans that page.get_images() never surfaces), render the
+    # page itself and harvest that as the page image. False turns it off.
+    page_render_fallback: bool = True
+    max_per_source: int = 4  # images[] cap per chunk in API answers
+    # Query-time corpus dedupe: an image claimed by MORE than this many
+    # sources is house style, not content, and is dropped from the images[] of
+    # /search and /ask. 0 disables the filter. Applied on the way out, never
+    # during ingest, so retuning it costs a restart instead of a re-ingest.
+    boilerplate_ref_threshold: int = 20
+
+    def cap_for(self, extension: str) -> int:
+        """Harvest cap for one file extension.
+
+        ``max_per_doc`` is the default; ``max_per_doc_pdf`` overrides it for
+        PDFs. Legacy .doc/.xls resolve through the extension of the OOXML file
+        LibreOffice converted them into, which is the format actually holding
+        the images.
+        """
+        if extension.lower().lstrip(".") == "pdf" and self.max_per_doc_pdf > 0:
+            return self.max_per_doc_pdf
+        return self.max_per_doc
+
+
+@dataclass
+class RedactionConfig:
+    """Secret redaction applied to every parser's output.
+
+    Catches machine-shaped secrets reliably; a password written in prose far
+    from its label is out of reach. Exclude such files with
+    ``sources.exclude_patterns`` instead. The patterns live in configuration so
+    they can be tuned without a code change, but changing them alters full_text
+    WITHOUT a version bump, so a manual re-parse is required for the change to
+    reach existing rows.
+
+    Detection is multilingual on purpose: the patterns include English and
+    Dutch secret labels ("wachtwoord" is "password") and the prose separators
+    of both languages, because a document labels its secrets in its own
+    language, whatever language the UI uses.
+    """
+
+    enabled: bool = True
+    placeholder: str = "******"
+    # The key name alone is decisive; the value is never inspected.
+    # 'secret(?![a-z])' rather than bare 'secret': words such as "secretariat"
+    # would otherwise be redacted, shredding a real document while protecting
+    # nothing. The lookahead still matches 'clientSecret' (word ends) and
+    # 'secret_key' (followed by '_').
+    strong_key_pattern: str = (
+        r"wachtwoord|password|passwd|\bpwd\b|\bpw\b|\bww\b|secret(?![a-z])|geheim|"
+        r"api[_-]?key|apikey|token|credential|connectionstring|"
+        r"private[_-]?key|passphrase|sleutel|community"
+    )
+    # These collide with ordinary documentation, so the VALUE must also look
+    # secret-shaped. Every entry is anchored on BOTH sides: '\bauth' alone
+    # matches 'author', '\bcert' matches 'certification', '\bkey' matches
+    # 'keyboard'.
+    weak_key_pattern: str = (
+        r"\bkey\b|\blicentie\b|\blicen[cs]e\b|\bcert\b|\bhash\b|\bsalt\b|\bauth\b"
+    )
+    # Never redact these, whatever the key says (yes/no in English and Dutch,
+    # numbers, ${VAR} placeholders, GUIDs).
+    benign_value_pattern: str = (
+        r"|true|false|ja|nee|null|none|\d+|\$\{[^}]*\}|"
+        r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    )
+    # A weak key's value must match this to count as a secret.
+    secret_value_pattern: str = r"[A-Za-z0-9+/=_\-]{8,}"
+    min_secret_len: int = 8
+    value_shape_patterns: list[str] = field(
+        default_factory=lambda: [
+            # PEM private key block: the whole match is replaced. Spans lines (re.S).
+            r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+            # JWT: the whole match is replaced.
+            r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
+            # ODBC/JDBC connection string password. The value class excludes
+            # WHITESPACE, not just ';': a greedy [^;]+ swallows the rest of the
+            # sentence when the string is quoted inside prose ("Password=X on
+            # port 8080." would lose the port too). Cost: a password containing
+            # a space is under-redacted, which beats destroying the sentence.
+            r"(?:password|pwd)\s*=\s*(?P<secret>[^;\s\r\n\"']+)",
+            # Credentials embedded in a URL.
+            r"://[^/\s:@]+:(?P<secret>[^@\s/]+)@",
+            # SNMP community strings are written with a plain space separator
+            # ("snmp-server community <value>"), so they need their own
+            # pattern: a bare space cannot go in the generic separator class
+            # below without matching every sentence that mentions a password.
+            r"\bcommunity\s+(?P<secret>\S{4,})",
+            # key = value / key: value. The separator class also includes the
+            # prose forms of English and Dutch documents ("the password is X"),
+            # because that is how such documents are actually written; an
+            # [:=]-only pattern misses the common case.
+            r"\b(?:wachtwoord|password|passwd|pwd|secret|geheim|api[_-]?key|"
+            r"token|passphrase)\b\s*(?::|=|\|| is | wordt )\s*"
+            r"(?P<secret>\S{4,})",
+        ]
+    )
+    log_hits: bool = True  # counts and pattern names only, never the match
+
+
+@dataclass
+class ParsersConfig:
+    extensions: dict[str, ParserExtensionConfig] = field(default_factory=dict)
+    libreoffice_path: str = ""
+    min_file_size_bytes: int = 128
+    max_concurrent_parse: int = 1  # >1 = hash/parse/OCR in parallel worker processes
+    ocr: OcrConfig = field(default_factory=OcrConfig)
+    redaction: RedactionConfig = field(default_factory=RedactionConfig)
+
+    def enabled_extensions(self) -> list[str]:
+        return sorted(ext for ext, cfg in self.extensions.items() if cfg.enabled)
+
+
+@dataclass
+class ClassifierConfig:
+    backend: str = "ollama"
+    ollama_host: str = "http://127.0.0.1:11434"
+    model: str = "qwen3:14b"
+    temperature: float = 0.1
+    max_tokens: int = 256
+    confidence_threshold: float = 0.6
+    max_concurrent_classify: int = 3
+    excerpt_chars: int = 3000
+    keyword_pre_pass: bool = True
+    # Explicit context window per call. Without it Ollama allocates the model's
+    # FULL declared window and multiplies the KV cache by OLLAMA_NUM_PARALLEL,
+    # which can cost tens of GB for a window the classifier never uses. The
+    # prompt is roughly 2,200 tokens, so 8192 leaves ample margin.
+    # 0 = do not send.
+    num_ctx: int = 8192
+    # Constrain the LLM's `domain` field to the taxonomy through an Ollama JSON
+    # schema instead of free-form `format="json"`. This makes an invalid key
+    # impossible at the decoder rather than repairable afterwards. Turning it on
+    # or off changes `domain` for files whose key _resolve_key could not repair,
+    # which calls for a CLASSIFICATION_VERSION bump and a full
+    # re-classification. Check the "Key resolution [domain]" log line first: if
+    # `unresolved` is close to 0%, this buys nothing.
+    structured_output: bool = False
+
+
+@dataclass
+class PotentialDomainsConfig:
+    enabled: bool = True
+    log_file: str = "logs/potential-domains.log"
+    summary_file: str = "logs/potential-domains.csv"  # deduplicated review CSV; "" disables
+
+
+@dataclass
+class ScheduleConfig:
+    enabled: bool = True
+    cron: str = "0 1 * * *"
+    run_on_startup: bool = False
+
+
+@dataclass
+class StorageConfig:
+    database_path: str = "data/filesystem.db"
+    keep_previous_generations: int = 1
+
+
+@dataclass
+class EmbeddingsConfig:
+    model: str = "BAAI/bge-m3"
+    device: str = "auto"
+    max_seq_length: int = 384
+    batch_size: int = 32
+    chunk_max_chars: int = 2000
+    chunk_overlap_chars: int = 200
+    index_dir: str = "data"
+    index_prefix: str = "fsdocs"
+    embed_in_pipeline: bool = False
+    # Optional shared embedding server. When set, QUERY encoding goes over HTTP
+    # and the local sentence-transformers model is not loaded (saves a few GB
+    # per agent process). Empty = encode locally.
+    service_url: str = ""
+    # Route CORPUS embedding (the FAISS rebuild) through that same server so it
+    # can be GPU-offloaded. Requires service_url. Off by default: it changes
+    # which engine produces the vectors stored in the shard, so it is a
+    # deliberate per-machine choice. See rag.embedder.get_corpus_embedder().
+    service_for_rebuild: bool = False
+
+
+@dataclass
+class ResearchConfig:
+    enabled: bool = True
+    qa_backend: str = "auto"
+    qa_inference_url: str = "http://127.0.0.1:8005"
+    qa_inference_timeout_s: float = 120.0
+    top_k: int = 5
+    max_new_tokens: int = 300
+    chunk_char_limit: int = 700
+    auto_rebuild_index_after_pipeline: bool = True
+    max_concurrent_research: int = 1
+
+
+@dataclass
+class RecencyBoostConfig:
+    """Recent documents get a mild score bonus at search time.
+
+    Metadata-only: no re-embedding is needed, so it can be tuned freely without
+    a version bump.
+    """
+
+    enabled: bool = True
+    weight: float = 0.1  # max multiplicative bonus for a brand-new document
+    half_life_days: float = 365  # the bonus halves every N days of document age
+
+
+@dataclass
+class SearchConfig:
+    recency_boost: RecencyBoostConfig = field(default_factory=RecencyBoostConfig)
+
+
+@dataclass
+class LinksConfig:
+    style: str = "file-uri"  # "file-uri" | "unc" | "drive"
+    drive_to_unc: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class ServerConfig:
+    # Loopback by default. Only bind elsewhere behind the API gateway.
+    host: str = "127.0.0.1"
+    port: int = 7777
+    # Protects the operator endpoints (POST /api/run, /api/rebuild-index).
+    # Empty disables the check.
+    api_key: str = ""
+
+
+@dataclass
+class LoggingConfig:
+    level: str = "INFO"
+    format: str = "json"
+    file: str = "logs/filesystem.log"
+    max_bytes: int = 10_485_760
+    backup_count: int = 5
+
+
+@dataclass
+class Settings:
+    # Language of UI strings and LLM prompts: selects locales/<language>/ in this package.
+    language: str = DEFAULT_LANGUAGE
+    pipeline: PipelineConfig = field(default_factory=PipelineConfig)
+    sources: SourcesConfig = field(default_factory=SourcesConfig)
+    domains: DomainsConfig = field(default_factory=DomainsConfig)
+    routing: RoutingConfig = field(default_factory=RoutingConfig)
+    parsers: ParsersConfig = field(default_factory=ParsersConfig)
+    media: MediaConfig = field(default_factory=MediaConfig)
+    classifier: ClassifierConfig = field(default_factory=ClassifierConfig)
+    potential_domains: PotentialDomainsConfig = field(default_factory=PotentialDomainsConfig)
+    schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
+    storage: StorageConfig = field(default_factory=StorageConfig)
+    embeddings: EmbeddingsConfig = field(default_factory=EmbeddingsConfig)
+    research: ResearchConfig = field(default_factory=ResearchConfig)
+    search: SearchConfig = field(default_factory=SearchConfig)
+    links: LinksConfig = field(default_factory=LinksConfig)
+    server: ServerConfig = field(default_factory=ServerConfig)
+    logging: LoggingConfig = field(default_factory=LoggingConfig)
+    # File these settings were loaded from; set by load_config(), never read from YAML.
+    # Subprocesses (the index rebuild) receive it so they load the same configuration.
+    source_path: str = ""
+
+
+def message_catalog(language: str = DEFAULT_LANGUAGE) -> Catalog:
+    """The agent's message catalog (UI strings and prompts) for ``language``."""
+    return load_catalog(CATALOG_PACKAGE, language)
+
+
+def available_languages() -> list[str]:
+    """Languages this package ships a message catalog for, sorted."""
+    base = resources.files(CATALOG_PACKAGE).joinpath("locales")
+    if not base.is_dir():
+        return []
+    return sorted(
+        entry.name.removesuffix(".yaml")
+        for entry in base.iterdir()
+        if entry.is_dir() or entry.name.endswith(".yaml")
+    )
+
+
+def agent_dir() -> Path:
+    """Directory that holds this agent's ``config.yaml`` and ``config.example.yaml``.
+
+    In a source checkout (editable installs included) that is ``agents/filesystem/``, found
+    relative to this module. Otherwise it is ``<project root>/agents/filesystem``, where the
+    project root comes from :func:`polder_sdk.profile.project_root` (``POLDER_ROOT``, or the
+    nearest ancestor of the working directory that has a ``profiles/`` directory).
+    """
+    checkout = Path(__file__).resolve().parents[2]
+    if (checkout / EXAMPLE_CONFIG_NAME).is_file():
+        return checkout
+    return project_root() / "agents" / "filesystem"
+
+
+def resolve_config_path(
+    explicit: str | Path | None = None, *, directory: Path | None = None
+) -> Path:
+    """Pick the configuration file according to the load order in the module docstring.
+
+    Args:
+        explicit: a path given by the caller; relative paths resolve against the working
+            directory, like any command-line path.
+        directory: the agent directory to look in for steps 3 and 4 (default: :func:`agent_dir`).
+
+    Raises:
+        FileNotFoundError: if no step yields a file. An explicit or environment path that
+            does not exist is reported by :func:`load_config`.
+    """
+    if explicit:
+        return Path(explicit)
+    from_env = os.environ.get(ENV_CONFIG, "").strip()
+    if from_env:
+        return Path(from_env)
+    base = directory if directory is not None else agent_dir()
+    local = base / LOCAL_CONFIG_NAME
+    if local.is_file():
+        return local
+    example = base / EXAMPLE_CONFIG_NAME
+    if example.is_file():
+        logger.warning(
+            "No %s in %s and %s is not set: using the example configuration %s. "
+            "Copy it to %s and adjust it for this installation.",
+            LOCAL_CONFIG_NAME,
+            base,
+            ENV_CONFIG,
+            example,
+            local,
+        )
+        return example
+    raise FileNotFoundError(
+        f"No configuration found: pass --config, set {ENV_CONFIG}, or create {local} "
+        f"(for example by copying {EXAMPLE_CONFIG_NAME})"
+    )
+
+
+def _build_dataclass(cls: Any, data: dict[str, Any] | None) -> Any:
+    """Build a dataclass from a dict, ignoring unknown keys."""
+    if data is None:
+        return cls()
+    valid_fields = {f.name for f in cls.__dataclass_fields__.values()}
+    filtered = {k: v for k, v in data.items() if k in valid_fields}
+    return cls(**filtered)
+
+
+def _anchor(value: str, base: Path) -> str:
+    """Resolve a relative path from the configuration file against ``base``."""
+    if not value or value == ":memory:":
+        return value
+    path = Path(value)
+    return value if path.is_absolute() else str(base / path)
+
+
+def _validate_language(value: Any) -> str:
+    """Normalize ``language`` and make sure a catalog exists for it."""
+    language = str(value or DEFAULT_LANGUAGE).strip().lower()
+    available = available_languages()
+    if language not in available:
+        raise ValueError(
+            f"language {language!r} has no message catalog; available: {', '.join(available)}"
+        )
+    return language
+
+
+def load_config(config_path: str | Path | None = None) -> Settings:
+    """Load the configuration, resolving ``${VAR}`` references and the system profile.
+
+    Args:
+        config_path: the configuration file. When omitted, the load order in the module
+            docstring applies.
+
+    Raises:
+        FileNotFoundError: the configuration file or the taxonomy file it names is missing.
+        polder_sdk.env.UnresolvedEnvVarError: a required ``${VAR}`` is not set.
+        ValueError: the file is not a mapping, the taxonomy is empty, or ``language`` has no
+            message catalog.
+    """
+    path = resolve_config_path(config_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Config file not found: {path}")
+    base = path.resolve().parent
+
+    with open(path, encoding="utf-8") as f:
+        loaded = yaml.safe_load(f) or {}
+    if not isinstance(loaded, dict):
+        raise ValueError(f"{path}: the top level must be a mapping")
+
+    resolved = resolve_env_refs(loaded)
+
+    # System profile overlay, applied AFTER env resolution so a profile value is
+    # never itself subject to ${VAR} substitution. Without POLDER_PROFILE this
+    # returns the mapping unchanged.
+    raw: dict[str, Any] = apply_overlay(resolved, PROFILE_COMPONENT) or {}
+
+    sources_data = raw.get("sources", {}) or {}
+    roots = [_build_dataclass(SourceRootConfig, r) for r in sources_data.get("roots", []) or []]
+    for root in roots:
+        root.path = _anchor(root.path, base)
+    sources = SourcesConfig(
+        roots=roots,
+        exclude_patterns=sources_data.get("exclude_patterns", []),
+        follow_symlinks=sources_data.get("follow_symlinks", False),
+        max_file_size_mb=sources_data.get("max_file_size_mb", 100),
+    )
+
+    domains_data = raw.get("domains", {}) or {}
+    fallback_domain = domains_data.get("fallback_domain", DomainsConfig.fallback_domain)
+    known_file = domains_data.get("known_file", "")
+    if known_file:
+        known_path = Path(_anchor(known_file, base))
+        with open(known_path, encoding="utf-8") as f:
+            known_raw = yaml.safe_load(f) or {}
+        known_list = known_raw.get("known", []) if isinstance(known_raw, dict) else []
+        if not known_list:
+            raise ValueError(
+                f"{known_path} has no 'known' domain list (or it is empty): the "
+                f"classifier would silently send every file to '{fallback_domain}'"
+            )
+    else:
+        known_list = domains_data.get("known", [])
+    domains = DomainsConfig(
+        fallback_domain=fallback_domain,
+        known_file=known_file,
+        known=[_build_dataclass(DomainConfig, d) for d in known_list],
+    )
+
+    parsers_data = raw.get("parsers", {}) or {}
+    parsers = ParsersConfig(
+        extensions={
+            ext: _build_dataclass(ParserExtensionConfig, cfg)
+            for ext, cfg in (parsers_data.get("extensions", {}) or {}).items()
+        },
+        libreoffice_path=parsers_data.get("libreoffice_path", ""),
+        min_file_size_bytes=parsers_data.get("min_file_size_bytes", 128),
+        max_concurrent_parse=parsers_data.get("max_concurrent_parse", 1),
+        ocr=_build_dataclass(OcrConfig, parsers_data.get("ocr")),
+        redaction=_build_dataclass(RedactionConfig, parsers_data.get("redaction")),
+    )
+
+    # The media store is written by pipeline workers and read by the server: two
+    # entrypoints that may run with different working directories.
+    media = _build_dataclass(MediaConfig, raw.get("media"))
+    media.dir = _anchor(media.dir, base)
+
+    links_data = raw.get("links", {}) or {}
+    links = LinksConfig(
+        style=links_data.get("style", "file-uri"),
+        drive_to_unc=links_data.get("drive_to_unc", {}) or {},
+    )
+
+    search_data = raw.get("search", {}) or {}
+    search = SearchConfig(
+        recency_boost=_build_dataclass(RecencyBoostConfig, search_data.get("recency_boost")),
+    )
+
+    # Anchoring index_dir matters most: a rebuild started from another working
+    # directory would otherwise miss the existing shards, re-embed the whole
+    # corpus, and write a stray data/ tree wherever the command happened to run.
+    embeddings = _build_dataclass(EmbeddingsConfig, raw.get("embeddings"))
+    embeddings.index_dir = _anchor(embeddings.index_dir, base)
+
+    storage = _build_dataclass(StorageConfig, raw.get("storage"))
+    storage.database_path = _anchor(storage.database_path, base)
+
+    potential_domains = _build_dataclass(PotentialDomainsConfig, raw.get("potential_domains"))
+    potential_domains.log_file = _anchor(potential_domains.log_file, base)
+    potential_domains.summary_file = _anchor(potential_domains.summary_file, base)
+
+    logging_cfg = _build_dataclass(LoggingConfig, raw.get("logging"))
+    logging_cfg.file = _anchor(logging_cfg.file, base)
+
+    return Settings(
+        language=_validate_language(raw.get("language")),
+        pipeline=_build_dataclass(PipelineConfig, raw.get("pipeline")),
+        sources=sources,
+        domains=domains,
+        routing=_build_dataclass(RoutingConfig, raw.get("routing")),
+        parsers=parsers,
+        media=media,
+        classifier=_build_dataclass(ClassifierConfig, raw.get("classifier")),
+        potential_domains=potential_domains,
+        schedule=_build_dataclass(ScheduleConfig, raw.get("schedule")),
+        storage=storage,
+        embeddings=embeddings,
+        research=_build_dataclass(ResearchConfig, raw.get("research")),
+        search=search,
+        links=links,
+        server=_build_dataclass(ServerConfig, raw.get("server")),
+        logging=logging_cfg,
+        source_path=str(path.resolve()),
+    )
