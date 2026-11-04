@@ -1,0 +1,309 @@
+"""Tests for the OCR cache in the attachment harvest.
+
+The MediaStore is content-addressed, so the same image bytes always land on
+the same `media_id`. Re-parsing an unchanged backup must therefore reuse the
+cached OCR text instead of paying for Tesseract a second time — and must
+produce byte-identical `full_text`, which is what keeps this change free of an
+`EXTRACTION_VERSION` bump.
+
+Tesseract itself is never invoked: `pytesseract.image_to_string` is replaced by
+a counting stub, so these tests pass with or without the binary installed. Only
+synthetic bytes are used.
+"""
+
+from __future__ import annotations
+
+import io
+import random
+import zipfile
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from polder_agent_jira.config import MediaConfig, Settings, StorageConfig
+from polder_agent_jira.fetcher.zip_fetcher import ZipFetcher, ocr_params_fingerprint
+from polder_agent_jira.storage.database import Database
+from polder_sdk.mediastore import OCR_SIDECAR_SUFFIX, MediaStore
+
+OCR_TEXT = "ERROR 500"
+PROJECT_ID = "10000"
+ISSUE_ID = "20001"
+ATTACHMENT_ID = "30001"
+
+ENTITIES_XML = f"""<?xml version="1.0" encoding="UTF-8"?>
+<entity-engine-xml>
+  <Project id="{PROJECT_ID}" key="TEST" name="Test project" lead="alice"/>
+  <IssueType id="1" name="Bug"/>
+  <Status id="1" name="Open"/>
+  <Priority id="3" name="Medium"/>
+  <Issue id="{ISSUE_ID}" key="TEST-1" project="{PROJECT_ID}" type="1" status="1"
+         priority="3" reporter="alice" assignee="bob"
+         summary="Error" description="See !screen_shot_1.png|thumbnail!."
+         created="2026-01-01 10:00:00.0" updated="2026-01-02 11:00:00.0"/>
+  <FileAttachment id="{ATTACHMENT_ID}" issue="{ISSUE_ID}"
+                  filename="screen_shot_1.png" mimetype="image/png"/>
+</entity-engine-xml>
+"""
+
+
+class OcrSpy:
+    """Counting stand-in for `pytesseract.image_to_string`."""
+
+    def __init__(self, text: str = OCR_TEXT) -> None:
+        self.text = text
+        self.calls = 0
+        self.error: Exception | None = None
+
+    def __call__(self, *args, **kwargs) -> str:
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        return self.text
+
+
+def _noise_png(width: int = 120, height: int = 120, seed: int = 5) -> bytes:
+    from PIL import Image
+
+    raw = random.Random(seed).randbytes(width * height * 3)
+    buf = io.BytesIO()
+    Image.frombytes("RGB", (width, height), raw).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _build_backup_zip(target_dir: Path) -> Path:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = target_dir / "backup-test.zip"
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("entities.xml", ENTITIES_XML)
+        zf.writestr(
+            f"attachments/{PROJECT_ID}/{ISSUE_ID}/{ATTACHMENT_ID}",
+            _noise_png(),
+        )
+    return zip_path
+
+
+def _settings(media_root: Path, **overrides) -> Settings:
+    return Settings(
+        storage=StorageConfig(database_path=":memory:"),
+        media=MediaConfig(dir=str(media_root), **overrides),
+    )
+
+
+@pytest.fixture(autouse=True)
+def pinned_tesseract_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin the engine version so the fingerprint does not depend on the host."""
+    monkeypatch.setattr("polder_agent_jira.fetcher.zip_fetcher._TESS_VERSION", "5.0.0-test")
+
+
+@pytest.fixture
+def spy(monkeypatch: pytest.MonkeyPatch) -> OcrSpy:
+    import pytesseract
+
+    stub = OcrSpy()
+    monkeypatch.setattr(pytesseract, "image_to_string", stub)
+    return stub
+
+
+@pytest.fixture
+def db() -> Iterator[Database]:
+    database = Database(":memory:")
+    database.initialize()
+    yield database
+    database.close()
+
+
+def _full_text(database: Database) -> str:
+    row = database._get_conn().execute("SELECT full_text FROM issues").fetchone()
+    return row["full_text"]
+
+
+def _media_id(database: Database) -> str:
+    return database._get_conn().execute("SELECT media_id FROM media").fetchone()["media_id"]
+
+
+def test_first_parse_runs_ocr_and_writes_the_sidecar(
+    tmp_path: Path,
+    db: Database,
+    spy: OcrSpy,
+) -> None:
+    exports = tmp_path / "exports"
+    _build_backup_zip(exports)
+    media_root = tmp_path / "media"
+
+    fetcher = ZipFetcher(_settings(media_root), db, exports_dir=exports)
+    fetcher.fetch()
+
+    assert spy.calls == 1
+    assert fetcher.media_counters.ocr_ran == 1
+    assert fetcher.media_counters.ocr_cache_hits == 0
+
+    media_id = _media_id(db)
+    sidecar = media_root / media_id[:2] / f"{media_id}{OCR_SIDECAR_SUFFIX}"
+    assert sidecar.is_file()
+    assert (
+        MediaStore(media_root).get_ocr(
+            media_id,
+            params=ocr_params_fingerprint(),
+        )
+        == OCR_TEXT
+    )
+
+
+def test_second_parse_reuses_the_cache_and_keeps_full_text_identical(
+    tmp_path: Path,
+    db: Database,
+    spy: OcrSpy,
+) -> None:
+    exports = tmp_path / "exports"
+    _build_backup_zip(exports)
+    settings = _settings(tmp_path / "media")
+
+    first = ZipFetcher(settings, db, exports_dir=exports)
+    first.fetch()
+    text_before = _full_text(db)
+    assert spy.calls == 1
+
+    # Make the engine explode: a second parse may not reach it at all.
+    spy.error = OSError("tesseract must not be called again")
+    second = ZipFetcher(settings, db, exports_dir=exports)
+    second.fetch()
+
+    assert spy.calls == 1, "Tesseract ran zero times on the second parse"
+    assert second.media_counters.ocr_cache_hits == 1
+    assert second.media_counters.ocr_ran == 0
+    assert _full_text(db) == text_before, "cached OCR must keep full_text identical"
+
+
+def test_empty_ocr_result_is_cached_too(
+    tmp_path: Path,
+    db: Database,
+    spy: OcrSpy,
+) -> None:
+    """An image without readable text must not be re-OCR'd every run."""
+    spy.text = "   "
+    exports = tmp_path / "exports"
+    _build_backup_zip(exports)
+    settings = _settings(tmp_path / "media")
+
+    ZipFetcher(settings, db, exports_dir=exports).fetch()
+    assert spy.calls == 1
+
+    second = ZipFetcher(settings, db, exports_dir=exports)
+    second.fetch()
+
+    assert spy.calls == 1
+    assert second.media_counters.ocr_cache_hits == 1
+    assert _media_id(db)  # image itself is still stored
+
+
+def test_engine_failure_is_not_cached(
+    tmp_path: Path,
+    db: Database,
+    spy: OcrSpy,
+) -> None:
+    """A crashed Tesseract must not be recorded as 'this image has no text'."""
+    spy.error = OSError("tesseract is not installed")
+    exports = tmp_path / "exports"
+    _build_backup_zip(exports)
+    settings = _settings(tmp_path / "media")
+
+    ZipFetcher(settings, db, exports_dir=exports).fetch()
+    assert spy.calls == 1
+
+    media_id = _media_id(db)
+    assert (
+        MediaStore(tmp_path / "media").get_ocr(
+            media_id,
+            params=ocr_params_fingerprint(),
+        )
+        is None
+    )
+
+    spy.error = None
+    second = ZipFetcher(settings, db, exports_dir=exports)
+    second.fetch()
+
+    assert spy.calls == 2, "the failure must not have poisoned the cache"
+    assert second.media_counters.ocr_ran == 1
+    assert second.media_counters.ocr_cache_hits == 0
+
+
+def test_changed_ocr_parameters_invalidate_the_cache(
+    tmp_path: Path,
+    db: Database,
+    spy: OcrSpy,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exports = tmp_path / "exports"
+    _build_backup_zip(exports)
+    settings = _settings(tmp_path / "media")
+
+    ZipFetcher(settings, db, exports_dir=exports).fetch()
+    assert spy.calls == 1
+
+    # A different language set produces a different fingerprint.
+    monkeypatch.setattr("polder_agent_jira.fetcher.zip_fetcher._TESS_LANG", "deu")
+    second = ZipFetcher(settings, db, exports_dir=exports)
+    second.fetch()
+
+    assert spy.calls == 2
+    assert second.media_counters.ocr_cache_hits == 0
+    assert second.media_counters.ocr_ran == 1
+
+
+def test_fingerprint_names_engine_language_and_psm() -> None:
+    fingerprint = ocr_params_fingerprint()
+    assert fingerprint.startswith("tesseract-")
+    assert "eng+nld" in fingerprint
+    assert "--psm 6" in fingerprint
+
+
+def test_ocr_disabled_never_touches_the_cache(
+    tmp_path: Path,
+    db: Database,
+    spy: OcrSpy,
+) -> None:
+    exports = tmp_path / "exports"
+    _build_backup_zip(exports)
+    media_root = tmp_path / "media"
+
+    fetcher = ZipFetcher(
+        _settings(media_root, ocr_enabled=False),
+        db,
+        exports_dir=exports,
+    )
+    fetcher.fetch()
+
+    assert spy.calls == 0
+    assert fetcher.media_counters.ocr_ran == 0
+    assert fetcher.media_counters.ocr_cache_hits == 0
+    media_id = _media_id(db)
+    assert not (media_root / media_id[:2] / f"{media_id}{OCR_SIDECAR_SUFFIX}").exists()
+
+
+def test_the_tesseract_binary_comes_from_the_configuration(
+    tmp_path: Path, db: Database, spy: OcrSpy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """media.tesseract_path selects the binary; empty means a PATH lookup."""
+    import pytesseract
+
+    from polder_agent_jira.fetcher import zip_fetcher
+
+    # Restore both module globals afterwards, whichever pytesseract is in use.
+    monkeypatch.setattr(zip_fetcher, "_tesseract_cmd", zip_fetcher._tesseract_cmd)
+    monkeypatch.setattr(
+        pytesseract.pytesseract, "tesseract_cmd", pytesseract.pytesseract.tesseract_cmd
+    )
+    exports = tmp_path / "exports"
+    _build_backup_zip(exports)
+
+    custom = "/opt/ocr/bin/tesseract"
+    ZipFetcher(
+        _settings(tmp_path / "media", tesseract_path=custom), db, exports_dir=exports
+    ).fetch()
+    assert spy.calls == 1
+    assert pytesseract.pytesseract.tesseract_cmd == custom
+
+    ZipFetcher(_settings(tmp_path / "other-media"), db, exports_dir=exports)
+    assert zip_fetcher._tesseract_cmd == "tesseract"

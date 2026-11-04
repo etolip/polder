@@ -1,0 +1,48 @@
+[project]
+name = "polder-agent-confluence"
+version = "0.0.1"
+description = "Polder agent that indexes wiki space exports (Confluence XML/ZIP, PDF spaces, loose files) for retrieval."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+authors = [{ name = "The Polder Authors" }]
+dependencies = [
+  "beautifulsoup4>=4.12",
+  "defusedxml>=0.7",
+  "faiss-cpu>=1.8",
+  "fastapi>=0.115",
+  "httpx>=0.27",
+  "lxml>=5.0",
+  "markdownify>=0.11",
+  "numpy>=1.26",
+  "polder-sdk[media]",
+  "pydantic>=2.0",
+  "pypdf>=4.0",
+  "python-docx>=1.0",
+  "python-json-logger>=2.0",
+  "pyyaml>=6.0",
+  "tenacity>=8.0",
+  "tqdm>=4.66",
+  "uvicorn>=0.30",
+]
+
+[project.optional-dependencies]
+# In-process embeddings and generation (otherwise the shared embedding and inference servers are used).
+local-models = ["accelerate>=0.27", "sentence-transformers>=3.0", "sentencepiece>=0.1.99", "torch>=2.4", "transformers>=4.40"]
+# OCR for images in attachments (also needs the Tesseract binary).
+ocr = ["pytesseract>=0.3.13"]
+
+[project.scripts]
+polder-confluence-server = "polder_agent_confluence.cli.run_server:main"
+polder-confluence-pipeline = "polder_agent_confluence.cli.run_pipeline:main"
+polder-confluence-rebuild-index = "polder_agent_confluence.cli.rebuild_index:main"
+
+[project.urls]
+Homepage = "https://github.com/polder-ai/polder"
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/polder_agent_confluence"]

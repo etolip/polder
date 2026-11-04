@@ -1,0 +1,207 @@
+# Confluence agent configuration: a complete, runnable example.
+#
+# Copy this file to config.yaml (gitignored) and adjust it, or point
+# POLDER_CONFLUENCE_CONFIG at your own file. Load order: --config, then
+# POLDER_CONFLUENCE_CONFIG, then config.yaml, then this file (with a warning).
+#
+# Secrets and host-specific values are ${ENV_VAR} references. An unset variable
+# without a default (${VAR:-default}) stops the process at startup.
+# Relative paths resolve against the directory of this file.
+
+# Language of the web UI, the answer prompt, and the fixed answers: en or nl
+# (locales/<language>/ in the package).
+language: "en"
+
+pipeline:
+  name: "Polder Confluence agent"         # title of the web UI
+  run_on_startup: false
+  # Space exports: Confluence XML/ZIP space exports, or an export snapshot with a
+  # manifest.json. The pipeline's --exports-dir option overrides it.
+  exports_dir: "exports"
+
+# --- Known spaces ---------------------------------------------------------------
+# The space key of a ZIP export is derived from its entities.xml (or the ZIP
+# file name as a fallback), so this list is documentation and a reference for
+# keyword_routing below. Replace the examples with your own spaces.
+spaces:
+  known:
+    - key: "HANDBOOK"
+      name: "Employee handbook"
+    - key: "ENG"
+      name: "Engineering"
+    - key: "OPS"
+      name: "IT operations"
+    - key: "SUPPORT"
+      name: "Service desk"
+
+# --- Keyword routing: which keywords send a question to which spaces ------------
+# Keywords match as case-insensitive substrings of the question, so prefer
+# distinctive words over short ones. fallback_all_spaces: true searches ALL
+# spaces when no keyword matches, or when none of the routed spaces has a
+# shard yet, so a route to a space that does not exist is harmless.
+keyword_routing:
+  fallback_all_spaces: true
+  routes:
+    - keywords: ["onboarding", "vacation", "leave", "expense", "benefits", "handbook"]
+      spaces: ["HANDBOOK"]
+    - keywords: ["deployment", "pipeline", "repository", "code review", "database",
+                 "schema", "api", "frontend", "backend"]
+      spaces: ["ENG"]
+    - keywords: ["server", "network", "vpn", "backup", "monitoring", "laptop",
+                 "password", "access"]
+      spaces: ["OPS"]
+    - keywords: ["service desk", "ticket", "outage", "incident", "support"]
+      spaces: ["SUPPORT"]
+
+# --- Confluence REST API sync: OFF by default (offline by default) --------------
+# Set api.enabled: true and run `polder-confluence-pipeline --sync-api` to sync
+# incrementally from your Confluence instance. Credentials come from the
+# environment; the defaults keep this example runnable without them.
+api:
+  enabled: false
+  base_url: "https://wiki.example.test"
+  username: "${POLDER_CONFLUENCE_API_USER:-}"
+  token: "${POLDER_CONFLUENCE_API_TOKEN:-}"
+  timeout_seconds: 30
+  max_retries: 3
+  request_delay_seconds: 0.5
+  incremental: true
+
+storage:
+  database_path: "data/confluence.db"
+
+# --- Clickable page links --------------------------------------------------------
+# Built at query time as {base_url}/display/{SPACE}/{Title} (or
+# {base_url}/pages/viewpage.action?pageId={page_id} for attachments) when a page
+# carried no URL of its own in the export. Nothing is stored in the shards, so a
+# changed base_url works right away, without a re-ingest. Empty = no links.
+deeplink:
+  base_url: "https://wiki.example.test"
+
+# --- Images from page attachments ------------------------------------------------
+# Bytes are stored content-addressed in media.dir (reproducible from the
+# exports); the media/media_refs tables in SQLite hold the bookkeeping.
+media:
+  dir: "data/media"
+  # Relevance floor for images: a source scoring below this fraction of the
+  # best score still delivers its text, but not its images, because a wrong
+  # screenshot misleads more than no screenshot. Relative, because scores are
+  # not comparable between questions. 0 disables the floor; tune it on an
+  # evaluation set before turning it on.
+  min_score_ratio_for_images: 0.0
+  # Harvest filters: files or dimensions that are too small are icons or decoration.
+  min_bytes: 5120
+  max_bytes: 10485760                     # 10 MB
+  # Pixel ceiling before any full decode. max_bytes says nothing about what a
+  # decode costs: a flat 10000x7000 diagram stays well under 10 MB and expands
+  # to hundreds of MB of RGB. 80 MP is ~240 MB of RGB, just below Pillow's own
+  # MAX_IMAGE_PIXELS, so this counted and logged check fires first. 0 disables
+  # the guard. Lowering it below the largest image in your corpus changes
+  # full_text and then calls for an EXTRACTION_VERSION bump.
+  max_pixels: 80000000                    # 80 MP
+  min_dimensions: 64                      # width AND height in pixels
+  allowed_ext: ["png", "jpg", "jpeg", "gif", "webp", "svg"]
+  max_per_source: 4                       # images[] cap per chunk in /search and /ask
+  # An image that occurs in MORE than this many distinct sources is house
+  # style (a logo, a letterhead) and is dropped from answers. Applied at query
+  # time, so changing it costs no re-ingest. 0 disables the filter.
+  boilerplate_ref_threshold: 20
+
+# --- OCR: only the optional VLM second pass --------------------------------------
+# Tesseract itself (found through PATH, languages eng+nld, psm 6) is fixed in
+# processor/content_extractor.py on purpose: moving it into configuration would
+# invalidate every cached OCR text. The VLM pass (a local Ollama vision model)
+# only runs for images where Tesseract extracts next to nothing: Tesseract is
+# ALWAYS the first pass, and the VLM only runs when the stripped Tesseract text
+# is shorter than vlm_min_tesseract_chars. Turning it on changes full_text, so
+# it calls for an EXTRACTION_VERSION bump and a re-ingest.
+ocr:
+  vlm_enabled: false
+  vlm_host: "http://localhost:11434"
+  vlm_model: "qwen3-vl:8b"
+  vlm_min_tesseract_chars: 32             # shorter Tesseract text triggers the VLM
+  vlm_timeout_s: 120                      # per image
+  # Language of the short description the VLM appends after its verbatim
+  # transcription (the transcription itself is never translated).
+  vlm_description_language: "English"
+
+# --- Loose document files ---------------------------------------------------------
+# Standalone documents (PDF/DOCX/...) placed directly in the exports directory,
+# outside a ZIP, for spaces that cannot be exported as Confluence ZIP/XML. Each
+# file is indexed as one page in space_key.
+loose_files:
+  enabled: false
+  space_key: "DOCS"
+  space_name: "Loose documents"
+
+# --- Search behavior after the vector search -------------------------------------
+# Document context (Confluence labels and the page hierarchy) counts in the
+# ranking: a page that names a product only in a label can still be found by a
+# question that names it.
+retrieval:
+  # The bonus works on k * candidate_factor hits per shard, and only then is
+  # the list cut to k. Without that wider window the page the bonus should
+  # rescue is gone before the bonus counts.
+  candidate_factor: 5
+  boost:
+    # Conservative defaults that lift a labeled page by a few ranks without
+    # outvoting a clearly better content match. Tune them on your own corpus.
+    # A heavier ancestor bonus tends to hurt: sibling pages under the same
+    # parent rise just as much. All zeros disable the bonus.
+    label: 0.08                           # per label the question names
+    ancestor: 0.02                        # per ancestor page the question names
+    kind: 0.02                            # per kind/type the question names
+    cap: 0.15                             # maximum total bonus, so loose labels
+                                          # never outvote a strong content hit
+
+embeddings:
+  model: "BAAI/bge-m3"
+  device: "auto"                          # auto | mps | cuda | cpu
+  max_seq_length: 512
+  batch_size: 32
+  chunk_max_chars: 2000
+  chunk_overlap_chars: 200
+  # Shards: data/confluence_{space_key}.faiss + data/confluence_meta_{space_key}.json
+  index_dir: "data"
+  index_prefix: "confluence"
+  embed_in_pipeline: false                # keep false: embedding runs in the rebuild subprocess
+  # Shared embedding server for query encoding. Empty = load the model
+  # in-process (needs the local-models extra). Verify parity with the local
+  # model before relying on it.
+  service_url: "http://127.0.0.1:8010"
+  # Also send corpus embedding (the shard rebuild) to that server, for example
+  # to use its GPU. It changes which engine produces the stored vectors, so
+  # verify parity (long texts included) before turning it on.
+  service_for_rebuild: false
+
+# --- Answer synthesis (/ask) -------------------------------------------------------
+research:
+  enabled: true
+  # "auto" picks the inference server when qa_inference_url is set; the
+  # in-process models below are then unused offline fallbacks.
+  qa_backend: "auto"                      # auto | inference_server | transformers | llama_cpp
+  qa_inference_url: "http://127.0.0.1:8005"   # OpenAI-compatible inference server
+  qa_inference_timeout_s: 120.0
+  # Offline fallbacks (relative to this file): a Hugging Face transformers
+  # model directory and an optional GGUF file for CPU-only machines.
+  qa_model_path: "../../models/local-llm-qwen3.5-4b"
+  qa_model_gguf_path: ""
+  qa_device: "auto"                       # auto | mps | cuda | cpu
+  qa_dtype: "auto"                        # auto: bfloat16 on MPS, float16 on CUDA, float32 on CPU
+  top_k: 4                                # chunks sent to the LLM
+  max_new_tokens: 200
+  chunk_char_limit: 400                   # characters per chunk in the prompt
+  auto_rebuild_index_after_pipeline: true
+  max_concurrent_research: 1
+
+# --- Server ----------------------------------------------------------------------------
+server:
+  host: "127.0.0.1"                       # loopback only; any other address is refused
+  port: 8888                              # agents.confluence.endpoint in polder.example.yaml
+
+logging:
+  level: "INFO"
+  format: "json"                          # json | text (file handler; the console is always text)
+  file: "logs/confluence.log"
+  max_bytes: 10485760                     # 10 MB
+  backup_count: 5

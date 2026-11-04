@@ -1,0 +1,75 @@
+"""Pipeline versioning for the Confluence agent.
+
+Two independent version numbers allow granular reprocessing:
+
+- EXTRACTION_VERSION: bump when xml_parser.py or content_extractor.py changes
+  in a way that alters full_text. Effect: every page is extracted again and
+  embedded_text_hash is set to NULL.
+
+- EMBEDDING_VERSION: bump when the chunking strategy (polder_sdk.chunking),
+  the embedding model, or embeddings.chunk_max_chars changes. Effect: every
+  FAISS shard is wiped and rebuilt.
+
+Do not bump for UI, server, logging, or retry changes, or for refactors that
+leave full_text unchanged.
+
+Every bump MUST add a dated entry to the matching history below.
+"""
+
+EXTRACTION_VERSION: int = 3
+EMBEDDING_VERSION: int = 3
+
+EXTRACTION_VERSION_HISTORY: dict[int, str] = {
+    1: (
+        "Initial versioning. xml_parser.py + content_extractor.py baseline, "
+        "replacing a monolithic ingestion and embedding script. "
+        "Per-space FAISS shards introduced. (2026-04-10)"
+    ),
+    2: (
+        "Images in RAG, phase 1. Page bodies now carry inline C1 image markers "
+        "('[afbeelding: file.png — OCR-excerpt]', a legacy marker spelling kept "
+        "for index compatibility) at the original image position, so attachment "
+        "OCR text is embedded in context instead of only as a standalone "
+        "attachment row. Image bytes are harvested into the content-addressed "
+        "MediaStore (media/media_refs tables). PDF/DOCX attachment text becomes "
+        "indexable as its own document (O5). (2026-08-11)"
+    ),
+    3: (
+        "Historical page and attachment revisions are no longer ingested. A "
+        "Confluence backup stores every revision as its own Page object, body "
+        "included; only the live one lacks an 'originalVersion' property. In "
+        "one measured space export, most Page objects turned out to be "
+        "revisions rather than real pages, and those near-identical copies "
+        "outranked the live page at query time. Drafts and deleted pages are "
+        "skipped too. ZipFetcher now prunes pages the export no longer holds, "
+        "so the revision rows actually leave the database. (2026-08-14)"
+    ),
+}
+
+EMBEDDING_VERSION_HISTORY: dict[int, str] = {
+    1: (
+        "Initial versioning. BAAI/bge-m3, chunk_max_chars=2000, "
+        "paragraph split + title prefix pattern. Per-space sharding. (2026-04-10)"
+    ),
+    2: (
+        "Document context in the shards. Every chunk of a labeled page now "
+        "carries a 'Labels: …' line in its header, and the chunk record holds "
+        "a 'context' block with the labels and the ancestor chain. On a test "
+        "question whose answer page names the product only in a label, the "
+        "header line alone lifted that page by several ranks, and the ranking "
+        "bonus in polder_sdk.retrieval_boost does the rest. Only pages that "
+        "actually carry labels change text, so the rebuild reuses every other "
+        "vector. Ancestors stay out of the text on purpose: in testing they "
+        "diluted the label signal and lowered the target page's score. "
+        "(2026-08-14)"
+    ),
+    3: (
+        "Chunking splits oversized paragraphs instead of truncating them "
+        "(polder_sdk.chunking). 'para[:chunk_max_chars]' dropped the tail of "
+        "every long paragraph rather than making it a second chunk, which "
+        "removed a substantial amount of text from the index. Only documents "
+        "that actually hold an oversized paragraph change text, so the rebuild "
+        "reuses every other vector. A coverage fix, not a ranking fix. "
+        "(2026-08-14)"
+    ),
+}

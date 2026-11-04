@@ -34,7 +34,7 @@ hazards they bring on macOS) into a pipeline process.
 
 Usage:
     from polder_sdk.profile import apply_overlay
-    raw = apply_overlay(raw, "confluence-agent")
+    raw = apply_overlay(raw, "confluence")
 """
 
 from __future__ import annotations
@@ -298,7 +298,7 @@ def apply_overlay(
         raw: the parsed base config. Returned unchanged when no profile is
             active, so existing behavior is preserved exactly.
         component: the component key inside ``components:``; use the folder
-            name (``confluence-agent``, ``legislation-agent``, ...).
+            id (``confluence``, ``filesystem``, ``jira``, ...).
         profile: pre-loaded profile; loaded from the environment when None.
 
     Returns:

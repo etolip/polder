@@ -28,11 +28,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   country of origin and dispatch from PDFs). Configuration lives in the root `polder.example.yaml`.
 - `polder-sdk`: `net.require_loopback`, and an optional `model` name for the inference clients.
 
+- `polder-agent-confluence`: wiki-export agent (Confluence XML/ZIP, PDF spaces, loose files, optional
+  REST sync) with per-space shards, media and OCR, English and Dutch catalogs.
+- `polder-agent-jira`: issue-tracker backup agent (Jira XML) with per-project shards, attachments and
+  OCR, English and Dutch catalogs.
+
 ### Security
 
 - Fusion escapes the user question and the previous answer like retrieved snippets, so neither can
   close its prompt envelope.
 - Internal services refuse to start on a non-loopback host.
+- The confluence and jira agents' web pages escape every interpolated value (previously titles,
+  answers, and URLs could inject HTML), and jira search no longer blocks the event loop.
 - `@polder-ai/shared-types` TypeScript package with the draft v1 search hit contract.
 - Public-hygiene check that blocks private IP addresses, non-example email addresses, and Windows
   drive paths from being committed.

@@ -1,0 +1,161 @@
+# Jira agent configuration: a complete, runnable example.
+#
+# Copy this file to config.yaml (gitignored) and adjust it, or point
+# POLDER_JIRA_CONFIG at your own file. Load order: --config, then
+# POLDER_JIRA_CONFIG, then config.yaml, then this file (with a warning).
+#
+# Secrets and host-specific values are ${ENV_VAR} references. An unset variable
+# without a default (${VAR:-default}) stops the process at startup.
+# Relative paths resolve against the directory of this file.
+
+# Language of the HTML page, the answer prompt, and the fixed answers: en or nl
+# (locales/<language>/ in the package).
+language: "en"
+
+pipeline:
+  name: "Polder Jira agent"              # title of the HTML page and the API
+  run_on_startup: false
+  # Jira system XML backup ZIPs (Administration > System > Backup system).
+  exports_dir: "exports"
+
+# Known Jira projects. Project keys are also derived from entities.xml during
+# parsing, so this list only adds display names.
+projects:
+  known:
+    - key: "PROJ"
+      name: "General project"
+    - key: "OPS"
+      name: "IT operations"
+    - key: "HR"
+      name: "People and HR"
+
+# Keyword routing: which query keywords select which project shards.
+# fallback_all_projects: true  -> no keyword match searches ALL shards.
+# fallback_all_projects: false -> strict mode, no match means no result.
+keyword_routing:
+  fallback_all_projects: true
+  routes:
+    - keywords: ["server", "network", "vpn", "deployment", "kubernetes", "docker",
+                 "ci/cd", "infrastructure", "monitoring", "incident", "outage",
+                 "postmortem", "downtime"]
+      projects: ["OPS"]
+    - keywords: ["onboarding", "leave", "payroll", "vacancy", "hiring"]
+      projects: ["HR"]
+
+# Deep links for source citations in answers.
+deeplink:
+  base_url: "https://issues.example.test/browse"
+  # Base URL for direct attachment deep links. Jira Server serves an attachment
+  # at {attachment_base_url}/{attachment_id}/{file_name}, for example
+  # https://issues.example.test/secure/attachment/78512564/screenshot.png.
+  # The source_url is composed at QUERY time (synthesize + /search), so a
+  # changed URL never needs a re-ingest or re-embed.
+  attachment_base_url: "https://issues.example.test/secure/attachment"
+
+# Jira REST API sync: NOT IMPLEMENTED YET, keep enabled: false. On Jira Server
+# 7.x authentication is basic auth (user + password) or a token through a
+# reverse proxy; native personal access tokens arrive in Jira 8.14.
+api:
+  enabled: false
+  base_url: "https://issues.example.test"
+  username: "${POLDER_JIRA_API_USER:-}"
+  password: "${POLDER_JIRA_API_PASSWORD:-}"
+  timeout_seconds: 30
+  max_retries: 3
+  request_delay_seconds: 0.5
+  incremental: true
+  jql_lookback_days: 7
+
+storage:
+  database_path: "data/jira.db"
+
+embeddings:
+  model: "BAAI/bge-m3"
+  device: "auto"                          # auto | mps | cuda | cpu
+  max_seq_length: 384
+  batch_size: 32
+  chunk_max_chars: 2000
+  chunk_overlap_chars: 200
+  # Shards: data/jira_<PROJECT>.faiss + data/jira_meta_<PROJECT>.json
+  index_dir: "data"
+  index_prefix: "jira"
+  embed_in_pipeline: false                # keep false: embedding runs in the rebuild subprocess
+  # Shared embedding server for query encoding. Empty = load the model
+  # in-process (needs the local-models extra). An unreachable server falls
+  # back to the local model with one warning.
+  service_url: "http://127.0.0.1:8010"
+  # Also send corpus embedding (the shard rebuild) to that server, for example
+  # to use its GPU. It changes which engine produces the stored vectors, so
+  # verify parity with the local model before turning it on.
+  service_for_rebuild: false
+
+# Answer synthesis (/ask).
+research:
+  enabled: true
+  # auto -> the inference server when qa_inference_url is set, else a local
+  # GGUF model (qa_model_gguf_path + llama-cpp-python), else transformers.
+  qa_backend: "auto"
+  qa_inference_url: "http://127.0.0.1:8005"   # OpenAI-compatible inference server
+  qa_inference_timeout_s: 120.0
+  # Offline fallbacks, only loaded when no inference server is configured.
+  qa_model_path: "../../models/qa-model"      # Hugging Face transformers model directory
+  qa_model_gguf_path: ""                      # for example ../../models/qa-model.gguf
+  qa_device: "auto"
+  qa_dtype: "auto"
+  top_k: 5
+  max_new_tokens: 300
+  chunk_char_limit: 700
+  auto_rebuild_index_after_pipeline: true
+  max_concurrent_research: 1
+
+# Images from Jira attachments. Image attachments in the backup ZIP are stored
+# content-addressed under media.dir (gitignored, reproducible from the export),
+# OCR'd, and placed as an image marker in the issue text. The agent serves the
+# bytes itself at GET /media/{media_id}.
+media:
+  enabled: true
+  dir: "data/media"                       # <dir>/<sha256[:2]>/<sha256>.<ext>
+  min_bytes: 5120                         # smaller = icons and spacers
+  max_bytes: 10485760                     # 10 MB
+  # Decode ceiling (width x height) checked before any full decode: a flat
+  # 10000x7000 diagram stays well under max_bytes and still expands to
+  # hundreds of MB of RGB. 80 MP is about 240 MB RGB and sits just below
+  # Pillow's own MAX_IMAGE_PIXELS (89.5 MP). 0 disables the guard; lowering it
+  # below the largest image in the corpus changes full_text.
+  max_pixels: 80000000
+  min_dimensions: 64                      # width AND height must reach this
+  max_per_source: 4                       # images[] cap per chunk in /search and /ask
+  # An image referenced by MORE than this many issues is house style (a logo,
+  # a letterhead) and is dropped from answers. Applied at query time, so
+  # changing it needs a restart, not a re-ingest. 0 disables the filter.
+  boilerplate_ref_threshold: 20
+  # Extensions that qualify on the octet-stream fallback path. Older Jira
+  # versions store a pasted screenshot as application/octet-stream, so the
+  # file name narrows the candidates and a magic-byte check on the leading
+  # bytes decides; an extension alone is never enough. Only raster formats
+  # with a signature belong here (SVG is XML text and never passes the check).
+  allowed_ext: ["png", "jpg", "jpeg", "gif", "webp"]
+  # OCR with Tesseract (the ocr extra plus the tesseract binary with the eng
+  # and nld traineddata). Without the binary OCR is skipped per image.
+  ocr_enabled: true
+  tesseract_path: ""                      # "" = look up "tesseract" on PATH
+  # Optional second pass with an Ollama vision model for attachments where
+  # Tesseract finds almost nothing. Tesseract always stays the first pass.
+  # Enabling it changes full_text: bump EXTRACTION_VERSION and re-ingest.
+  vlm_enabled: false
+  vlm_host: "http://127.0.0.1:11434"
+  vlm_model: "qwen3-vl:8b"
+  vlm_min_tesseract_chars: 32             # shorter Tesseract text triggers the VLM
+  vlm_timeout_s: 120                      # per image
+
+# HTTP server. Loopback only: any other host stops the process at startup.
+server:
+  host: "127.0.0.1"
+  port: 9999                              # agents.jira.endpoint in polder.example.yaml
+
+logging:
+  level: "INFO"
+  format: "json"                          # json | text
+  file: "logs/jira.log"
+  max_bytes: 10485760
+  backup_count: 5

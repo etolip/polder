@@ -1,0 +1,23 @@
+"""Base fetcher protocol for Confluence content ingestion."""
+
+from abc import ABC, abstractmethod
+
+from polder_agent_confluence.config import Settings
+from polder_agent_confluence.storage.database import Database
+
+
+class BaseFetcher(ABC):
+    """Abstract base class for Confluence content fetchers."""
+
+    def __init__(self, settings: Settings, db: Database):
+        self.settings = settings
+        self.db = db
+
+    @abstractmethod
+    def fetch(self) -> dict[str, int]:
+        """Ingest content into the database.
+
+        Returns:
+            dict mapping space_key → number of pages ingested/updated.
+        """
+        ...

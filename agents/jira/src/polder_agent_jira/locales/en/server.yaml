@@ -1,0 +1,17 @@
+# User-facing strings of the agent's HTML page (GET /).
+# English is the reference catalog: every key used in code must exist here.
+# The values are plain text: the server HTML-escapes them, and the page script only ever
+# inserts them as text nodes.
+server:
+  ui:
+    # Value of the page's <html lang="..."> attribute.
+    html_lang: "en"
+    intro: "Local RAG over Jira issues. Answers cite issue keys with deep links."
+    placeholder: "Ask a question, for example: 'which open bugs are there in OPS?'"
+    ask_button: "Ask"
+    search_button: "Search only (no LLM)"
+    busy: "Working…"
+    no_answer: "(no answer)"
+    sources_heading: "Sources"
+    results_heading: "Search results"
+    score_label: "score"

@@ -1,0 +1,14 @@
+# Dutch strings of the agent's HTML page. Keys mirror locales/en/server.yaml; a key missing
+# here falls back to English.
+server:
+  ui:
+    html_lang: "nl"
+    intro: "Lokale RAG over Jira-issues. Antwoorden citeren issue-keys met deeplinks."
+    placeholder: "Stel een vraag, bijv: 'welke open bugs zijn er in OPS?'"
+    ask_button: "Vraag stellen"
+    search_button: "Alleen zoeken (geen LLM)"
+    busy: "Bezig…"
+    no_answer: "(geen antwoord)"
+    sources_heading: "Bronnen"
+    results_heading: "Zoekresultaten"
+    score_label: "score"

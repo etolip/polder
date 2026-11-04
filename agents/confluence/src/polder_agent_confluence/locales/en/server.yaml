@@ -1,0 +1,36 @@
+# User-facing strings of the agent's web UI (GET /, server/app.py).
+# English is the reference catalog: every key used in code must exist here.
+# The values are plain text: the server HTML-escapes them for the markup and hands the rest to
+# the page script as JSON, which only ever sets them as text. {name} placeholders are filled in
+# by the page script.
+server:
+  ui:
+    # Value of the page's <html lang="..."> attribute.
+    html_lang: "en"
+    subtitle: "One question at a time • others wait in the queue"
+    theme_toggle_title: "Toggle dark mode"
+    theme_dark: "🌙 Dark"
+    theme_light: "☀️ Light"
+    question_placeholder: "Type your question about the internal documentation..."
+    history_label: "History:"
+    history_placeholder: "(pick an earlier prompt)"
+    history_use: "↩️ Use"
+    history_clear: "🧹 Clear"
+    hint: "Enter = send • Shift+Enter = new line"
+    send: "❓ Ask"
+    thinking: "The model is thinking..."
+    answer_heading: "Answer"
+    sources_heading: "Sources"
+    untitled: "(untitled)"
+    source_space: "Space: {space}"
+    source_score: "score: {score}"
+    timing_total: "⏱️ duration: {total}"
+    timing_split: " (wait: {queue}, run: {run})"
+    status_line: "status: {status} | queue: {queue}"
+    queue_running: "🧠 Working on your question..."
+    queue_position: "🕒 You are #{position} in the queue."
+    queue_waiting: "🕒 You are in the queue."
+    sending: "sending..."
+    error_prefix: "ERROR: "
+    error_unknown: "unknown"
+    error_request_failed: "request failed"
