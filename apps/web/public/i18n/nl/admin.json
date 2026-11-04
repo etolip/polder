@@ -1,0 +1,217 @@
+{
+  "common": {
+    "raw": "{{ value }}",
+    "loading": "Laden…",
+    "details": "Details",
+    "noChange": "Geen inhoudelijke wijziging.",
+    "settingsFailed": "Instellingen niet opgehaald: {{ reason }}",
+    "accessDisabled": "Rollen zijn ingericht maar nog niet actief. Zet `access.enabled: true` in `polder.yaml` en herstart de API.",
+    "systemActor": "systeem",
+    "wholePolicy": "Hele beleid"
+  },
+  "features": {
+    "localChat": "Lokale chat",
+    "documents": "Documentanalyse"
+  },
+  "roleKind": {
+    "admin": "Beheerder",
+    "default": "Standaard"
+  },
+  "basis": {
+    "admin": "Beheerder",
+    "role": "Rol",
+    "default": "Standaard",
+    "none": "Geen"
+  },
+  "actions": {
+    "roleCreated": "Rol aangemaakt",
+    "roleUpdated": "Rol gewijzigd",
+    "roleDeleted": "Rol verwijderd",
+    "importApplied": "Import toegepast",
+    "seed": "Startinrichting"
+  },
+  "rules": {
+    "groupRequired": "Vul de Keycloak-groep in.",
+    "groupTooLong": "De Keycloak-groep is maximaal {{ max }} tekens.",
+    "groupPattern": "De Keycloak-groep begint met een letter of cijfer en bevat alleen letters, cijfers, spaties en _ . -",
+    "groupPrefix": "De Keycloak-groep moet beginnen met {{ prefixes }}.",
+    "groupIsBase": "{{ group }} is de basisgroep (Standaard) en kan geen eigen rol krijgen.",
+    "groupIsAdmin": "{{ group }} is de beheergroep (Beheerder) en kan geen eigen rol krijgen.",
+    "groupTaken": "Groep {{ group }} heeft al een rol.",
+    "prefixOr": "{{ head }} of {{ last }}",
+    "labelRequired": "Geef de rol een label.",
+    "labelTooLong": "Het label is maximaal {{ max }} tekens.",
+    "labelTaken": "Er is al een rol met dit label.",
+    "descriptionTooLong": "De omschrijving is maximaal {{ max }} tekens.",
+    "sourceUnknown": "{{ source }} is geen geconfigureerde bron meer; haal het vinkje weg.",
+    "sourcesRequired": "Kies minstens één bron voor lokale chat.",
+    "settingsNotLoaded": "De toegangsinstellingen zijn nog niet geladen."
+  },
+  "notice": {
+    "reloginRequired": "Gebruikers die nu ingelogd zijn krijgen deze rol na opnieuw aanmelden (uiterlijk 8 uur).",
+    "withRole": "{{ role }}: {{ notice }}"
+  },
+  "diff": {
+    "line": "{{ field }}: {{ value }}",
+    "change": "{{ before }} → {{ after }}",
+    "group": "Keycloak-groep",
+    "label": "Label",
+    "description": "Omschrijving",
+    "active": "Actief",
+    "sources": "Bronnen",
+    "features": "Functies",
+    "empty": "(leeg)",
+    "none": "geen",
+    "all": "alle",
+    "on": "aan",
+    "off": "uit",
+    "roleAdded": "Rol \"{{ label }}\" toegevoegd",
+    "roleRemoved": "Rol \"{{ label }}\" verwijderd",
+    "roleLine": "Rol \"{{ label }}\": {{ line }}"
+  },
+  "import": {
+    "notJson": "Dit bestand is geen geldige JSON.",
+    "notExport": "Dit bestand is geen export van rollen.",
+    "tooLarge": "Het importbestand is te groot (maximaal {{ maxKb }} KB)."
+  },
+  "audit": {
+    "title": "Wijzigingslog",
+    "filterLabel": "Filter op rol",
+    "filterAll": "Alle wijzigingen",
+    "loadFailed": "Wijzigingslog niet opgehaald: {{ reason }}",
+    "moreFailed": "Oudere wijzigingen niet opgehaald: {{ reason }}",
+    "emptyForRole": "Geen wijzigingen voor deze rol.",
+    "empty": "Nog geen wijzigingen.",
+    "time": "Tijd",
+    "who": "Wie",
+    "action": "Actie",
+    "target": "Doel",
+    "detailsFor": "Details — {{ action }}: {{ target }}",
+    "older": "Oudere wijzigingen"
+  },
+  "roles": {
+    "title": "Rollen",
+    "viewEffectMore": "Bekijk effect…",
+    "viewEffect": "Bekijk effect",
+    "new": "+ Nieuwe rol",
+    "newTitle": "Nieuwe rol",
+    "limit": "Maximaal {{ max }} eigen rollen.",
+    "conflict": "Iemand anders heeft deze rol intussen gewijzigd. Herlaad de rol.",
+    "reload": "Herlaad rol",
+    "locked": "vergrendeld",
+    "fixed": "(vast)",
+    "baseGroupFallback": "de basisgroep",
+    "import": {
+      "title": "Import controleren",
+      "hint": "`{{ file }}` — er is nog niets gewijzigd. Een import vervangt het hele beleid: rollen die niet in het bestand staan, worden verwijderd.",
+      "nothing": "Niets te wijzigen: de import is gelijk aan het huidige beleid.",
+      "change": "{{ change }}: {{ label }}",
+      "create": "Nieuw",
+      "update": "Gewijzigd",
+      "delete": "Verwijderd",
+      "unchanged": "Ongewijzigde rollen: {{ count }}.",
+      "apply": "Toepassen",
+      "applying": "Toepassen…"
+    },
+    "list": {
+      "export": "Exporteer (JSON)",
+      "import": "Importeer…",
+      "fileLabel": "Importbestand kiezen",
+      "members": "leden van `{{ group }}` zonder andere rol",
+      "allSources": "Alle bronnen",
+      "oneSource": "1 bron",
+      "nSources": "{{ count }} bronnen",
+      "documents": "Documenten",
+      "inactive": "Inactief"
+    },
+    "empty": "Selecteer een rol links, of maak een nieuwe aan.",
+    "hint": {
+      "admin": "Systeemrol. Beheerrechten komen uit `polder.yaml` (adminGroup) en omvatten altijd alle bronnen en functies. Deze rol is niet te wijzigen.",
+      "default": "Systeemrol voor leden van `{{ group }}` die geen andere rol hebben. De koppeling ligt vast; de rol blijft actief en kan niet worden verwijderd."
+    },
+    "form": {
+      "binding": "Koppeling",
+      "group": "Keycloak-groep",
+      "groupPlaceholder": "bijv. team-finance",
+      "groupHint": "Exact zoals in AD, bijv. `team-finance`. Hoofdletters maken niet uit. Begint met {{ prefixes }}.",
+      "groupFixedAdmin": "`{{ group }}` (vast, uit polder.yaml)",
+      "groupFixedDefault": "leden van `{{ group }}` zonder andere rol (vast)",
+      "label": "Label",
+      "labelPlaceholder": "bijv. HSE-manager",
+      "description": "Omschrijving",
+      "descriptionPlaceholder": "wie krijgt deze rol, en waarom?",
+      "active": "Actief",
+      "on": "Aan",
+      "off": "Uit",
+      "sources": "Bronnen",
+      "allSourcesFixed": "Alle bronnen, ook toekomstige",
+      "notConfigured": "(niet geconfigureerd)",
+      "features": "Functies",
+      "featuresFixed": "Vast: de beheerder heeft altijd alle functies.",
+      "delete": "Verwijderen",
+      "previewSaved": "Toont de opgeslagen versie van deze rol",
+      "previewSaveFirst": "Sla de rol eerst op",
+      "save": "Opslaan",
+      "saving": "Opslaan…"
+    },
+    "confirm": {
+      "title": "Rol verwijderen?",
+      "message": "Rol \"{{ label }}\" (groep {{ group }}) wordt verwijderd. De rechten vervallen direct: leden zonder andere rol vallen terug op Standaard als ze in {{ requiredGroup }} zitten, anders verliezen ze de toegang.",
+      "confirm": "Verwijderen"
+    },
+    "message": {
+      "saved": "Wijzigingen opgeslagen.",
+      "created": "Rol \"{{ label }}\" aangemaakt.",
+      "reloaded": "De nieuwste versie is geladen. Breng je wijziging zo nodig opnieuw aan.",
+      "gone": "Deze rol bestaat niet meer; de lijst is bijgewerkt.",
+      "deleted": "Rol \"{{ label }}\" verwijderd.",
+      "exported": "Export gedownload.",
+      "exportFailed": "Export mislukt: {{ reason }}",
+      "importRejected": "Import afgewezen: {{ reason }}",
+      "importFailed": "Import mislukt: {{ reason }}",
+      "importApplied": "Import toegepast: {{ count }} rol(len) gewijzigd."
+    }
+  },
+  "preview": {
+    "title": "Bekijk effect",
+    "intro": "Wat krijgt iemand met deze groepen? Dezelfde berekening als bij het afdwingen, over de opgeslagen rollen — niet-opgeslagen wijzigingen tellen niet mee.",
+    "roles": "Rollen",
+    "inactive": "(inactief)",
+    "noCustomRoles": "Nog geen eigen rollen.",
+    "groups": "Groepen",
+    "remove": "Verwijder {{ group }}",
+    "addGroup": "Groepsnaam toevoegen",
+    "groupPlaceholder": "bijv. team-finance",
+    "addHint": "Voeg toe met Enter. Hoofdletters maken niet uit.",
+    "memberOf": "lid van `{{ group }}`",
+    "baseGroupFallback": "de basisgroep",
+    "adminGroupFallback": "de beheergroep",
+    "run": "Toon effect",
+    "calculating": "Berekenen…",
+    "appAccess": "Toegang tot de app",
+    "basis": "Basis",
+    "rolesLabel": "Rollen",
+    "sources": "Bronnen",
+    "noSources": "Geen bronnen",
+    "features": "Functies",
+    "ignored": "Genegeerd",
+    "unmatched": "Geen actieve rol voor: {{ groups }}. Controleer de spelling.",
+    "prompt": "Kies rollen of groepen en klik op Toon effect.",
+    "admission": {
+      "no": "Nee — deze combinatie van groepen geeft geen toegang tot {{ product }}.",
+      "adminGroup": "Ja, via beheer ({{ group }})",
+      "requiredGroup": "Ja, via de basisgroep ({{ group }})",
+      "role": "Ja, via een rol",
+      "yes": "Ja"
+    },
+    "via": "via {{ roles }}",
+    "state": {
+      "unavailable": "niet beschikbaar ({{ reason }})",
+      "notConfigured": "niet geconfigureerd"
+    },
+    "reason": {
+      "no_sources": "geen geconfigureerde bron",
+      "no_chat": "vereist lokale vragen"
+    }
+  }
+}

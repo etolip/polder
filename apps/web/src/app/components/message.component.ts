@@ -1,0 +1,607 @@
+/**
+ * Renders a single chat message.
+ *
+ * - User messages: plain text bubble, right-aligned.
+ * - Error messages: inline non-blocking notice with a retry button.
+ * - Assistant messages: Markdown via `ngx-markdown`, with inline citation
+ *   markers swapped for clickable buttons that emit `citationClick`. Two
+ *   marker shapes are supported: snippet-id markers as emitted by the fusion
+ *   LLM (`[fs-2-19]`, `[jira-PROJ-385-0]`, `[conf-1]`) — numbered
+ *   FE-side by order of first appearance — and legacy numeric `[N]` markers
+ *   from older persisted answers. A collapsible "Sources (N)" footer
+ *   (SourcesListComponent) lists the underlying documents once snippets
+ *   arrive with the terminal `done` event.
+ *
+ * A fixed gateway answer (`answerCode`, e.g. `no_results`) shows the web
+ * app's own text for the code (`errors.answer.*`) instead of the English
+ * fallback the gateway streamed. Error messages show their `errorKey`.
+ *
+ * The marker -> chip swap is done by string-replacing the markers with `<a>`
+ * chips before handing the text to `markdown` — only where marked reads them
+ * as running text, not in code (citation-markers.util.ts) — then delegating
+ * click handling to the rendered chips via event delegation on the host
+ * element.
+ *
+ * Once streaming completes and citations/snippets have arrived, a strip of
+ * thumbnails is rendered below the answer for the images belonging to CITED
+ * snippets only (`citations[].snippetId -> snippet.images`), deduped by id
+ * and capped at 6 — deliberately narrower than the sources-list's per-source
+ * cap, since this strip represents "what actually backs this answer" rather
+ * than every retrieved document. Clicking a thumbnail here, or one rendered
+ * by the nested `SourcesListComponent`, re-emits `imageClick` so the parent
+ * chat page can drive the single shared image lightbox. An image whose
+ * source the user's role no longer grants (an old answer, roles on) gets a
+ * placeholder tile instead — the media route would refuse it.
+ */
+
+import {
+  Component,
+  DestroyRef,
+  ElementRef,
+  computed,
+  effect,
+  inject,
+  input,
+  output,
+  signal,
+} from '@angular/core';
+import { TranslocoPipe, TranslocoService } from '@jsverse/transloco';
+import { MarkdownComponent } from 'ngx-markdown';
+import type { AgentSource, SnippetImage } from '@polder-ai/shared-types';
+
+import { answerCodeKey } from '../i18n/error-texts';
+import { LanguageService } from '../i18n/language.service';
+import type { ChatMessage } from '../models/chat-message.model';
+import { CURRENT_ACCESS, sourceGranted } from '../services/access.util';
+import {
+  type CitationMarker,
+  numberCitations,
+  proseCitationMarkers,
+  swapCitationMarkers,
+} from './citation-markers.util';
+import { DocumentToolResultComponent } from './document-tool-result/document-tool-result.component';
+import type { SnippetImageRef } from './image-lightbox.component';
+import { mediaThumbSrcset, resolveMediaThumbUrl } from './source-link.util';
+import { SourcesListComponent } from './sources-list.component';
+
+/**
+ * Payload of `citationClick`. `id` is set for snippet-id markers and for
+ * sources-list rows (join on Snippet.id); `index` is the legacy 1-based
+ * positional reference for numeric `[N]` markers in older persisted answers.
+ */
+export interface CitationRef {
+  id?: string;
+  index?: number;
+}
+
+/**
+ * RAF helpers, isolated so tests can stub them. Falls back to a
+ * 16 ms `setTimeout` in environments without `requestAnimationFrame` (some
+ * Karma/JSDOM setups).
+ */
+function rafSchedule(cb: () => void): number {
+  if (typeof requestAnimationFrame === 'function') {
+    return requestAnimationFrame(cb);
+  }
+  return setTimeout(cb, 16) as unknown as number;
+}
+function rafCancel(handle: number): void {
+  if (typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(handle);
+    return;
+  }
+  clearTimeout(handle as unknown as ReturnType<typeof setTimeout>);
+}
+
+/** Cap on the cited-images strip below a finished answer (2.8). */
+const MAX_STRIP_IMAGES = 6;
+
+@Component({
+  selector: 'pl-message',
+  imports: [MarkdownComponent, DocumentToolResultComponent, SourcesListComponent, TranslocoPipe],
+  template: `
+    @switch (message().role) {
+      @case ('user') {
+        <article class="msg msg-user" data-testid="msg-user">
+          <div class="bubble user-bubble">{{ message().content }}</div>
+        </article>
+      }
+      @case ('error') {
+        <article class="msg msg-error" data-testid="msg-error" role="alert">
+          <div class="bubble error-bubble">
+            <span class="error-text">
+              @if (message().errorKey; as key) {
+                {{ key | transloco }}
+              } @else {
+                {{ message().content }}
+              }
+            </span>
+            <button type="button" class="retry-btn" (click)="retry.emit()">
+              {{ 'common.actions.retry' | transloco }}
+            </button>
+          </div>
+        </article>
+      }
+      @default {
+        <article
+          class="msg msg-assistant"
+          data-testid="msg-assistant"
+          (click)="onHostClick($event)"
+        >
+          <div class="bubble assistant-bubble">
+            @if (isDocumentToolResult() && message().documentToolResult; as docResult) {
+              <pl-document-tool-result
+                [result]="docResult"
+                [toolLabel]="message().documentToolLabel ?? null"
+                [fileName]="message().documentFileName ?? null"
+              />
+            } @else if (message().answerCode && !message().streaming) {
+              <p class="fixed-answer" data-testid="msg-fixed-answer">
+                {{ fixedAnswerKey() | transloco }}
+              </p>
+            } @else {
+              <markdown [data]="throttledRendered()" />
+              @if (citedImages().length > 0) {
+                <div
+                  class="image-strip"
+                  data-testid="msg-image-strip"
+                  [attr.aria-label]="'chat.message.imageStrip' | transloco"
+                >
+                  @for (ref of citedImages(); track ref.image.id) {
+                    @if (mediaGranted(ref.snippet.source)) {
+                      <button
+                        type="button"
+                        class="strip-thumb"
+                        [attr.aria-label]="
+                          'chat.image.open' | transloco: { name: ref.image.fileName || '' }
+                        "
+                        (click)="onImageClick(ref)"
+                      >
+                        <img
+                          [src]="mediaSrc(ref.image)"
+                          [srcset]="mediaSrcset(ref.image)"
+                          [alt]="ref.image.fileName || ('chat.image.alt' | transloco)"
+                          loading="lazy"
+                          (error)="onImgError($event)"
+                        />
+                      </button>
+                    } @else {
+                      <span class="strip-thumb thumb-unavailable" data-testid="image-unavailable">
+                        {{ 'chat.image.unavailable' | transloco }}
+                      </span>
+                    }
+                  }
+                </div>
+              }
+              @if (showSources()) {
+                <pl-sources-list
+                  [snippets]="message().snippets!"
+                  [numbering]="citationNumbers()"
+                  (openSnippet)="citationClick.emit({ id: $event.id })"
+                  (openImage)="imageClick.emit($event)"
+                />
+              }
+            }
+            @if (message().cancelled) {
+              <div class="cancelled-footer" data-testid="msg-cancelled">
+                {{ 'chat.message.cancelled' | transloco }}
+              </div>
+            } @else if (message().interrupted) {
+              <div class="cancelled-footer" data-testid="msg-interrupted" role="note">
+                {{ 'chat.message.interrupted' | transloco }}
+              </div>
+            }
+          </div>
+        </article>
+      }
+    }
+  `,
+  styles: [
+    `
+      .msg {
+        display: flex;
+        margin-bottom: 18px;
+      }
+      .msg-user {
+        justify-content: flex-end;
+      }
+      .msg-assistant,
+      .msg-error {
+        justify-content: flex-start;
+      }
+      .bubble {
+        max-width: min(720px, 80%);
+        padding: 12px 16px;
+        border-radius: 12px;
+        line-height: 1.6;
+        font-size: 0.95rem;
+      }
+      .user-bubble {
+        background: var(--pl-bg-muted);
+        color: var(--pl-fg);
+        border: 1px solid var(--pl-border);
+        white-space: pre-wrap;
+      }
+      .assistant-bubble {
+        background: transparent;
+        color: var(--pl-fg);
+        padding-left: 4px;
+        padding-right: 4px;
+      }
+      .assistant-bubble :first-child {
+        margin-top: 0;
+      }
+      .assistant-bubble :last-child {
+        margin-bottom: 0;
+      }
+
+      .fixed-answer {
+        margin: 0;
+        line-height: 1.65;
+      }
+
+      .cancelled-footer {
+        margin-top: 10px;
+        padding-top: 8px;
+        border-top: 1px dashed var(--pl-border);
+        color: var(--pl-fg-muted);
+        font-size: 0.8rem;
+        font-style: italic;
+      }
+      .image-strip {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-top: 12px;
+      }
+      .strip-thumb {
+        flex: none;
+        width: 88px;
+        height: 66px;
+        padding: 0;
+        border: 1px solid var(--pl-border);
+        border-radius: 8px;
+        background: var(--pl-bg-muted);
+        cursor: pointer;
+        overflow: hidden;
+      }
+      .strip-thumb:hover,
+      .strip-thumb:focus-visible {
+        border-color: var(--pl-accent);
+      }
+      .strip-thumb img {
+        display: block;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+      }
+      /* An image whose source the user's role no longer grants (an old
+         answer): a quiet tile of the same size instead of a broken image. */
+      .thumb-unavailable {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        padding: 4px;
+        cursor: default;
+        text-align: center;
+        font-size: 0.7rem;
+        line-height: 1.25;
+        color: var(--pl-fg-muted);
+      }
+      .error-bubble {
+        background: var(--pl-bg-muted);
+        border: 1px solid var(--pl-border);
+        color: var(--pl-fg);
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+      .retry-btn {
+        background: transparent;
+        border: 1px solid var(--pl-border);
+        color: var(--pl-fg);
+        padding: 4px 10px;
+        border-radius: 6px;
+        cursor: pointer;
+        font-size: 0.82rem;
+      }
+      .retry-btn:hover {
+        background: var(--pl-hover);
+      }
+
+      /*
+       * Inline citation marker rendered inside the markdown output.
+       * Styled here (not in markdown CSS) so the host-level <markdown> can
+       * still reflow with default typography.
+       */
+      .assistant-bubble ::ng-deep .pl-citation-marker {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 22px;
+        height: 22px;
+        padding: 0 6px;
+        margin: 0 2px;
+        border: 1px solid var(--pl-border);
+        background: var(--pl-bg-muted);
+        color: var(--pl-accent);
+        border-radius: 6px;
+        font-size: 0.78rem;
+        font-weight: 600;
+        cursor: pointer;
+        line-height: 1;
+        vertical-align: baseline;
+        text-decoration: none;
+      }
+      .assistant-bubble ::ng-deep .pl-citation-marker:hover,
+      .assistant-bubble ::ng-deep .pl-citation-marker:focus-visible {
+        background: var(--pl-hover);
+      }
+      /* The shared focus ring (also in external answers), right against the
+         chip: it sits in running text, with only 2px of margin to the words
+         around it. The chip's border next to it is --pl-border (ring 9.9:1
+         light, 5.6:1 dark). */
+      .assistant-bubble ::ng-deep .pl-citation-marker:focus-visible {
+        outline-offset: 0;
+      }
+    `,
+  ],
+})
+export class MessageComponent {
+  private readonly host = inject(ElementRef<HTMLElement>);
+  private readonly destroyRef = inject(DestroyRef);
+  private readonly access = inject(CURRENT_ACCESS);
+  private readonly i18n = inject(TranslocoService);
+  private readonly language = inject(LanguageService);
+
+  readonly message = input.required<ChatMessage>();
+  readonly citationClick = output<CitationRef>();
+  readonly retry = output<void>();
+  readonly imageClick = output<SnippetImageRef>();
+
+  /**
+   * Throttled mirror of `renderedContent()`. While streaming, we
+   * coalesce token bursts into a single per-frame flush so ngx-markdown
+   * re-parses ~at most once per animation frame instead of once per token.
+   * When streaming finishes, the final value is committed synchronously so
+   * the user always sees the complete answer.
+   *
+   * Test seam: incrementing `_renderCount` lets specs assert flush behaviour
+   * (≤ N re-renders during a 100-token burst).
+   */
+  private readonly _throttledRendered = signal<string>('');
+  readonly throttledRendered = this._throttledRendered.asReadonly();
+  /** Test seam — number of times the markdown signal has been flushed. */
+  private readonly _renderCount = signal<number>(0);
+  readonly renderCount = this._renderCount.asReadonly();
+  private rafHandle: number | null = null;
+
+  /** True when this assistant message renders a document-tool result card. */
+  readonly isDocumentToolResult = computed<boolean>(() => {
+    const m = this.message();
+    return m.role === 'assistant' && m.kind === 'document-tool-result' && !!m.documentToolResult;
+  });
+
+  /** Translation key of a fixed gateway answer (`answerCode`), e.g. no results. */
+  readonly fixedAnswerKey = computed<string>(() => {
+    const code = this.message().answerCode;
+    return code ? answerCodeKey(code) : '';
+  });
+
+  constructor() {
+    // Coalesce per-token re-parse into per-frame flushes during
+    // streaming, then snap to the final content on completion.
+    effect(() => {
+      const content = this.renderedContent();
+      const m = this.message();
+      const isStreaming = m.role === 'assistant' && m.streaming === true;
+
+      if (!isStreaming) {
+        // Cancel any pending RAF and commit immediately.
+        if (this.rafHandle !== null) {
+          rafCancel(this.rafHandle);
+          this.rafHandle = null;
+        }
+        if (this._throttledRendered() !== content) {
+          this._throttledRendered.set(content);
+          this._renderCount.update((n) => n + 1);
+        }
+        return;
+      }
+
+      // Streaming path: schedule one RAF flush; later token signals will
+      // coalesce into the same pending frame.
+      if (this.rafHandle !== null) {
+        return;
+      }
+      this.rafHandle = rafSchedule(() => {
+        this.rafHandle = null;
+        // Re-read inside the frame so we publish the LATEST content snapshot
+        // produced between the schedule and the flush.
+        const latest = this.renderedContent();
+        this._throttledRendered.set(latest);
+        this._renderCount.update((n) => n + 1);
+      });
+    });
+
+    this.destroyRef.onDestroy(() => {
+      if (this.rafHandle !== null) {
+        rafCancel(this.rafHandle);
+        this.rafHandle = null;
+      }
+    });
+  }
+
+  /**
+   * Ids that may become chips. While streaming (snippets not yet delivered)
+   * every well-formed marker qualifies; once the done event attached the
+   * snippets, only ids with an actual snippet do — a hallucinated id then
+   * stays literal text instead of becoming a dead chip.
+   */
+  private readonly chipableIds = computed<ReadonlySet<string> | null>(() => {
+    const m = this.message();
+    if (m.role !== 'assistant' || m.streaming === true || !m.snippets) {
+      return null; // null = no filter yet
+    }
+    return new Set(m.snippets.map((s) => s.id));
+  });
+
+  /** The answer text; null for user and error messages. */
+  private readonly answerText = computed<string | null>(() => {
+    const m = this.message();
+    return m.role === 'assistant' ? m.content : null;
+  });
+
+  /**
+   * The citation markers marked renders as running text, in order — markers
+   * in code are not citations. Shared by the numbering and the chip swap
+   * below, and keyed on the text alone, so the done event (which only adds
+   * the snippets) does not scan the answer again.
+   */
+  private readonly proseMarkers = computed<CitationMarker[]>(() => {
+    const text = this.answerText();
+    return text === null ? [] : proseCitationMarkers(text);
+  });
+
+  /**
+   * Compact chip number per distinct snippet-id marker, assigned by order of
+   * first appearance in the answer's prose, so the sources list numbers
+   * exactly the chips the reader sees.
+   */
+  readonly citationNumbers = computed<ReadonlyMap<string, number>>(() =>
+    numberCitations(this.proseMarkers(), this.chipableIds()),
+  );
+
+  /** Sources-list footer: only once the done event delivered the snippets. */
+  readonly showSources = computed<boolean>(() => {
+    const m = this.message();
+    return m.role === 'assistant' && m.streaming !== true && (m.snippets?.length ?? 0) > 0;
+  });
+
+  /**
+   * Images from CITED snippets only, in citation order, deduped by image id,
+   * capped at 6. Empty (and thus hidden) until streaming has finished and
+   * both `citations` and `snippets` have arrived — old persisted messages
+   * without either field, or without `Snippet.images`, simply render no
+   * strip (optional-field guards throughout).
+   */
+  readonly citedImages = computed<SnippetImageRef[]>(() => {
+    const m = this.message();
+    if (m.role !== 'assistant' || m.streaming === true) {
+      return [];
+    }
+    const snippets = m.snippets;
+    const citations = m.citations;
+    if (!snippets || snippets.length === 0 || !citations || citations.length === 0) {
+      return [];
+    }
+    const bySnippetId = new Map(snippets.map((s) => [s.id, s] as const));
+    const result: SnippetImageRef[] = [];
+    const seenImageIds = new Set<string>();
+    const seenSnippetIds = new Set<string>();
+    for (const citation of citations) {
+      if (seenSnippetIds.has(citation.snippetId)) {
+        continue;
+      }
+      seenSnippetIds.add(citation.snippetId);
+      const snippet = bySnippetId.get(citation.snippetId);
+      if (!snippet?.images) {
+        continue;
+      }
+      for (const image of snippet.images) {
+        if (seenImageIds.has(image.id)) {
+          continue;
+        }
+        seenImageIds.add(image.id);
+        result.push({ image, snippet });
+        if (result.length >= MAX_STRIP_IMAGES) {
+          return result;
+        }
+      }
+    }
+    return result;
+  });
+
+  /**
+   * Pre-process assistant content: swap citation markers for clickable
+   * `<a class="pl-citation-marker">` chips that ngx-markdown passes through
+   * its DomSanitizer, carrying the marker reference in the href fragment
+   * (`#cite-id-<snippetId>` / `#cite-idx-<N>`; see swapCitationMarkers). The
+   * delegated click handler parses it back and prevents the default fragment
+   * navigation.
+   *
+   * Only prose is rewritten: markers that marked renders as code — in fenced
+   * or indented code blocks (including the unclosed one still streaming),
+   * inline code spans or raw `<code>` HTML — or inside a URL stay literal, so
+   * `arr[0]` in code never turns into a chip.
+   */
+  readonly renderedContent = computed(() => {
+    const m = this.message();
+    if (m.role !== 'assistant') {
+      return m.content;
+    }
+    // Read the language so the chips' labels follow a language switch.
+    this.language.lang();
+    return swapCitationMarkers(m.content, this.proseMarkers(), this.citationNumbers(), (n) =>
+      this.i18n.translate('chat.citation.label', { n }),
+    );
+  });
+
+  /**
+   * Event-delegated handler: detects clicks on rendered citation chips,
+   * decodes the marker reference from the href fragment, and re-emits a
+   * typed `citationClick` — by snippet id for id-style markers, by 1-based
+   * index for legacy numeric markers.
+   */
+  onHostClick(event: MouseEvent): void {
+    const target = event.target as HTMLElement | null;
+    if (!target) {
+      return;
+    }
+    const chip = target.closest('.pl-citation-marker') as HTMLElement | null;
+    if (!chip) {
+      return;
+    }
+    const href = chip.getAttribute('href') ?? '';
+    const idMatch = /^#cite-id-(.+)$/.exec(href);
+    if (idMatch) {
+      event.preventDefault();
+      this.citationClick.emit({ id: idMatch[1] });
+      return;
+    }
+    const idxMatch = /^#cite-idx-(\d+)$/.exec(href);
+    if (idxMatch) {
+      event.preventDefault();
+      this.citationClick.emit({ index: Number(idxMatch[1]) });
+    }
+  }
+
+  /** Same signature as in SourcesListComponent and CitationPanelComponent:
+   *  takes the image itself, not its SnippetImageRef wrapper. */
+  /** Tile source: the downscaled variant, never the original (96 px tiles). */
+  mediaSrc(image: SnippetImage): string {
+    return resolveMediaThumbUrl(image.url);
+  }
+
+  mediaSrcset(image: SnippetImage): string {
+    return mediaThumbSrcset(image.url);
+  }
+
+  onImageClick(ref: SnippetImageRef): void {
+    this.imageClick.emit(ref);
+  }
+
+  /** False for an image whose source the user's role does not grant (roles on). */
+  mediaGranted(source: AgentSource): boolean {
+    return sourceGranted(this.access(), source);
+  }
+
+  /** Hides the whole tile (not just the broken <img>) when a thumbnail 404s. */
+  onImgError(event: Event): void {
+    const img = event.target as HTMLElement;
+    const tile = img.closest('.strip-thumb') as HTMLElement | null;
+    if (tile) {
+      tile.style.display = 'none';
+    }
+  }
+}

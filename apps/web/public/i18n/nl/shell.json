@@ -1,0 +1,54 @@
+{
+  "titles": {
+    "chat": "{{ product }}",
+    "adminRoles": "Rollen · Beheer · {{ product }}",
+    "adminAudit": "Wijzigingslog · Beheer · {{ product }}"
+  },
+  "skipToConversation": "Spring naar het gesprek",
+  "header": {
+    "title": "Werkruimte",
+    "openSidebar": "Open gesprekslijst",
+    "closeSidebar": "Sluit gesprekslijst"
+  },
+  "sidebar": {
+    "newChat": "Nieuwe chat",
+    "search": "Zoeken in gesprekken",
+    "searchLabel": "Zoek gesprekken op titel",
+    "searchPlaceholder": "Zoek op titel",
+    "noMatches": "Geen gesprekken gevonden voor “{{ term }}”.",
+    "empty": "Nog geen gesprekken. Stel je eerste vraag."
+  },
+  "theme": {
+    "light": "Licht",
+    "dark": "Donker",
+    "toLight": "Schakel naar licht thema",
+    "toDark": "Schakel naar donker thema"
+  },
+  "language": {
+    "label": "Taal"
+  },
+  "offline": {
+    "text": "Geen verbinding met de server. Nieuwe poging elke 10 seconden.",
+    "retry": "Probeer nu",
+    "retryLabel": "Probeer nu opnieuw verbinding te maken met de server"
+  },
+  "admin": {
+    "open": "Beheer openen",
+    "title": "Beheer",
+    "back": "Terug naar chat",
+    "nav": "Beheersecties",
+    "access": "Toegang",
+    "roles": "Rollen",
+    "audit": "Wijzigingslog"
+  },
+  "access": {
+    "summary": "Toegang via: {{ via }} · Bronnen: {{ sources }} · Documenten: {{ documents }}",
+    "none": "geen",
+    "basis": {
+      "admin": "Beheerder",
+      "role": "rol",
+      "default": "Standaard",
+      "none": "geen"
+    }
+  }
+}

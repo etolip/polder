@@ -222,15 +222,65 @@ export interface WhoAmIResponse {
  * to `/?auth_error=<code>`; the web app maps the code to a fixed text and
  * never renders the query value itself.
  */
-export type AuthCallbackError = 'forbidden' | 'failed' | 'cancelled';
+export const AUTH_CALLBACK_ERRORS = ['forbidden', 'failed', 'cancelled'] as const;
+export type AuthCallbackError = (typeof AUTH_CALLBACK_ERRORS)[number];
+
+/**
+ * Codes on the 401 of the auth guards: sign in (again).
+ *   - `session_missing`: no session cookie;
+ *   - `session_invalid`: the session cookie is invalid or expired;
+ *   - `session_outdated`: the session predates a policy change (roles and
+ *     permissions switched on, or access.sessionsNotBefore); with autoLogin
+ *     the web app may sign in again by itself.
+ */
+export const SESSION_ERROR_CODES = ['session_missing', 'session_invalid', 'session_outdated'] as const;
+export type SessionErrorCode = (typeof SESSION_ERROR_CODES)[number];
+
+/**
+ * Codes on the 403 of the auth guards: signed in, but no access.
+ *   - `group_required`: not a member of a group this route requires;
+ *   - `admin_not_configured`: an admin-only route while no admin group is
+ *     configured.
+ */
+export const AUTH_FORBIDDEN_CODES = ['group_required', 'admin_not_configured'] as const;
+export type AuthForbiddenCode = (typeof AUTH_FORBIDDEN_CODES)[number];
+
+/** Every code an auth guard puts on its 401 or 403. */
+export const AUTH_ERROR_CODES = [...SESSION_ERROR_CODES, ...AUTH_FORBIDDEN_CODES] as const;
+export type AuthErrorCode = (typeof AUTH_ERROR_CODES)[number];
+
+/**
+ * JSON body of an auth guard's 401 or 403: Nest's error shape plus `code`.
+ * The English `message` is for logs and API clients; the web app shows its
+ * own text for `code`.
+ */
+export interface AuthErrorBody {
+  statusCode: 401 | 403;
+  error: 'Unauthorized' | 'Forbidden';
+  message: string;
+  code: AuthErrorCode;
+}
 
 /** Body of the 401 from GET /api/auth/me: Nest's error shape plus the auto-login switch. */
 export interface AuthMeUnauthorizedBody {
   statusCode: number;
   message: string | string[];
   error?: string;
+  /** Set by the auth guards; see SESSION_ERROR_CODES. */
+  code?: SessionErrorCode;
   /** The identity provider's `autoLogin` setting: may the web app start the SSO login by itself? */
   autoLogin: boolean;
+}
+
+/** Code of the rate limiter's 429. */
+export const RATE_LIMITED_CODE = 'rate_limited';
+
+/** JSON body of a 429 from the per-user rate limiter; the response also carries `Retry-After`. */
+export interface RateLimitedBody {
+  statusCode: 429;
+  error: 'Too Many Requests';
+  message: string;
+  code: typeof RATE_LIMITED_CODE;
 }
 
 /** Streaming `done` payloads also carry threadId so the web app can file the persisted message under the right thread. */

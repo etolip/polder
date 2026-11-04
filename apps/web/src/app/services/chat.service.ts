@@ -1,0 +1,659 @@
+/**
+ * Signal-based state container for the active chat session.
+ *
+ * Streams `/api/chat/stream` over SSE-via-fetch:
+ *   - The user message is appended immediately, followed by an assistant
+ *     placeholder with `streaming: true`; tokens land in its `content`.
+ *   - `phase` tracks the latest StreamPhase from the gateway, driving the
+ *     thinking indicator.
+ *   - `cancel()` aborts the in-flight stream; the partial answer stays with
+ *     `cancelled: true`.
+ *   - `submit()` while streaming aborts and replaces: the previous stream is
+ *     cancelled and the new question starts a fresh one. Nothing is queued.
+ *   - A `done` event with `answerCode` marks a fixed gateway answer (for
+ *     example `no_results`): the message shows the web app's own text.
+ *
+ * Threads: the surface follows the active thread of {@link ThreadsService}.
+ * A resource keyed on `activeThreadId` replaces the in-memory message list
+ * with the persisted history of a thread (and cancels any in-flight stream),
+ * or empties the surface when the active thread is cleared elsewhere.
+ * `clearForNewChat()` resets the surface for a fresh question. A question
+ * carries the active `threadId`; a `done` event with a `thread` payload
+ * makes that thread the active one and refreshes the list.
+ *
+ * Roles and permissions, inert while the capabilities carry no `access`:
+ *   - `askBlocked` explains why nothing can be asked (local chat not usable);
+ *   - a policy 403 on a question (AccessDeniedError) takes the question and
+ *     its placeholder back off the surface, shows `accessNotice` and puts the
+ *     question back in the composer (`composerRestore`); the capabilities
+ *     load again by themselves (ACCESS_DENIALS).
+ *
+ * Texts for the user are translation keys (I18nText, under `errors.*`);
+ * `error` keeps the technical reason for logs and tests.
+ */
+
+import { Service, computed, inject, signal } from '@angular/core';
+import { rxResource } from '@angular/core/rxjs-interop';
+import type { Observable, Subscription } from 'rxjs';
+import { catchError, finalize, of, tap } from 'rxjs';
+import type {
+  AccessDeniedCode,
+  AskRequest,
+  ErrorEvent,
+  StreamEvent,
+  StreamPhase,
+  ThreadDetailResponse,
+  ThreadMessage,
+} from '@polder-ai/shared-types';
+
+import { errorText, streamErrorText } from '../i18n/error-texts';
+import { type I18nText, i18nText } from '../i18n/i18n-text';
+import type { ChatMessage } from '../models/chat-message.model';
+import { AccessDeniedError, CURRENT_ACCESS, accessDeniedText, askBlockedText } from './access.util';
+import { ApiService } from './api.service';
+import { CapabilitiesService } from './capabilities.service';
+import { ThreadsService } from './threads.service';
+
+/**
+ * Text for the composer (same shape as the chat input's preset): `tick`
+ * comes from {@link nextComposerTick}, so of several sources the newest wins.
+ */
+export interface ComposerText {
+  tick: number;
+  value: string;
+}
+
+let composerTick = 0;
+
+/** A composer tick no earlier text has used (ticks start at 1; 0 means "none yet"). */
+export function nextComposerTick(): number {
+  return ++composerTick;
+}
+
+/** A policy 403 on a question, shown inline above the composer. */
+export interface AccessNotice {
+  code: AccessDeniedCode;
+  /** What to tell the user (`accessDeniedText`). */
+  text: I18nText;
+}
+
+/**
+ * The failure states the chat surface renders distinctly; `null` means no
+ * surface-level error.
+ *
+ *   - `agent-skipped`      non-fatal per-agent error; the stream survived.
+ *   - `all-agents-failed`  non-fatal agent errors, then `done` with an empty
+ *                          answer.
+ *   - `fusion-unavailable` fusion error event before the first token.
+ *   - `fatal`              any other fatal error (stream setup, transport,
+ *                          an HTTP error such as 401 or 429).
+ *
+ * The "network down" state is not represented here; it is read from
+ * {@link ConnectivityService.online}, independent of the request lifecycle.
+ */
+export type ChatErrorKind = 'agent-skipped' | 'all-agents-failed' | 'fusion-unavailable' | 'fatal';
+
+export interface ChatErrorState {
+  kind: ChatErrorKind;
+  /** What to tell the user. */
+  text: I18nText;
+  /** Technical reason (server message, transport error), for logs. */
+  detail: string;
+  /** Origin of a per-agent error. */
+  source?: string;
+}
+
+@Service()
+export class ChatService {
+  private readonly api = inject(ApiService);
+  private readonly threads = inject(ThreadsService);
+  private readonly config = inject(CapabilitiesService);
+  private readonly access = inject(CURRENT_ACCESS);
+
+  /** Last thread loaded into the surface — used to skip redundant reloads. */
+  private loadedThreadId: string | null = null;
+
+  /**
+   * Keeps the surface on the active thread of {@link ThreadsService}. Whenever
+   * `activeThreadId` differs from the thread the surface shows, this switches:
+   * a thread id cancels any in-flight answer and loads that thread's history
+   * (which replaces `_messages` as it arrives); `null` — the active thread was
+   * cleared elsewhere, e.g. deleted — empties the surface. A newer selection
+   * aborts a load that is still in flight. A stream's `done` event binds the
+   * surface to its thread first (`loadedThreadId`), so that thread is not
+   * reloaded.
+   */
+  private readonly activeThread = rxResource<
+    ThreadDetailResponse | null,
+    { id: string | null } | undefined
+  >({
+    params: () => {
+      const id = this.threads.activeThreadId();
+      return id === this.loadedThreadId ? undefined : { id };
+    },
+    stream: ({ params: { id } }) => {
+      if (id === null) {
+        this.clearForNewChat();
+        return of(null);
+      }
+      this.startThreadSwitch();
+      return this.threadHistory(id);
+    },
+  });
+
+  private readonly _messages = signal<ChatMessage[]>([]);
+  private readonly _loading = signal<boolean>(false);
+  private readonly _streaming = signal<boolean>(false);
+  private readonly _phase = signal<StreamPhase | null>(null);
+  private readonly _error = signal<string | null>(null);
+  private readonly _errorState = signal<ChatErrorState | null>(null);
+  private readonly _nonFatalAgents = signal<Set<string>>(new Set());
+  private readonly _accessNotice = signal<AccessNotice | null>(null);
+  private readonly _composerRestore = signal<ComposerText | null>(null);
+
+  readonly messages = this._messages.asReadonly();
+  /**
+   * True while an answer streams in or a thread's history loads — not while
+   * the surface merely empties because the active thread was cleared.
+   */
+  readonly loading = computed<boolean>(
+    () =>
+      this._loading() || (this.activeThread.isLoading() && this.threads.activeThreadId() !== null),
+  );
+  readonly streaming = this._streaming.asReadonly();
+  readonly phase = this._phase.asReadonly();
+  /** Technical reason of the last failure (server message or transport error). */
+  readonly error = this._error.asReadonly();
+  /** Structured error state for distinct visual treatment. */
+  readonly errorState = this._errorState.asReadonly();
+  /** Non-fatal per-agent skips observed during the current stream. */
+  readonly nonFatalAgents = this._nonFatalAgents.asReadonly();
+  /** The gateway's capabilities, loaded by {@link CapabilitiesService}. */
+  readonly capabilities = this.config.capabilities;
+
+  /** Why the composer is disabled (local chat not usable for this role), or null. */
+  readonly askBlocked = computed<I18nText | null>(() => askBlockedText(this.access()));
+
+  /** The last policy 403 on a question, until the next question, a new chat or dismissal. */
+  readonly accessNotice = this._accessNotice.asReadonly();
+
+  /**
+   * A question to put back in the composer: the one a policy 403 refused.
+   * Only ever moves on to a newer one, so the composer is never reset to an
+   * older text.
+   */
+  readonly composerRestore = this._composerRestore.asReadonly();
+
+  /** AbortController + subscription for the in-flight stream, if any. */
+  private currentAbort: AbortController | null = null;
+  private currentSub: Subscription | null = null;
+  private currentAssistantId: string | null = null;
+
+  /**
+   * Submit a user question. If a stream is in flight, abort it and start a
+   * new one (abort-and-replace; we never queue).
+   */
+  submit(question: string): void {
+    const trimmed = question.trim();
+    if (!trimmed || this.askBlocked()) {
+      return;
+    }
+    this.runLocalSubmit(trimmed);
+  }
+
+  /** Abort the in-flight stream; partial content + cancelled marker stay. */
+  cancel(): void {
+    if (!this._streaming()) {
+      return;
+    }
+    this.abortInternal({ markCancelled: true });
+    this.finalizeStream();
+  }
+
+  /**
+   * Append a fully-formed assistant message produced outside the
+   * chat-streaming pipeline (e.g. the document-tools flow). The message
+   * is treated as terminal: no streaming, no tokens. Surfaces unchanged via
+   * the standard `messages()` signal.
+   */
+  appendDocumentToolMessage(message: ChatMessage): void {
+    this._messages.update((m) => [...m, message]);
+  }
+
+  /** Drop the last error state (used by retry button). */
+  clearError(): void {
+    this._error.set(null);
+    this._errorState.set(null);
+    this._nonFatalAgents.set(new Set());
+    this._messages.update((m) => m.filter((msg) => msg.role !== 'error'));
+  }
+
+  /** Retry the last user message. */
+  retryLast(): void {
+    const lastUser = [...this._messages()].reverse().find((m) => m.role === 'user');
+    if (!lastUser) {
+      return;
+    }
+    this.clearError();
+    this.submit(lastUser.content);
+  }
+
+  /**
+   * Load a thread's persisted message history into the surface.
+   *
+   * Cancels any in-flight stream and replaces the messages signal with the
+   * thread's stored turns. Errors leave the previous list intact. Selecting a
+   * thread on {@link ThreadsService} does this by itself; this is the
+   * on-demand variant.
+   */
+  loadThread(id: string): void {
+    this.startThreadSwitch();
+    this._loading.set(true);
+    this.threadHistory(id)
+      .pipe(
+        catchError(() => of(null)),
+        finalize(() => this._loading.set(false)),
+      )
+      .subscribe();
+  }
+
+  /**
+   * Reset the surface for a fresh, thread-less conversation. Cancels any
+   * in-flight stream, clears messages + phase + error, and unbinds the
+   * `loadedThreadId` cursor so a subsequent `selectThread(null)` is a no-op.
+   */
+  clearForNewChat(): void {
+    if (this._streaming()) {
+      this.abortInternal({ markCancelled: false });
+      this.finalizeStream();
+    }
+    this._messages.set([]);
+    this._phase.set(null);
+    this._error.set(null);
+    this._accessNotice.set(null);
+    this.currentAssistantId = null;
+    this.loadedThreadId = null;
+  }
+
+  /** Closes the inline policy-403 notice. */
+  dismissAccessNotice(): void {
+    this._accessNotice.set(null);
+  }
+
+  // ---------------------------------------------------------------- private
+
+  /**
+   * First half of a thread switch: an in-flight answer is cancelled (its
+   * partial text stays, marked cancelled) and the last error is cleared.
+   */
+  private startThreadSwitch(): void {
+    if (this._streaming()) {
+      this.abortInternal({ markCancelled: true });
+      this.finalizeStream();
+    }
+    this._error.set(null);
+  }
+
+  /**
+   * Second half: the thread's persisted history, which replaces the
+   * conversation as soon as it arrives and binds the surface to the thread.
+   * A failure keeps the previous list and is reported via `error`.
+   */
+  private threadHistory(id: string): Observable<ThreadDetailResponse> {
+    return this.threads.loadDetail(id).pipe(
+      tap({
+        next: (history) => {
+          this._messages.set(history.messages.map(threadMessageToChatMessage));
+          this.loadedThreadId = id;
+        },
+        error: (err: unknown) => this._error.set(this.describeError(err)),
+      }),
+    );
+  }
+
+  private runLocalSubmit(question: string): void {
+    if (this._streaming()) {
+      this.abortInternal({ markCancelled: true });
+    }
+    const userMsg = this.makeUserMsg(question);
+    const assistantMsg = this.makeAssistantPlaceholder();
+    this.currentAssistantId = assistantMsg.id;
+    this._messages.update((m) => [...m, userMsg, assistantMsg]);
+    this._error.set(null);
+    this._errorState.set(null);
+    this._accessNotice.set(null);
+    this._nonFatalAgents.set(new Set());
+    this._loading.set(true);
+    this._streaming.set(true);
+    this._phase.set(null);
+
+    const activeThread = this.threads.activeThreadId();
+    const req: AskRequest = activeThread ? { question, threadId: activeThread } : { question };
+    const ac = new AbortController();
+    this.currentAbort = ac;
+
+    this.currentSub = this.api
+      .streamChat(req, ac.signal)
+      .pipe(
+        catchError((err: unknown) => {
+          if (err instanceof AccessDeniedError) {
+            this.handleAccessDenied(err, question, [userMsg.id, assistantMsg.id]);
+          } else {
+            this.handleFatal(errorText(err), this.describeError(err));
+          }
+          return of<StreamEvent | null>(null);
+        }),
+      )
+      .subscribe({
+        next: (evt) => {
+          if (!evt) {
+            return;
+          }
+          this.handleStreamEvent(evt);
+        },
+        complete: () => this.finalizeStream(),
+      });
+  }
+
+  private handleStreamEvent(evt: StreamEvent): void {
+    switch (evt.type) {
+      case 'phase':
+        this._phase.set(evt.phase);
+        return;
+      case 'token':
+        this.appendToken(evt.text);
+        return;
+      case 'done':
+        this.finishAssistant({
+          citations: evt.citations,
+          snippets: evt.snippets,
+          interrupted: evt.interrupted === true,
+          answerCode: evt.answerCode,
+        });
+        if (evt.thread) {
+          // Persist-side effect: align active thread + refresh sidebar list.
+          this.loadedThreadId = evt.thread.threadId;
+          this.threads.onChatDoneWithThread(evt.thread.threadId);
+        }
+        // Done arrived but the assistant produced no answer after agent
+        // errors: a distinct inline state, so the user can retry.
+        this.detectAllAgentsFailed();
+        return;
+      case 'error':
+        this.handleErrorEvent(evt);
+        return;
+    }
+  }
+
+  private appendToken(text: string): void {
+    const id = this.currentAssistantId;
+    if (!id) {
+      return;
+    }
+    this._messages.update((msgs) =>
+      msgs.map((m) => (m.id === id ? { ...m, content: m.content + text } : m)),
+    );
+  }
+
+  /**
+   * A stream `error` event: fusion failures get their own state, `fatal`
+   * ends the answer, anything else is a non-fatal agent or gateway warning
+   * the stream survives.
+   */
+  private handleErrorEvent(evt: ErrorEvent): void {
+    if (evt.source === 'fusion') {
+      // The fusion model is required for any answer.
+      this.handleFusionUnavailable(evt.message);
+    } else if (evt.source === 'fatal') {
+      this.handleFatal(streamErrorText(evt.code), evt.message);
+    } else {
+      // Non-fatal: the gateway keeps going. Tracked for the inline
+      // "source skipped" notice above the answer.
+      this.trackAgentSkip(evt.source, evt.message);
+    }
+  }
+
+  private finishAssistant(payload: {
+    citations: ChatMessage['citations'];
+    snippets: ChatMessage['snippets'];
+    interrupted?: boolean;
+    answerCode?: ChatMessage['answerCode'];
+  }): void {
+    const id = this.currentAssistantId;
+    if (!id) {
+      return;
+    }
+    this._messages.update((msgs) =>
+      msgs.map((m) =>
+        m.id === id
+          ? {
+              ...m,
+              streaming: false,
+              citations: payload.citations,
+              snippets: payload.snippets,
+              ...(payload.interrupted ? { interrupted: true } : {}),
+              ...(payload.answerCode ? { answerCode: payload.answerCode } : {}),
+            }
+          : m,
+      ),
+    );
+  }
+
+  /**
+   * Keep text that already streamed in as a partial answer, instead of
+   * swapping it for an error bubble — the user may have been reading it.
+   * Returns false when there is no text to keep, so the caller falls back to
+   * its regular error treatment.
+   */
+  private keepPartialAnswer(): boolean {
+    const id = this.currentAssistantId;
+    if (!id) {
+      return false;
+    }
+    const msg = this._messages().find((m) => m.id === id);
+    if (!msg || msg.role !== 'assistant' || msg.content.trim().length === 0) {
+      return false;
+    }
+    this._messages.update((msgs) =>
+      msgs.map((m) => (m.id === id ? { ...m, streaming: false, interrupted: true } : m)),
+    );
+    return true;
+  }
+
+  /**
+   * Track a non-fatal per-agent error so the message list can render
+   * "source X skipped" above the answer. Stays until the next submit() or
+   * clearError().
+   */
+  private trackAgentSkip(source: string, message: string): void {
+    console.warn(`[chat.stream] non-fatal ${source} error:`, message);
+    this._nonFatalAgents.update((set) => {
+      const next = new Set(set);
+      next.add(source);
+      return next;
+    });
+    // Only set the "agent-skipped" state if no harder error has already won.
+    if (!this._errorState() || this._errorState()?.kind === 'agent-skipped') {
+      this._errorState.set({
+        kind: 'agent-skipped',
+        text: i18nText('errors.chat.agentSkipped'),
+        detail: message,
+        source,
+      });
+    }
+  }
+
+  /**
+   * After a `done` event, detect the case where agents were skipped AND the
+   * assistant produced no content: "tried but everything broke", not a
+   * successful (possibly empty) answer.
+   */
+  private detectAllAgentsFailed(): void {
+    const id = this.currentAssistantId;
+    if (!id) {
+      return;
+    }
+    const msg = this._messages().find((m) => m.id === id);
+    if (!msg || msg.role !== 'assistant') {
+      return;
+    }
+    const empty = msg.content.trim().length === 0;
+    const hadSkips = this._nonFatalAgents().size > 0;
+    if (empty && hadSkips) {
+      this._errorState.set({
+        kind: 'all-agents-failed',
+        text: i18nText('errors.chat.allFailed.title'),
+        detail: '',
+      });
+    }
+  }
+
+  /**
+   * The fusion model is unavailable: replace the placeholder with a
+   * dedicated inline error block (retry, a hint for administrators).
+   *
+   * When tokens already arrived the model was demonstrably available, so
+   * that block would be wrong: keep the partial answer marked as
+   * interrupted instead. Current gateways send `done` + `interrupted` for
+   * that case; this guards fusion-side error chunks.
+   */
+  private handleFusionUnavailable(message: string): void {
+    if (this.keepPartialAnswer()) {
+      console.warn('[chat.stream] fusion failed mid-answer, keeping partial text:', message);
+      this.abortInternal({ markCancelled: false });
+      this.finalizeStream();
+      return;
+    }
+    const id = this.currentAssistantId;
+    this._error.set(message);
+    this._errorState.set({
+      kind: 'fusion-unavailable',
+      text: i18nText('errors.stream.fusion_unavailable'),
+      detail: message,
+    });
+    if (id) {
+      this.replaceWithError(id, 'errors.stream.fusion_unavailable', message);
+    }
+    this.abortInternal({ markCancelled: false });
+    this.finalizeStream();
+  }
+
+  /**
+   * A policy 403: the gateway refused the question before it started, so nothing was answered or saved. The question and its
+   * placeholder leave the surface again, the notice says why, and the
+   * question goes back into the composer, so the user keeps it while the UI
+   * adapts to the capabilities that load again (ApiService reported the
+   * denial).
+   */
+  private handleAccessDenied(err: AccessDeniedError, question: string, ids: string[]): void {
+    this._messages.update((msgs) => msgs.filter((m) => !ids.includes(m.id)));
+    this._accessNotice.set({ code: err.body.code, text: accessDeniedText(err.body) });
+    this._composerRestore.set({ tick: nextComposerTick(), value: question });
+    this.abortInternal({ markCancelled: false });
+    this.finalizeStream();
+  }
+
+  private handleFatal(text: I18nText, message: string): void {
+    // Replace the in-flight assistant placeholder with an error message,
+    // keeping prior conversation history intact. Text that already streamed
+    // in (e.g. the connection dropped mid-answer) stays as a partial answer;
+    // the error block below it still offers a retry.
+    const id = this.currentAssistantId;
+    const keptPartial = this.keepPartialAnswer();
+    this._error.set(message);
+    this._errorState.set({ kind: 'fatal', text, detail: message });
+    if (id && !keptPartial) {
+      this.replaceWithError(id, text.key, message);
+    }
+    this.abortInternal({ markCancelled: false });
+    this.finalizeStream();
+  }
+
+  /** Turns the message `id` into an error bubble showing `errorKey`. */
+  private replaceWithError(id: string, errorKey: string, detail: string): void {
+    this._messages.update((msgs) =>
+      msgs.map((m) =>
+        m.id === id
+          ? { id: m.id, role: 'error' as const, content: detail, errorKey, createdAt: m.createdAt }
+          : m,
+      ),
+    );
+  }
+
+  private abortInternal(opts: { markCancelled: boolean }): void {
+    if (this.currentAbort && !this.currentAbort.signal.aborted) {
+      this.currentAbort.abort();
+    }
+    this.currentSub?.unsubscribe();
+    if (opts.markCancelled) {
+      const id = this.currentAssistantId;
+      if (id) {
+        this._messages.update((msgs) =>
+          msgs.map((m) =>
+            m.id === id && m.role === 'assistant' && m.streaming
+              ? { ...m, streaming: false, cancelled: true }
+              : m,
+          ),
+        );
+      }
+    }
+  }
+
+  private finalizeStream(): void {
+    this.currentAbort = null;
+    this.currentSub = null;
+    this.currentAssistantId = null;
+    this._loading.set(false);
+    this._streaming.set(false);
+    this._phase.set(null);
+  }
+
+  private newId(): string {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID();
+    }
+    return `msg-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  private describeError(err: unknown): string {
+    if (err && typeof err === 'object' && 'message' in err) {
+      const msg = (err as { message?: unknown }).message;
+      if (typeof msg === 'string') {
+        return msg;
+      }
+    }
+    return 'Unknown error';
+  }
+
+  private makeUserMsg(content: string): ChatMessage {
+    return {
+      id: this.newId(),
+      role: 'user',
+      content,
+      createdAt: Date.now(),
+    };
+  }
+
+  private makeAssistantPlaceholder(): ChatMessage {
+    return {
+      id: this.newId(),
+      role: 'assistant',
+      content: '',
+      streaming: true,
+      createdAt: Date.now(),
+    };
+  }
+}
+
+/** Maps a persisted ThreadMessage to the in-memory ChatMessage shape. */
+function threadMessageToChatMessage(m: ThreadMessage): ChatMessage {
+  return {
+    id: m.id,
+    role: m.role,
+    content: m.content,
+    createdAt: m.createdAt,
+    citations: m.citations,
+    snippets: m.snippets,
+    ...(m.interrupted ? { interrupted: true } : {}),
+  };
+}

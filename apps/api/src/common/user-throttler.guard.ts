@@ -9,20 +9,15 @@
  *
  * Config comes from `rateLimit.{ttl,limit}`, wired in the AppModule via
  * ThrottlerModule.forRootAsync. The 429 keeps the throttler's Retry-After
- * header and carries `code: 'rate_limited'` for the web app.
+ * header and carries `code: 'rate_limited'` (RateLimitedBody in shared-types) for the web app.
  */
 
 import { HttpException, HttpStatus, Injectable } from '@nestjs/common';
 import { ThrottlerGuard } from '@nestjs/throttler';
+import { RATE_LIMITED_CODE, type RateLimitedBody } from '@polder-ai/shared-types';
 import type { Request } from 'express';
 
-/** The JSON body of a 429. */
-export interface RateLimitedBody {
-  statusCode: 429;
-  error: 'Too Many Requests';
-  message: string;
-  code: 'rate_limited';
-}
+export type { RateLimitedBody } from '@polder-ai/shared-types';
 
 @Injectable()
 export class UserThrottlerGuard extends ThrottlerGuard {
@@ -43,7 +38,7 @@ export class UserThrottlerGuard extends ThrottlerGuard {
       statusCode: 429,
       error: 'Too Many Requests',
       message: 'Too many requests; try again later',
-      code: 'rate_limited',
+      code: RATE_LIMITED_CODE,
     };
     return Promise.reject(new HttpException(body, HttpStatus.TOO_MANY_REQUESTS));
   }

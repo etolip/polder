@@ -1,0 +1,262 @@
+/**
+ * Unit tests for `MessageComponent`.
+ *
+ * Verifies role-based rendering and that inline `[N]` markers in assistant
+ * content become clickable buttons that emit `citationClick` with the index.
+ */
+
+import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { By } from '@angular/platform-browser';
+import { MarkdownComponent, provideMarkdown } from 'ngx-markdown';
+import { firstValueFrom } from 'rxjs';
+
+import type { ChatMessage } from '../models/chat-message.model';
+import { MessageComponent } from './message.component';
+
+function makeMsg(
+  partial: Partial<ChatMessage> & Pick<ChatMessage, 'role' | 'content'>,
+): ChatMessage {
+  return {
+    id: 'msg-test',
+    createdAt: 0,
+    ...partial,
+  };
+}
+
+describe('MessageComponent', () => {
+  let fixture: ComponentFixture<MessageComponent>;
+  let component: MessageComponent;
+
+  beforeEach(async () => {
+    await TestBed.configureTestingModule({
+      imports: [MessageComponent],
+      providers: [provideMarkdown()],
+    }).compileComponents();
+    fixture = TestBed.createComponent(MessageComponent);
+    component = fixture.componentInstance;
+  });
+
+  it('renders user content as plain text bubble', () => {
+    fixture.componentRef.setInput('message', makeMsg({ role: 'user', content: 'hi' }));
+    fixture.detectChanges();
+    const el: HTMLElement = fixture.nativeElement;
+    expect(el.querySelector('[data-testid="msg-user"]')).toBeTruthy();
+    expect(el.textContent).toContain('hi');
+  });
+
+  it('renders assistant content via markdown component', () => {
+    fixture.componentRef.setInput(
+      'message',
+      makeMsg({ role: 'assistant', content: 'see [1] and [2]' }),
+    );
+    fixture.detectChanges();
+    const el: HTMLElement = fixture.nativeElement;
+    expect(el.querySelector('[data-testid="msg-assistant"]')).toBeTruthy();
+    expect(el.querySelector('markdown')).toBeTruthy();
+  });
+
+  it('marks an interrupted answer as incomplete but keeps its text', () => {
+    fixture.componentRef.setInput(
+      'message',
+      makeMsg({ role: 'assistant', content: 'A half answer', interrupted: true }),
+    );
+    fixture.detectChanges();
+    const el: HTMLElement = fixture.nativeElement;
+    expect(el.querySelector('[data-testid="msg-assistant"]')).toBeTruthy();
+    expect(el.querySelector('[data-testid="msg-interrupted"]')?.textContent).toContain(
+      'Answer incomplete',
+    );
+  });
+
+  it('shows no incomplete footer for a complete answer, and "Cancelled" wins over it', () => {
+    fixture.componentRef.setInput('message', makeMsg({ role: 'assistant', content: 'Done.' }));
+    fixture.detectChanges();
+    const el: HTMLElement = fixture.nativeElement;
+    expect(el.querySelector('[data-testid="msg-interrupted"]')).toBeNull();
+
+    fixture.componentRef.setInput(
+      'message',
+      makeMsg({ role: 'assistant', content: 'half', interrupted: true, cancelled: true }),
+    );
+    fixture.detectChanges();
+    expect(el.querySelector('[data-testid="msg-cancelled"]')).toBeTruthy();
+    expect(el.querySelector('[data-testid="msg-interrupted"]')).toBeNull();
+  });
+
+  it('renders error content with retry button that emits retry', () => {
+    fixture.componentRef.setInput(
+      'message',
+      makeMsg({ role: 'error', content: 'Something went wrong. Try again.' }),
+    );
+    fixture.detectChanges();
+    let retried = false;
+    component.retry.subscribe(() => (retried = true));
+    const btn = fixture.nativeElement.querySelector('.retry-btn') as HTMLButtonElement;
+    expect(btn).toBeTruthy();
+    btn.click();
+    expect(retried).toBe(true);
+  });
+
+  it('rewrites legacy [N] markers into clickable citation chips with aria-label', () => {
+    fixture.componentRef.setInput(
+      'message',
+      makeMsg({ role: 'assistant', content: 'Per [1] and [3], yes.' }),
+    );
+    const html = component.renderedContent();
+    expect(html).toContain('class="pl-citation-marker"');
+    expect(html).toContain('href="#cite-idx-1"');
+    expect(html).toContain('href="#cite-idx-3"');
+    expect(html).toContain('aria-label="Source 1"');
+    expect(html).toContain('aria-label="Source 3"');
+  });
+
+  it('rewrites snippet-id markers into numbered chips carrying the id in the href', () => {
+    fixture.componentRef.setInput(
+      'message',
+      makeMsg({
+        role: 'assistant',
+        content: 'PHY is unkeyed [fs-2-19], see also [jira-AINF-385-0] and again [fs-2-19].',
+      }),
+    );
+    const html = component.renderedContent();
+    // Numbered by order of first appearance; repeat markers reuse the number.
+    expect(html).toContain('href="#cite-id-fs-2-19"');
+    expect(html).toContain('href="#cite-id-jira-AINF-385-0"');
+    expect(html).toContain('aria-label="Source 1"');
+    expect(html).toContain('aria-label="Source 2"');
+    expect(html).not.toContain('aria-label="Source 3"');
+    expect(html).not.toContain('[fs-2-19]');
+  });
+
+  it('citation chips survive the DomSanitizer in the rendered DOM', async () => {
+    fixture.componentRef.setInput(
+      'message',
+      makeMsg({ role: 'assistant', content: 'See [fs-2-19] for details.', streaming: false }),
+    );
+    fixture.detectChanges();
+    // ngx-markdown materialises the parsed HTML asynchronously, outside
+    // Angular's pending tasks — wait for its `ready` event like
+    // markdown-fixtures.spec.ts does before querying the DOM.
+    const markdown = fixture.debugElement.query(By.directive(MarkdownComponent));
+    await firstValueFrom((markdown.componentInstance as MarkdownComponent).ready);
+    fixture.detectChanges();
+    const chip = fixture.nativeElement.querySelector(
+      'markdown a.pl-citation-marker',
+    ) as HTMLAnchorElement | null;
+    expect(chip, 'anchor chip must survive sanitization').toBeTruthy();
+    expect(chip!.getAttribute('href')).toBe('#cite-id-fs-2-19');
+    expect(chip!.textContent).toBe('1');
+  });
+
+  it('leaves brackets that are not snippet ids untouched', () => {
+    fixture.componentRef.setInput(
+      'message',
+      makeMsg({ role: 'assistant', content: 'See [note], [fs-verify] and [Stage-1] items.' }),
+    );
+    const html = component.renderedContent();
+    expect(html).toContain('[note]');
+    expect(html).toContain('[fs-verify]');
+    expect(html).toContain('[Stage-1]');
+    expect(html).not.toContain('pl-citation-marker');
+  });
+
+  it('takes any agent prefix as a snippet id, but chips only delivered snippets', () => {
+    // While streaming every id-shaped marker may become a chip (isSnippetId).
+    fixture.componentRef.setInput(
+      'message',
+      makeMsg({ role: 'assistant', content: 'See [wiki-7] and [stage-1].', streaming: true }),
+    );
+    expect(component.renderedContent()).toContain('#cite-id-wiki-7');
+    // Once the snippets arrived, an id without a snippet stays literal text.
+    fixture.componentRef.setInput(
+      'message',
+      makeMsg({
+        role: 'assistant',
+        content: 'See [wiki-7] and [stage-1].',
+        snippets: [
+          {
+            id: 'wiki-7',
+            source: 'confluence',
+            title: 't',
+            url: 'https://wiki.example.test/7',
+            score: 1,
+            text: 'x',
+            metadata: {},
+          },
+        ],
+      }),
+    );
+    const html = component.renderedContent();
+    expect(html).toContain('#cite-id-wiki-7');
+    expect(html).toContain('[stage-1]');
+  });
+
+  it('emits citationClick with the snippet id on id-marker click', () => {
+    fixture.componentRef.setInput(
+      'message',
+      makeMsg({ role: 'assistant', content: 'See [fs-2-19].' }),
+    );
+    fixture.detectChanges();
+    const emitted: unknown[] = [];
+    component.citationClick.subscribe((ref) => emitted.push(ref));
+
+    const fakeChip = document.createElement('a');
+    fakeChip.className = 'pl-citation-marker';
+    fakeChip.setAttribute('href', '#cite-id-fs-2-19');
+    const event = new MouseEvent('click', { cancelable: true });
+    Object.defineProperty(event, 'target', { value: fakeChip });
+    component.onHostClick(event);
+    expect(emitted).toEqual([{ id: 'fs-2-19' }]);
+    expect(event.defaultPrevented).toBe(true);
+  });
+
+  it('emits citationClick with the parsed index on legacy marker click', () => {
+    fixture.componentRef.setInput('message', makeMsg({ role: 'assistant', content: 'See [7].' }));
+    fixture.detectChanges();
+    const emitted: unknown[] = [];
+    component.citationClick.subscribe((ref) => emitted.push(ref));
+
+    const fakeChip = document.createElement('a');
+    fakeChip.className = 'pl-citation-marker';
+    fakeChip.setAttribute('href', '#cite-idx-7');
+    const event = new MouseEvent('click', { cancelable: true });
+    Object.defineProperty(event, 'target', { value: fakeChip });
+    component.onHostClick(event);
+    expect(emitted).toEqual([{ index: 7 }]);
+  });
+
+  it('shows the sources list only when snippets arrived and streaming ended', () => {
+    const snippet = {
+      id: 'fs-2-19',
+      source: 'filesystem' as const,
+      title: 'bap.pdf',
+      url: 'file:///X:/share/docs/plan.pdf',
+      score: 0.65,
+      text: 'PHY access paths are unkeyed…',
+      metadata: { path: 'X:\\share\\docs\\plan.pdf' }, // hygiene: allow
+    };
+    fixture.componentRef.setInput(
+      'message',
+      makeMsg({
+        role: 'assistant',
+        content: 'Zie [fs-2-19].',
+        streaming: true,
+        snippets: [snippet],
+      }),
+    );
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('[data-testid="sources-list"]')).toBeNull();
+
+    fixture.componentRef.setInput(
+      'message',
+      makeMsg({
+        role: 'assistant',
+        content: 'Zie [fs-2-19].',
+        streaming: false,
+        snippets: [snippet],
+      }),
+    );
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('[data-testid="sources-list"]')).toBeTruthy();
+  });
+});

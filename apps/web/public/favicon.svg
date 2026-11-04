@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-labelledby="t">
+  <title id="t">Polder</title>
+  <defs>
+    <clipPath id="tile"><rect width="32" height="32" rx="7"/></clipPath>
+  </defs>
+  <g clip-path="url(#tile)">
+    <rect width="32" height="32" fill="#2E7D5B"/>
+    <rect y="17" width="32" height="15" fill="#215F45"/>
+    <path d="M16.6 17 H17.4 L24 32 H10 Z" fill="#F3E3B5"/>
+    <path d="M17 17 L2 32 M17 17 L32 32" stroke="#BFE6F2" stroke-width="1.4"/>
+    <rect y="15.4" width="32" height="2" fill="#9AD3A9"/>
+  </g>
+  <circle cx="23" cy="9" r="3.4" fill="#F3E3B5"/>
+</svg>

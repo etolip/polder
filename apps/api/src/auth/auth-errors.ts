@@ -1,46 +1,29 @@
 /**
- * Machine-readable codes on the 401 and 403 answers of the auth guards, so the web app can pick
- * its own (translated) text. The body keeps Nest's error shape and adds `code`:
+ * Exceptions for the 401 and 403 answers of the auth guards. The body keeps Nest's error shape and
+ * adds a machine-readable `code`, so the web app can pick its own (translated) text:
  *
  *   { statusCode: 401, error: 'Unauthorized', message: 'No session cookie', code: 'session_missing' }
  *
+ * The codes and the body type live in @polder-ai/shared-types (AUTH_ERROR_CODES, AuthErrorBody).
  * The English `message` is for logs and API clients; the web app shows the text for `code`.
  */
 
 import { ForbiddenException, UnauthorizedException } from '@nestjs/common';
+import type {
+  AuthErrorBody,
+  AuthForbiddenCode,
+  SessionErrorCode,
+} from '@polder-ai/shared-types';
 
-export const AUTH_ERROR_CODES = [
-  /** 401: no session cookie. Sign in. */
-  'session_missing',
-  /** 401: the session cookie is invalid or expired. Sign in again. */
-  'session_invalid',
-  /**
-   * 401: the session predates a policy change (roles and permissions switched on, or
-   * access.sessionsNotBefore). Sign in again; with autoLogin the web app may do it by itself.
-   */
-  'session_outdated',
-  /** 403: signed in, but not a member of a group this route requires. */
-  'group_required',
-  /** 403: an admin-only route while no admin group is configured. */
-  'admin_not_configured',
-] as const;
+export { AUTH_ERROR_CODES } from '@polder-ai/shared-types';
+export type { AuthErrorBody, AuthErrorCode } from '@polder-ai/shared-types';
 
-export type AuthErrorCode = (typeof AUTH_ERROR_CODES)[number];
-
-/** The JSON body of a guard's 401 or 403. */
-export interface AuthErrorBody {
-  statusCode: 401 | 403;
-  error: 'Unauthorized' | 'Forbidden';
-  message: string;
-  code: AuthErrorCode;
-}
-
-export function unauthorized(code: AuthErrorCode, message: string): UnauthorizedException {
+export function unauthorized(code: SessionErrorCode, message: string): UnauthorizedException {
   const body: AuthErrorBody = { statusCode: 401, error: 'Unauthorized', message, code };
   return new UnauthorizedException(body);
 }
 
-export function forbidden(code: AuthErrorCode, message: string): ForbiddenException {
+export function forbidden(code: AuthForbiddenCode, message: string): ForbiddenException {
   const body: AuthErrorBody = { statusCode: 403, error: 'Forbidden', message, code };
   return new ForbiddenException(body);
 }

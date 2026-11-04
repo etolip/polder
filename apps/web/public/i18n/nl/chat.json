@@ -1,0 +1,133 @@
+{
+  "input": {
+    "label": "Stel een vraag",
+    "attach": "PDF uploaden",
+    "attachTitle": "PDF bijvoegen",
+    "fileInput": "PDF-bestand kiezen",
+    "placeholder": "Stel je vraag...",
+    "sendLabel": "Verstuur vraag",
+    "send": "Verstuur",
+    "dropOverlay": "Sleep een PDF om te uploaden"
+  },
+  "filePill": {
+    "group": "Bijgevoegd bestand",
+    "remove": "Bestand verwijderen",
+    "privacy": "Document wordt lokaal verwerkt en na de extractie verwijderd."
+  },
+  "loading": {
+    "label": "Bezig met antwoord opstellen..."
+  },
+  "onboarding": {
+    "title": "Stel je eerste vraag",
+    "subtitle": "Of pak één van de voorbeelden hieronder.",
+    "examples": "Voorbeeldvragen",
+    "prompts": {
+      "onboarding": "Wat is de procedure voor onboarding van een nieuwe medewerker?",
+      "issues": "Toon openstaande issues van afgelopen week.",
+      "backup": "Welke documenten beschrijven het back-upbeleid?",
+      "release": "Combineer info uit alle bronnen over het releaseproces."
+    }
+  },
+  "thinking": {
+    "aria": "Bezig met antwoord opstellen",
+    "phase": {
+      "gatewayStart": "Vraag begrepen...",
+      "confluenceFetching": "Confluence doorzoeken...",
+      "confluenceDone": "Confluence-pagina's gelezen",
+      "confluenceSkipped": "Confluence overgeslagen",
+      "jiraFetching": "Jira-tickets ophalen...",
+      "jiraDone": "Jira-issues gescand",
+      "jiraSkipped": "Jira overgeslagen",
+      "filesystemFetching": "Bestanden doorzoeken...",
+      "filesystemDone": "Bestanden gelezen",
+      "filesystemSkipped": "Bestanden overgeslagen",
+      "fusionStart": "Antwoorden combineren...",
+      "fusionStreaming": "Antwoord opstellen..."
+    }
+  },
+  "page": {
+    "stop": "Stop",
+    "stopLabel": "Stop antwoord",
+    "stopTitle": "Onderbreek dit antwoord"
+  },
+  "documents": {
+    "progress": {
+      "reading": "Document lezen…",
+      "analyzingTables": "Tabellen analyseren…",
+      "detectingCountries": "Landen detecteren…"
+    },
+    "dismissError": "Foutmelding sluiten"
+  },
+  "message": {
+    "imageStrip": "Afbeeldingen uit geciteerde bronnen",
+    "cancelled": "Geannuleerd",
+    "interrupted": "Antwoord onvolledig — het genereren is voortijdig gestopt. De bronnen hieronder zijn wel compleet."
+  },
+  "image": {
+    "open": "Open afbeelding {{ name }}",
+    "alt": "Afbeelding",
+    "unavailable": "Afbeelding niet beschikbaar"
+  },
+  "citation": {
+    "label": "Bron {{ n }}"
+  },
+  "sources": {
+    "toggle": "Bronnen ({{ count }})",
+    "list": "Geraadpleegde bronnen",
+    "citedAs": "Geciteerd als",
+    "copyPath": "Kopieer pad",
+    "copied": "Gekopieerd!",
+    "open": "Open",
+    "openSource": "Open bron",
+    "images": "Afbeeldingen bij deze bron",
+    "moreImages": "{{ count }} meer afbeeldingen",
+    "type": {
+      "filesystem": "Bestand"
+    }
+  },
+  "citationPanel": {
+    "label": "Bron details",
+    "title": "Bron",
+    "closeLabel": "Sluit bronpaneel",
+    "lastModified": "Laatst gewijzigd: {{ date }}",
+    "openedBeside": "Bron geopend naast het antwoord: {{ title }}"
+  },
+  "documentTools": {
+    "close": "Sluit toolkeuze",
+    "title": "Wat wil je met dit document?",
+    "empty": "Er zijn op dit moment geen tools beschikbaar voor dit type document.",
+    "incompatible": "Niet geschikt voor dit bestand",
+    "ariaCompatible": "{{ label }} — {{ description }}",
+    "ariaIncompatible": "{{ label }} — niet geschikt voor dit bestand"
+  },
+  "documentResult": {
+    "title": "Documentanalyse",
+    "lowConfidence": "Lage betrouwbaarheid",
+    "origin": "Land van oorsprong",
+    "shipping": "Land van verzending",
+    "notFound": "Niet gevonden in dit document.",
+    "unknown": "Onbekend toolresultaat: {{ toolId }}",
+    "evidence": "Bewijs ({{ count }})"
+  },
+  "sidebar": {
+    "renameLabel": "Nieuwe titel voor gesprek {{ title }}",
+    "deleteGroup": "Gesprek {{ title }} verwijderen?",
+    "confirmText": "Weet je het zeker?",
+    "confirmYes": "Ja",
+    "confirmNo": "Nee",
+    "rename": "Hernoem gesprek",
+    "delete": "Verwijder gesprek",
+    "time": {
+      "now": "Net",
+      "minutes": "{{ count }} min geleden",
+      "oneHour": "1 uur geleden",
+      "hours": "{{ count }} uur geleden",
+      "yesterday": "Gisteren",
+      "days": "{{ count }} dagen geleden",
+      "oneWeek": "1 week geleden",
+      "weeks": "{{ count }} weken geleden",
+      "oneMonth": "1 maand geleden",
+      "months": "{{ count }} maanden geleden"
+    }
+  }
+}

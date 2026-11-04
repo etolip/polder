@@ -1,0 +1,54 @@
+{
+  "titles": {
+    "chat": "{{ product }}",
+    "adminRoles": "Roles · Administration · {{ product }}",
+    "adminAudit": "Change log · Administration · {{ product }}"
+  },
+  "skipToConversation": "Skip to conversation",
+  "header": {
+    "title": "Workspace",
+    "openSidebar": "Open conversation list",
+    "closeSidebar": "Close conversation list"
+  },
+  "sidebar": {
+    "newChat": "New chat",
+    "search": "Search conversations",
+    "searchLabel": "Search conversations by title",
+    "searchPlaceholder": "Search by title",
+    "noMatches": "No conversations found for “{{ term }}”.",
+    "empty": "No conversations yet. Ask your first question."
+  },
+  "theme": {
+    "light": "Light",
+    "dark": "Dark",
+    "toLight": "Switch to light theme",
+    "toDark": "Switch to dark theme"
+  },
+  "language": {
+    "label": "Language"
+  },
+  "offline": {
+    "text": "No connection to the server. Retrying every 10 seconds.",
+    "retry": "Retry now",
+    "retryLabel": "Retry now to reconnect to the server"
+  },
+  "admin": {
+    "open": "Open administration",
+    "title": "Administration",
+    "back": "Back to chat",
+    "nav": "Administration sections",
+    "access": "Access",
+    "roles": "Roles",
+    "audit": "Change log"
+  },
+  "access": {
+    "summary": "Access via: {{ via }} · Sources: {{ sources }} · Documents: {{ documents }}",
+    "none": "none",
+    "basis": {
+      "admin": "Administrator",
+      "role": "role",
+      "default": "Standard",
+      "none": "none"
+    }
+  }
+}

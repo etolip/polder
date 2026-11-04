@@ -1,0 +1,217 @@
+{
+  "common": {
+    "raw": "{{ value }}",
+    "loading": "Loading…",
+    "details": "Details",
+    "noChange": "No change in content.",
+    "settingsFailed": "Settings could not be loaded: {{ reason }}",
+    "accessDisabled": "Roles are set up but not active yet. Set `access.enabled: true` in `polder.yaml` and restart the API.",
+    "systemActor": "system",
+    "wholePolicy": "Whole policy"
+  },
+  "features": {
+    "localChat": "Local chat",
+    "documents": "Document analysis"
+  },
+  "roleKind": {
+    "admin": "Administrator",
+    "default": "Standard"
+  },
+  "basis": {
+    "admin": "Administrator",
+    "role": "Role",
+    "default": "Standard",
+    "none": "None"
+  },
+  "actions": {
+    "roleCreated": "Role created",
+    "roleUpdated": "Role updated",
+    "roleDeleted": "Role deleted",
+    "importApplied": "Import applied",
+    "seed": "Initial setup"
+  },
+  "rules": {
+    "groupRequired": "Enter the Keycloak group.",
+    "groupTooLong": "The Keycloak group is at most {{ max }} characters.",
+    "groupPattern": "The Keycloak group starts with a letter or digit and contains only letters, digits, spaces and _ . -",
+    "groupPrefix": "The Keycloak group must start with {{ prefixes }}.",
+    "groupIsBase": "{{ group }} is the base group (Standard) and cannot get its own role.",
+    "groupIsAdmin": "{{ group }} is the admin group (Administrator) and cannot get its own role.",
+    "groupTaken": "Group {{ group }} already has a role.",
+    "prefixOr": "{{ head }} or {{ last }}",
+    "labelRequired": "Give the role a label.",
+    "labelTooLong": "The label is at most {{ max }} characters.",
+    "labelTaken": "A role with this label already exists.",
+    "descriptionTooLong": "The description is at most {{ max }} characters.",
+    "sourceUnknown": "{{ source }} is no longer a configured source; untick it.",
+    "sourcesRequired": "Choose at least one source for local chat.",
+    "settingsNotLoaded": "The access settings have not loaded yet."
+  },
+  "notice": {
+    "reloginRequired": "Users who are signed in now get this role after signing in again (within 8 hours).",
+    "withRole": "{{ role }}: {{ notice }}"
+  },
+  "diff": {
+    "line": "{{ field }}: {{ value }}",
+    "change": "{{ before }} → {{ after }}",
+    "group": "Keycloak group",
+    "label": "Label",
+    "description": "Description",
+    "active": "Active",
+    "sources": "Sources",
+    "features": "Features",
+    "empty": "(empty)",
+    "none": "none",
+    "all": "all",
+    "on": "on",
+    "off": "off",
+    "roleAdded": "Role \"{{ label }}\" added",
+    "roleRemoved": "Role \"{{ label }}\" removed",
+    "roleLine": "Role \"{{ label }}\": {{ line }}"
+  },
+  "import": {
+    "notJson": "This file is not valid JSON.",
+    "notExport": "This file is not a roles export.",
+    "tooLarge": "The import file is too large (at most {{ maxKb }} KB)."
+  },
+  "audit": {
+    "title": "Change log",
+    "filterLabel": "Filter by role",
+    "filterAll": "All changes",
+    "loadFailed": "Change log could not be loaded: {{ reason }}",
+    "moreFailed": "Older changes could not be loaded: {{ reason }}",
+    "emptyForRole": "No changes for this role.",
+    "empty": "No changes yet.",
+    "time": "Time",
+    "who": "Who",
+    "action": "Action",
+    "target": "Target",
+    "detailsFor": "Details — {{ action }}: {{ target }}",
+    "older": "Older changes"
+  },
+  "roles": {
+    "title": "Roles",
+    "viewEffectMore": "View effect…",
+    "viewEffect": "View effect",
+    "new": "+ New role",
+    "newTitle": "New role",
+    "limit": "At most {{ max }} custom roles.",
+    "conflict": "Someone else changed this role in the meantime. Reload the role.",
+    "reload": "Reload role",
+    "locked": "locked",
+    "fixed": "(fixed)",
+    "baseGroupFallback": "the base group",
+    "import": {
+      "title": "Check import",
+      "hint": "`{{ file }}` — nothing has been changed yet. An import replaces the whole policy: roles that are not in the file are deleted.",
+      "nothing": "Nothing to change: the import equals the current policy.",
+      "change": "{{ change }}: {{ label }}",
+      "create": "New",
+      "update": "Changed",
+      "delete": "Deleted",
+      "unchanged": "Unchanged roles: {{ count }}.",
+      "apply": "Apply",
+      "applying": "Applying…"
+    },
+    "list": {
+      "export": "Export (JSON)",
+      "import": "Import…",
+      "fileLabel": "Choose import file",
+      "members": "members of `{{ group }}` without another role",
+      "allSources": "All sources",
+      "oneSource": "1 source",
+      "nSources": "{{ count }} sources",
+      "documents": "Documents",
+      "inactive": "Inactive"
+    },
+    "empty": "Select a role on the left, or create a new one.",
+    "hint": {
+      "admin": "System role. Admin rights come from `polder.yaml` (adminGroup) and always include all sources and features. This role cannot be changed.",
+      "default": "System role for members of `{{ group }}` who have no other role. The binding is fixed; the role stays active and cannot be deleted."
+    },
+    "form": {
+      "binding": "Binding",
+      "group": "Keycloak group",
+      "groupPlaceholder": "e.g. team-finance",
+      "groupHint": "Exactly as in AD, e.g. `team-finance`. Case does not matter. Starts with {{ prefixes }}.",
+      "groupFixedAdmin": "`{{ group }}` (fixed, from polder.yaml)",
+      "groupFixedDefault": "members of `{{ group }}` without another role (fixed)",
+      "label": "Label",
+      "labelPlaceholder": "e.g. HSE manager",
+      "description": "Description",
+      "descriptionPlaceholder": "who gets this role, and why?",
+      "active": "Active",
+      "on": "On",
+      "off": "Off",
+      "sources": "Sources",
+      "allSourcesFixed": "All sources, including future ones",
+      "notConfigured": "(not configured)",
+      "features": "Features",
+      "featuresFixed": "Fixed: the administrator always has all features.",
+      "delete": "Delete",
+      "previewSaved": "Shows the stored version of this role",
+      "previewSaveFirst": "Save the role first",
+      "save": "Save",
+      "saving": "Saving…"
+    },
+    "confirm": {
+      "title": "Delete role?",
+      "message": "Role \"{{ label }}\" (group {{ group }}) will be deleted. Its rights end immediately: members without another role fall back to Standard if they are in {{ requiredGroup }}, otherwise they lose access.",
+      "confirm": "Delete"
+    },
+    "message": {
+      "saved": "Changes saved.",
+      "created": "Role \"{{ label }}\" created.",
+      "reloaded": "The latest version has been loaded. Reapply your change if needed.",
+      "gone": "This role no longer exists; the list has been updated.",
+      "deleted": "Role \"{{ label }}\" deleted.",
+      "exported": "Export downloaded.",
+      "exportFailed": "Export failed: {{ reason }}",
+      "importRejected": "Import rejected: {{ reason }}",
+      "importFailed": "Import failed: {{ reason }}",
+      "importApplied": "Import applied: {{ count }} role(s) changed."
+    }
+  },
+  "preview": {
+    "title": "View effect",
+    "intro": "What does someone with these groups get? The same calculation as when access is enforced, over the stored roles — unsaved changes do not count.",
+    "roles": "Roles",
+    "inactive": "(inactive)",
+    "noCustomRoles": "No custom roles yet.",
+    "groups": "Groups",
+    "remove": "Remove {{ group }}",
+    "addGroup": "Add group name",
+    "groupPlaceholder": "e.g. team-finance",
+    "addHint": "Add with Enter. Case does not matter.",
+    "memberOf": "member of `{{ group }}`",
+    "baseGroupFallback": "the base group",
+    "adminGroupFallback": "the admin group",
+    "run": "Show effect",
+    "calculating": "Calculating…",
+    "appAccess": "Access to the app",
+    "basis": "Basis",
+    "rolesLabel": "Roles",
+    "sources": "Sources",
+    "noSources": "No sources",
+    "features": "Features",
+    "ignored": "Ignored",
+    "unmatched": "No active role for: {{ groups }}. Check the spelling.",
+    "prompt": "Choose roles or groups and click Show effect.",
+    "admission": {
+      "no": "No — this combination of groups gives no access to {{ product }}.",
+      "adminGroup": "Yes, via administration ({{ group }})",
+      "requiredGroup": "Yes, via the base group ({{ group }})",
+      "role": "Yes, via a role",
+      "yes": "Yes"
+    },
+    "via": "via {{ roles }}",
+    "state": {
+      "unavailable": "not available ({{ reason }})",
+      "notConfigured": "not configured"
+    },
+    "reason": {
+      "no_sources": "no configured source",
+      "no_chat": "requires local chat"
+    }
+  }
+}

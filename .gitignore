@@ -67,3 +67,6 @@ eval/media-questions.yaml
 
 # Downloaded runtimes (llama.cpp); see tools/setup-llama.py
 runtime/
+
+# Angular build cache
+.angular/

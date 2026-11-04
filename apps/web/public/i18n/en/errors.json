@@ -1,0 +1,110 @@
+{
+  "unknown": "Something went wrong. Try again.",
+  "network": "The server cannot be reached. Check the connection and try again.",
+  "server": "The server ran into a problem. Try again in a moment.",
+  "rate_limited": "Too many requests in a short time. Wait a moment and try again.",
+  "api": {
+    "invalid_request": "The request was incomplete or invalid.",
+    "thread_not_found": "This conversation no longer exists.",
+    "access_policy_unavailable": "The access settings cannot be read right now. Try again in a moment.",
+    "document_tool_missing": "Choose an analysis for the document.",
+    "document_file_missing": "The file is empty or missing. Choose another file.",
+    "document_too_large": "The file is too large.",
+    "document_type_not_allowed": "This file type is not supported.",
+    "document_content_mismatch": "The file's content does not match its type.",
+    "document_job_id_invalid": "This analysis cannot be found.",
+    "document_service_unavailable": "The document service cannot be reached. Try again later.",
+    "document_service_rejected": "The document service refused the request.",
+    "document_service_error": "The document service ran into a problem. Try again later.",
+    "media_invalid_request": "This image cannot be shown.",
+    "media_not_found": "This image no longer exists.",
+    "media_source_unavailable": "The source of this image cannot be reached right now.",
+    "media_source_rejected": "The source of this image sent something that is not an image."
+  },
+  "access": {
+    "no_access_role": "You no longer have access.",
+    "feature_not_granted": "Your role does not give access to {{ feature }}. Ask an administrator for access.",
+    "feature_not_granted_any": "Your role does not give access to this feature. Ask an administrator for access.",
+    "source_not_granted": "Your role does not give access to the source {{ source }}. Ask an administrator for access.",
+    "source_not_granted_any": "Your role does not give access to this source. Ask an administrator for access.",
+    "ask_not_granted": "Your role does not give access to asking questions. Ask an administrator for access.",
+    "ask_not_granted_documents": "Your role does not give access to asking questions. Document analysis only works together with asking questions. Ask an administrator for access.",
+    "ask_unavailable": "Asking questions is not possible right now: no sources are available for your role. Ask an administrator for help.",
+    "ask_unavailable_documents": "Asking questions is not possible right now: no sources are available for your role. Document analysis only works together with asking questions. Ask an administrator for help."
+  },
+  "auth": {
+    "callback": {
+      "forbidden": {
+        "title": "You have no access to {{ product }}",
+        "body": "Your account does not have access to {{ product }} yet. Ask an administrator for access."
+      },
+      "failed": {
+        "title": "Sign-in failed",
+        "body": "Something went wrong while signing you in. Try again."
+      },
+      "cancelled": {
+        "title": "Sign-in cancelled",
+        "body": "Sign-in was cancelled. Sign in to continue."
+      }
+    },
+    "session": {
+      "session_missing": {
+        "title": "Sign-in required",
+        "body": "Sign in to continue."
+      },
+      "session_invalid": {
+        "title": "Your session has expired",
+        "body": "Sign in again to continue."
+      },
+      "session_outdated": {
+        "title": "Your access has changed",
+        "body": "Your access settings have changed. Sign in again to continue."
+      }
+    },
+    "forbidden": {
+      "group_required": "Your account is not a member of the group this requires. Ask an administrator for access.",
+      "admin_not_configured": "Administration is not set up on this server."
+    }
+  },
+  "stream": {
+    "no_sources_reached": "None of the sources could be reached.",
+    "fusion_error": "The answer model reported an error.",
+    "fusion_unavailable": "The local answer model is not available.",
+    "stream_failed": "Something went wrong while answering. Try again."
+  },
+  "answer": {
+    "no_results": "No relevant information was found in the connected sources. Try rephrasing your question."
+  },
+  "admin": {
+    "invalid": "The data does not meet the rules.",
+    "immutable": "This part of a system role cannot be changed.",
+    "duplicate": "This name is already in use.",
+    "version_conflict": "The role has changed in the meantime. Reload it.",
+    "not_found": "This role no longer exists.",
+    "system_role": "A system role cannot be deleted.",
+    "too_many_roles": "There can be at most {{ max }} custom roles.",
+    "too_large": "The import file is too large (at most {{ maxKb }} kB).",
+    "field": "{{ message }} (field: {{ field }})"
+  },
+  "chat": {
+    "agentSkipped": "Source {{ source }} was skipped.",
+    "allFailed": {
+      "title": "No answer available",
+      "body": "All sources were skipped or returned an error. Try again shortly."
+    },
+    "fusionUnavailable": {
+      "body": "The answer model does not respond. An administrator can check whether the fusion service is running."
+    },
+    "fatal": {
+      "body": "The question was not answered. Try again."
+    }
+  },
+  "documents": {
+    "onlyPdf": "Only PDF files are supported. Choose another file.",
+    "tooLarge": "The file is too large (at most {{ maxMb }} MB).",
+    "failed": "The document analysis failed.",
+    "aborted": "The document analysis was interrupted.",
+    "timeout": "The document service did not respond in time.",
+    "toolsUnavailable": "The list of analyses is not available."
+  }
+}

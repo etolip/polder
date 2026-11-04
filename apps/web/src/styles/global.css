@@ -1,0 +1,180 @@
+/* Self-hosted Inter + JetBrains Mono; must stay the first rule in this file. */
+@import './fonts.css';
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  font-family: var(--pl-font-body);
+  background: var(--pl-bg);
+  color: var(--pl-fg);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+/*
+ * Keyboard focus (WCAG 2.4.7, 2.4.11): one ring for every control, 2px in
+ * --pl-focus-ring and 2px away from the control. The gap keeps the ring on
+ * the surface around the control, never against its own fill or border:
+ * 4.8-5.5:1 on the light surfaces, 8.6-10.4:1 on the dark ones (see
+ * tokens.css). :focus-visible keeps mouse and touch focus quiet; text
+ * fields show it on every focus, as browsers treat them as keyboard input.
+ * Components only adjust it where their surroundings need that: inside
+ * controls that touch their neighbours or sit in a clipping container,
+ * closer in beside running text or the logo, on the composer box instead
+ * of its borderless field, and on a halo where a control floats over
+ * images or the logo.
+ */
+:focus-visible {
+  outline: 2px solid var(--pl-focus-ring);
+  outline-offset: 2px;
+}
+
+/* When Tab scrolls a control into view at the edge of a scrolling area (the
+   message list, the admin content), the browser stops at the control's own
+   edge; the margin brings its focus ring into view as well. */
+a[href],
+button,
+input,
+select,
+textarea,
+[tabindex] {
+  scroll-margin: 8px;
+}
+
+/*
+ * Links are underlined: the green accent is too close to body text (about
+ * 2:1) to mark a link by colour alone (WCAG 1.4.1). Opting out here, as they
+ * carry their own affordance: links acting as buttons (role="button", such
+ * as the citation chips in answers) and links in a <nav>. Links styled as
+ * buttons (skip link, admin entry, back link) opt out in their own
+ * component.
+ */
+a {
+  color: var(--pl-accent);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+}
+a:hover {
+  text-decoration-thickness: 2px;
+}
+a:where([role='button'], .pl-citation-marker),
+nav a {
+  text-decoration: none;
+}
+
+/*
+ * Markdown content (rendered by ngx-markdown).
+ * Token-based styles only — palette flips automatically on [data-theme="dark"].
+ */
+markdown p,
+markdown ul,
+markdown ol,
+markdown blockquote {
+  margin: 0 0 12px;
+  line-height: 1.65;
+}
+markdown h1,
+markdown h2,
+markdown h3,
+markdown h4 {
+  margin: 14px 0 8px;
+  line-height: 1.3;
+  color: var(--pl-fg);
+}
+markdown code {
+  font-family: var(--pl-font-mono);
+  font-size: 0.85em;
+  background: var(--pl-bg-muted);
+  border: 1px solid var(--pl-border);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+markdown pre {
+  background: var(--pl-bg-muted);
+  border: 1px solid var(--pl-border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  overflow-x: auto;
+  margin: 8px 0 16px;
+}
+markdown pre code {
+  background: transparent;
+  border: none;
+  padding: 0;
+  font-size: 0.85rem;
+  line-height: 1.55;
+}
+markdown blockquote {
+  border-left: 3px solid var(--pl-border);
+  padding-left: 12px;
+  color: var(--pl-fg-muted);
+}
+
+/*
+ * highlight.js token palette for code blocks in chat answers (highlighting
+ * itself: app/app.highlight.ts). Colours come from the --pl-code-* tokens,
+ * which clear WCAG-AA on the code-block surface in both themes; weight and
+ * italics separate the tokens that share a colour.
+ */
+.hljs {
+  color: var(--pl-fg);
+  background: transparent;
+}
+.hljs-keyword,
+.hljs-built_in,
+.hljs-type,
+.hljs-selector-tag,
+.hljs-name,
+.hljs-tag,
+.hljs-attr,
+.hljs-variable.language_ {
+  color: var(--pl-code-keyword);
+}
+.hljs-string,
+.hljs-regexp,
+.hljs-template-tag {
+  color: var(--pl-code-string);
+}
+.hljs-number,
+.hljs-literal,
+.hljs-symbol,
+.hljs-bullet {
+  color: var(--pl-code-number);
+}
+.hljs-title,
+.hljs-section {
+  color: var(--pl-fg);
+  font-weight: 600;
+}
+.hljs-comment,
+.hljs-quote {
+  color: var(--pl-fg-muted);
+  font-style: italic;
+}
+.hljs-meta,
+.hljs-doctag {
+  color: var(--pl-fg-muted);
+}
+.hljs-addition {
+  color: var(--pl-success);
+}
+.hljs-deletion {
+  color: var(--pl-danger);
+}
+.hljs-link {
+  color: var(--pl-accent);
+  text-decoration: underline;
+}
+.hljs-emphasis {
+  font-style: italic;
+}
+.hljs-strong {
+  font-weight: 600;
+}

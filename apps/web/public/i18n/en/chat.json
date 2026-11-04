@@ -1,0 +1,133 @@
+{
+  "input": {
+    "label": "Ask a question",
+    "attach": "Upload PDF",
+    "attachTitle": "Attach PDF",
+    "fileInput": "Choose PDF file",
+    "placeholder": "Ask your question...",
+    "sendLabel": "Send question",
+    "send": "Send",
+    "dropOverlay": "Drop a PDF to upload"
+  },
+  "filePill": {
+    "group": "Attached file",
+    "remove": "Remove file",
+    "privacy": "The document is processed locally and deleted after extraction."
+  },
+  "loading": {
+    "label": "Composing the answer..."
+  },
+  "onboarding": {
+    "title": "Ask your first question",
+    "subtitle": "Or pick one of the examples below.",
+    "examples": "Example questions",
+    "prompts": {
+      "onboarding": "What is the procedure for onboarding a new team member?",
+      "issues": "Show the open issues from last week.",
+      "backup": "Which documents describe the backup policy?",
+      "release": "Combine information from all sources about the release process."
+    }
+  },
+  "thinking": {
+    "aria": "Composing the answer",
+    "phase": {
+      "gatewayStart": "Question understood...",
+      "confluenceFetching": "Searching Confluence...",
+      "confluenceDone": "Confluence pages read",
+      "confluenceSkipped": "Confluence skipped",
+      "jiraFetching": "Fetching Jira tickets...",
+      "jiraDone": "Jira issues scanned",
+      "jiraSkipped": "Jira skipped",
+      "filesystemFetching": "Searching files...",
+      "filesystemDone": "Files read",
+      "filesystemSkipped": "Files skipped",
+      "fusionStart": "Combining answers...",
+      "fusionStreaming": "Composing answer..."
+    }
+  },
+  "page": {
+    "stop": "Stop",
+    "stopLabel": "Stop answer",
+    "stopTitle": "Interrupt this answer"
+  },
+  "documents": {
+    "progress": {
+      "reading": "Reading document…",
+      "analyzingTables": "Analyzing tables…",
+      "detectingCountries": "Detecting countries…"
+    },
+    "dismissError": "Dismiss error"
+  },
+  "message": {
+    "imageStrip": "Images from cited sources",
+    "cancelled": "Cancelled",
+    "interrupted": "Answer incomplete — generation stopped early. The sources below are complete."
+  },
+  "image": {
+    "open": "Open image {{ name }}",
+    "alt": "Image",
+    "unavailable": "Image not available"
+  },
+  "citation": {
+    "label": "Source {{ n }}"
+  },
+  "sources": {
+    "toggle": "Sources ({{ count }})",
+    "list": "Sources consulted",
+    "citedAs": "Cited as",
+    "copyPath": "Copy path",
+    "copied": "Copied!",
+    "open": "Open",
+    "openSource": "Open source",
+    "images": "Images for this source",
+    "moreImages": "{{ count }} more images",
+    "type": {
+      "filesystem": "File"
+    }
+  },
+  "citationPanel": {
+    "label": "Source details",
+    "title": "Source",
+    "closeLabel": "Close source panel",
+    "lastModified": "Last modified: {{ date }}",
+    "openedBeside": "Source opened beside the answer: {{ title }}"
+  },
+  "documentTools": {
+    "close": "Close tool selection",
+    "title": "What do you want to do with this document?",
+    "empty": "No tools are available for this type of document right now.",
+    "incompatible": "Not suitable for this file",
+    "ariaCompatible": "{{ label }} — {{ description }}",
+    "ariaIncompatible": "{{ label }} — not suitable for this file"
+  },
+  "documentResult": {
+    "title": "Document analysis",
+    "lowConfidence": "Low confidence",
+    "origin": "Country of origin",
+    "shipping": "Country of shipment",
+    "notFound": "Not found in this document.",
+    "unknown": "Unknown tool result: {{ toolId }}",
+    "evidence": "Evidence ({{ count }})"
+  },
+  "sidebar": {
+    "renameLabel": "New title for conversation {{ title }}",
+    "deleteGroup": "Delete conversation {{ title }}?",
+    "confirmText": "Are you sure?",
+    "confirmYes": "Yes",
+    "confirmNo": "No",
+    "rename": "Rename conversation",
+    "delete": "Delete conversation",
+    "time": {
+      "now": "Just now",
+      "minutes": "{{ count }} min ago",
+      "oneHour": "1 hour ago",
+      "hours": "{{ count }} hours ago",
+      "yesterday": "Yesterday",
+      "days": "{{ count }} days ago",
+      "oneWeek": "1 week ago",
+      "weeks": "{{ count }} weeks ago",
+      "oneMonth": "1 month ago",
+      "months": "{{ count }} months ago"
+    }
+  }
+}

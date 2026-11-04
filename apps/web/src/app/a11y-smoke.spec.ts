@@ -1,0 +1,998 @@
+/**
+ * A11y smoke test on the rendered DOM.
+ *
+ * Renders each listed component with TestBed (minimal inputs, stubbed
+ * services, no network) in the states that surface its interactive markup,
+ * then queries the real DOM and requires every `button`, `a[href]`, `input`,
+ * `select`, `textarea` and `[role=button]` to have an accessible name: text
+ * content, `aria-label`, `aria-labelledby`, `title`, or an associated
+ * `<label>`.
+ *
+ * The list is maintained explicitly — when a new component is added, add it
+ * here with a scenario that renders its controls. That trade-off (manual
+ * list vs. file-system reflection) is fine because the cost of forgetting an
+ * a11y attribute is high and adding a component to the list is cheap. Every
+ * scenario must render at least one interactive element, so a scenario that
+ * silently renders nothing fails instead of passing vacuously.
+ *
+ * The blocked-access notice must take focus to its only button — checked
+ * separately at the end. Texts render from the English catalog.
+ */
+
+import type { EnvironmentProviders, Provider, Type } from '@angular/core';
+import { signal } from '@angular/core';
+import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { provideRouter } from '@angular/router';
+import { provideMarkdown } from 'ngx-markdown';
+import { Subject, of, throwError } from 'rxjs';
+import type {
+  AccessAuditEntry,
+  AccessDeniedBody,
+  AccessPreviewResponse,
+  AccessRole,
+  AccessStatusResponse,
+  CapabilitiesResponse,
+  DocumentTool,
+  EffectiveAccess,
+  ListThreadsResponse,
+  Snippet,
+  SnippetImage,
+  StreamEvent,
+  Thread,
+  ThreadDetailResponse,
+} from '@polder-ai/shared-types';
+
+import { AccessBlockedOverlayComponent } from './components/access-blocked-overlay.component';
+import { AdminEntryButtonComponent } from './components/admin-entry-button.component';
+import { AuthStatusComponent } from './components/auth-status.component';
+import { ChatInputComponent } from './components/chat-input.component';
+import { CitationPanelComponent } from './components/citation-panel.component';
+import { ErrorBannerComponent } from './components/error-banner.component';
+import { ErrorInlineComponent } from './components/error-inline.component';
+import { ImageLightboxComponent } from './components/image-lightbox.component';
+import { LanguageSwitchComponent } from './components/language-switch.component';
+import { MessageComponent } from './components/message.component';
+import { MessageListComponent } from './components/message-list.component';
+import { ThemeToggleComponent } from './components/theme-toggle.component';
+import { ThreadSidebarComponent } from './components/thread-sidebar/thread-sidebar.component';
+import type { ChatMessage } from './models/chat-message.model';
+import { AccessAuditPageComponent } from './pages/admin/access-audit.component';
+import { AccessPreviewComponent } from './pages/admin/access-preview.component';
+import { AccessRolesPageComponent } from './pages/admin/access-roles.component';
+import { AdminShellComponent } from './pages/admin/admin-shell.component';
+import { ChatPageComponent } from './pages/chat/chat.component';
+import { ACCESS_DENIALS, AccessDeniedError } from './services/access.util';
+import { AdminAccessService } from './services/admin-access.service';
+import { ApiService } from './services/api.service';
+import { AuthService, type SessionUser } from './services/auth.service';
+import { CapabilitiesService } from './services/capabilities.service';
+import { HIDDEN_VIEW, type LoginView, manualView } from './services/login-flow';
+import { ChatService, type ChatErrorKind, type ChatErrorState } from './services/chat.service';
+import { ConnectivityService } from './services/connectivity.service';
+import { DocumentToolsService } from './services/document-tools.service';
+
+const INTERACTIVE_SELECTOR = 'button, a[href], input, select, textarea, [role="button"]';
+const THEME_STORAGE_KEY = 'polder.theme';
+
+/**
+ * Known gaps, keyed by `<component> (<scenario>)`, as element descriptors
+ * (see `describeElement`). A scenario must produce EXACTLY this list: a new
+ * unnamed control fails the test, and so does fixing a listed one — forcing
+ * its removal here. Each entry is tracked for a follow-up fix in the owning
+ * component.
+ */
+const KNOWN_GAPS: Readonly<Record<string, readonly string[]>> = {};
+
+// ------------------------------------------------------------ name checking
+
+/** Text a control exposes through its content, skipping aria-hidden subtrees. */
+function nameFromContent(node: Node): string {
+  if (node.nodeType === Node.TEXT_NODE) {
+    return node.textContent ?? '';
+  }
+  if (!(node instanceof Element) || node.getAttribute('aria-hidden') === 'true') {
+    return '';
+  }
+  if (node instanceof HTMLImageElement) {
+    return node.alt;
+  }
+  return Array.from(node.childNodes).map(nameFromContent).join(' ');
+}
+
+function accessibleName(el: HTMLElement): string {
+  const labelledBy = (el.getAttribute('aria-labelledby') ?? '')
+    .split(/\s+/)
+    .filter((id) => id.length > 0)
+    .map((id) => el.ownerDocument.getElementById(id)?.textContent ?? '')
+    .join(' ');
+  const labelable =
+    el instanceof HTMLInputElement ||
+    el instanceof HTMLSelectElement ||
+    el instanceof HTMLTextAreaElement ||
+    el instanceof HTMLButtonElement;
+  const labels = labelable
+    ? Array.from(el.labels ?? [])
+        .map((label) => label.textContent ?? '')
+        .join(' ')
+    : '';
+  const candidates = [
+    labelledBy,
+    el.getAttribute('aria-label') ?? '',
+    labels,
+    el.getAttribute('title') ?? '',
+  ];
+  if (el instanceof HTMLInputElement) {
+    if (['button', 'submit', 'reset'].includes(el.type)) {
+      candidates.push(el.value);
+    }
+  } else if (!(el instanceof HTMLSelectElement) && !(el instanceof HTMLTextAreaElement)) {
+    candidates.push(nameFromContent(el));
+  }
+  return candidates.map((c) => c.trim()).find((c) => c.length > 0) ?? '';
+}
+
+/** Stable, human-readable handle for an element in failure messages. */
+function describeElement(el: HTMLElement): string {
+  const tag = el.tagName.toLowerCase();
+  const testId = el.getAttribute('data-testid');
+  if (testId) {
+    return `${tag}[data-testid="${testId}"]`;
+  }
+  const cls = el.classList.item(0);
+  return cls ? `${tag}.${cls}` : tag;
+}
+
+function interactiveElements(root: HTMLElement): HTMLElement[] {
+  return Array.from(root.querySelectorAll<HTMLElement>(INTERACTIVE_SELECTOR)).filter(
+    (el) => !(el instanceof HTMLInputElement && el.type === 'hidden'),
+  );
+}
+
+// ---------------------------------------------------------------- rendering
+
+interface MountOptions<T> {
+  providers?: (Provider | EnvironmentProviders)[];
+  inputs?: Record<string, unknown>;
+  /** Drives the component into the state under test after the first render. */
+  act?: (fixture: ComponentFixture<T>) => void | Promise<void>;
+}
+
+/**
+ * Yield to pending microtasks and timers (ngx-markdown renders
+ * asynchronously), then re-render. Deliberately not `whenStable()`: it only
+ * tracks Angular's pending tasks, not ngx-markdown's promise-based render.
+ */
+async function flush<T>(fixture: ComponentFixture<T>): Promise<void> {
+  for (let i = 0; i < 2; i++) {
+    await new Promise<void>((resolve) => setTimeout(resolve));
+    fixture.detectChanges();
+  }
+}
+
+async function mount<T>(component: Type<T>, options: MountOptions<T> = {}): Promise<HTMLElement> {
+  TestBed.configureTestingModule({
+    imports: [component],
+    providers: options.providers ?? [],
+  });
+  const fixture = TestBed.createComponent(component);
+  for (const [name, value] of Object.entries(options.inputs ?? {})) {
+    fixture.componentRef.setInput(name, value);
+  }
+  fixture.detectChanges();
+  await flush(fixture);
+  if (options.act) {
+    await options.act(fixture);
+    fixture.detectChanges();
+    await flush(fixture);
+  }
+  return fixture.nativeElement as HTMLElement;
+}
+
+/**
+ * `matchMedia` stub that answers `(max-width: NNNpx)` queries for the given
+ * viewport width; every other query (e.g. `prefers-color-scheme`) is false.
+ */
+function stubViewport(width: number): void {
+  Object.defineProperty(window, 'matchMedia', {
+    configurable: true,
+    writable: true,
+    value: (query: string): MediaQueryList => {
+      const m = /max-width:\s*(\d+)px/.exec(query);
+      return {
+        matches: m ? width <= Number(m[1]) : false,
+        media: query,
+        onchange: null,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+        addListener: () => undefined,
+        removeListener: () => undefined,
+        dispatchEvent: () => false,
+      } as unknown as MediaQueryList;
+    },
+  });
+}
+
+// ----------------------------------------------------------------- fixtures
+
+const IMAGE: SnippetImage = {
+  id: 'img-1',
+  url: '/api/media/confluence/img-1',
+  fileName: 'schema.png',
+  caption: 'Architecture diagram',
+};
+
+const FS_SNIPPET: Snippet = {
+  id: 'fs-2-19',
+  source: 'filesystem',
+  title: 'plan.pdf',
+  url: 'file:///srv/share/plan.pdf',
+  score: 1,
+  text: 'Contents of the document.',
+  metadata: { path: '/srv/share/plan.pdf', modified_at: '2026-09-01' },
+  images: [IMAGE],
+};
+
+const CONF_SNIPPET: Snippet = {
+  id: 'conf-1',
+  source: 'confluence',
+  title: 'Onboarding',
+  url: 'https://wiki.example.test/pages/1',
+  score: 0.9,
+  text: 'Onboarding procedure.',
+  metadata: { page_id: '1', space_key: 'HR' },
+};
+
+const ANSWER: ChatMessage = {
+  id: 'a1',
+  role: 'assistant',
+  content: 'See [fs-2-19] and [conf-1], and the old reference [1].',
+  createdAt: 0,
+  snippets: [FS_SNIPPET, CONF_SNIPPET],
+  citations: [
+    { snippetId: 'fs-2-19', positions: [4] },
+    { snippetId: 'conf-1', positions: [18] },
+  ],
+};
+
+const THREADS: Thread[] = [
+  { id: 't1', title: 'Onboarding', createdAt: 0, updatedAt: 2, messageCount: 2 },
+  { id: 't2', title: 'Release process', createdAt: 0, updatedAt: 1, messageCount: 4 },
+];
+
+const PDF_TOOL: DocumentTool = {
+  id: 'pdf-origin',
+  label: 'Countries of origin',
+  description: 'Finds the countries of origin and dispatch.',
+  supportedMime: ['application/pdf'],
+  kind: 'deterministic',
+  estimatedSeconds: 5,
+  extractionVersion: 1,
+};
+
+const ADMIN: SessionUser = {
+  sub: 'u-1',
+  username: 'alex',
+  authorized: true,
+  admin: true,
+};
+
+function errorState(kind: ChatErrorKind): ChatErrorState {
+  return { kind, text: { key: 'errors.unknown' }, detail: 'boom', source: 'jira' };
+}
+
+/** An effective access with only `features` switched on (roles and permissions). */
+function roleAccess(features: Partial<EffectiveAccess['features']>): EffectiveAccess {
+  return {
+    basis: 'role',
+    roles: [{ id: 'r-fin', label: 'Finance' }],
+    sources: ['filesystem'],
+    features: { localChat: false, documents: false, ...features },
+    unavailable: [],
+  };
+}
+
+const POLICY_403: AccessDeniedBody = {
+  statusCode: 403,
+  code: 'feature_not_granted',
+  message: 'No local questions.',
+  feature: 'localChat',
+};
+
+// -------------------------------------------------------------------- stubs
+
+function apiStub(): Partial<ApiService> {
+  return {
+    getCapabilities: () => of<CapabilitiesResponse>({}),
+    streamChat: () => new Subject<StreamEvent>().asObservable(),
+    listThreads: () => of<ListThreadsResponse>({ threads: THREADS }),
+    getThread: () => of<ThreadDetailResponse>({ thread: THREADS[0]!, messages: [] }),
+  };
+}
+
+function connectivityStub(offline: boolean): Partial<ConnectivityService> {
+  return {
+    online: signal(!offline).asReadonly(),
+    showOfflineBanner: signal(offline).asReadonly(),
+    probeOnce: () => Promise.resolve(),
+  };
+}
+
+function authStub(user: SessionUser | null): Partial<AuthService> {
+  return {
+    user: signal(user).asReadonly(),
+    loading: signal(false).asReadonly(),
+    enabled: signal(true).asReadonly(),
+    // Signed out: the manual overlay (its card and button are part of the audit).
+    loginView: signal<LoginView>(user ? HIDDEN_VIEW : manualView('required')).asReadonly(),
+    login: () => undefined,
+    logout: () => Promise.resolve(),
+    refresh: () => Promise.resolve(user),
+  };
+}
+
+function documentToolsStub(): Partial<DocumentToolsService> {
+  return {
+    listTools: () => Promise.resolve([PDF_TOOL]),
+    reloadTools: () => Promise.resolve([PDF_TOOL]),
+    submit: () => Promise.reject(new Error('unused in the a11y smoke test')),
+    getJob: () => Promise.reject(new Error('unused in the a11y smoke test')),
+    pollJob: () => Promise.reject(new Error('unused in the a11y smoke test')),
+    resetCache: () => undefined,
+  };
+}
+
+// ----------------------------------------------------- access-admin fixtures
+
+const ACCESS_STATUS: AccessStatusResponse = {
+  enabled: true,
+  admission: 'requiredGroupOrRole',
+  roleGroupPrefixes: ['grp-polder-'],
+  agents: ['confluence', 'jira', 'filesystem'],
+  requiredGroup: 'grp-polder',
+  adminGroup: 'grp-polder-admins',
+  sessionsNotBefore: null,
+  policyVersion: 3,
+};
+
+const FIN_REF = { id: 'r-fin', label: 'Finance' };
+
+function accessRole(
+  over: Partial<AccessRole> & Pick<AccessRole, 'id' | 'kind' | 'label'>,
+): AccessRole {
+  return {
+    groupName: null,
+    description: '',
+    enabled: true,
+    sources: [],
+    features: { localChat: true, documents: true },
+    version: 1,
+    createdAt: 0,
+    updatedAt: 0,
+    updatedBy: 'system',
+    ...over,
+  };
+}
+
+const FIN_ROLE = accessRole({
+  ...FIN_REF,
+  kind: 'custom',
+  groupName: 'grp-polder-finance',
+  sources: ['filesystem'],
+  features: { localChat: true, documents: false },
+});
+
+const ACCESS_ROLES: AccessRole[] = [
+  accessRole({ id: 'r-admin', kind: 'admin', label: 'Administrator', sources: 'all' }),
+  accessRole({
+    id: 'r-default',
+    kind: 'default',
+    label: 'Standard',
+    sources: ['confluence', 'jira', 'filesystem'],
+  }),
+  FIN_ROLE,
+];
+
+const ACCESS_PREVIEW: AccessPreviewResponse = {
+  admitted: true,
+  admittedVia: 'role',
+  access: {
+    basis: 'role',
+    roles: [FIN_REF],
+    sources: ['filesystem'],
+    features: { localChat: true, documents: false },
+    unavailable: [],
+  },
+  provenance: {
+    sources: [{ source: 'filesystem', grantedBy: [FIN_REF] }],
+    features: [{ feature: 'localChat', grantedBy: [FIN_REF] }],
+    ignored: [
+      { kind: 'source', source: 'wiki-old', reason: 'not_configured', grantedBy: [FIN_REF] },
+    ],
+  },
+  unmatchedGroups: ['grp-polder-tpyo'],
+};
+
+const ACCESS_AUDIT: AccessAuditEntry[] = [
+  {
+    id: 'a-2',
+    actorSub: 'sub-1',
+    actorName: 'alex',
+    requestId: 'req-2',
+    createdAt: Date.UTC(2026, 8, 29, 12, 3, 12),
+    targetType: 'role',
+    action: 'role.updated',
+    targetId: FIN_REF.id,
+    targetLabel: FIN_REF.label,
+    before: FIN_ROLE,
+    after: { ...FIN_ROLE, sources: ['filesystem', 'jira'], version: 2 },
+  },
+  {
+    id: 'a-1',
+    actorSub: 'sub-1',
+    actorName: 'alex',
+    requestId: 'req-1',
+    createdAt: Date.UTC(2026, 8, 28, 8, 0, 0),
+    targetType: 'role',
+    action: 'role.created',
+    targetId: FIN_REF.id,
+    targetLabel: FIN_REF.label,
+    before: null,
+    after: FIN_ROLE,
+  },
+];
+
+/**
+ * The access-admin API for the Roles and Change log pages and the preview
+ * panel, without a network. An import dry run would delete the custom role,
+ * so its diff renders.
+ */
+function adminAccessStub(): Partial<AdminAccessService> {
+  return {
+    status: () => Promise.resolve(structuredClone(ACCESS_STATUS)),
+    listRoles: () => Promise.resolve(structuredClone(ACCESS_ROLES)),
+    getRole: (id) => Promise.resolve(structuredClone(ACCESS_ROLES.find((r) => r.id === id)!)),
+    preview: () => Promise.resolve(structuredClone(ACCESS_PREVIEW)),
+    audit: () => Promise.resolve({ entries: structuredClone(ACCESS_AUDIT), nextCursor: 'c-2' }),
+    importPolicy: (body) =>
+      Promise.resolve({
+        dryRun: body.dryRun,
+        roles: [
+          {
+            change: 'delete',
+            kind: 'custom',
+            label: FIN_REF.label,
+            before: structuredClone(FIN_ROLE),
+            after: null,
+          },
+        ],
+        unchangedRoles: 2,
+        notices: [],
+        auditId: null,
+      }),
+  };
+}
+
+function accessAdminProviders(): (Provider | EnvironmentProviders)[] {
+  return [provideRouter([]), { provide: AdminAccessService, useValue: adminAccessStub() }];
+}
+
+/** Clicks the first `selector` match whose text starts with `label`, then re-renders. */
+async function clickByText<T>(
+  fixture: ComponentFixture<T>,
+  selector: string,
+  label: string,
+): Promise<void> {
+  const root = fixture.nativeElement as HTMLElement;
+  const target = Array.from(root.querySelectorAll<HTMLElement>(selector)).find((el) =>
+    (el.textContent ?? '').trim().startsWith(label),
+  );
+  if (!target) {
+    throw new Error(`nothing matches ${selector} with text "${label}"`);
+  }
+  target.click();
+  fixture.detectChanges();
+  await flush(fixture);
+}
+
+/** Fails the scenario when its act did not reach the state under test. */
+function requireRendered<T>(fixture: ComponentFixture<T>, selector: string): void {
+  if (!(fixture.nativeElement as HTMLElement).querySelector(selector)) {
+    throw new Error(`the scenario did not render ${selector}`);
+  }
+}
+
+/** Picks `file` in the page's import field, as the file dialog would, then re-renders. */
+async function chooseImportFile<T>(fixture: ComponentFixture<T>, file: File): Promise<void> {
+  const input = (fixture.nativeElement as HTMLElement).querySelector<HTMLInputElement>(
+    'input[type="file"]',
+  );
+  if (!input) {
+    throw new Error('no import field');
+  }
+  Object.defineProperty(input, 'files', { configurable: true, value: [file] });
+  input.dispatchEvent(new Event('change'));
+  await flush(fixture);
+  await flush(fixture);
+}
+
+function chatPageProviders(
+  user: SessionUser | null,
+  access?: EffectiveAccess,
+): (Provider | EnvironmentProviders)[] {
+  const api: Partial<ApiService> = access
+    ? {
+        ...apiStub(),
+        getCapabilities: () => of<CapabilitiesResponse>({ access }),
+        streamChat: () => throwError(() => new AccessDeniedError(POLICY_403)),
+      }
+    : apiStub();
+  return [
+    provideRouter([]),
+    provideMarkdown(),
+    { provide: ApiService, useValue: api },
+    { provide: ConnectivityService, useValue: connectivityStub(false) },
+    { provide: DocumentToolsService, useValue: documentToolsStub() },
+    { provide: AuthService, useValue: authStub(user) },
+  ];
+}
+
+function sidebarProviders(): Provider[] {
+  const chat: Partial<ChatService> = {
+    clearForNewChat: () => undefined,
+    loadThread: () => undefined,
+  };
+  return [
+    { provide: ApiService, useValue: apiStub() },
+    { provide: ChatService, useValue: chat },
+  ];
+}
+
+// ---------------------------------------------------------------- scenarios
+
+interface Scenario {
+  name: string;
+  render: () => Promise<HTMLElement>;
+}
+
+interface Candidate {
+  name: string;
+  scenarios: Scenario[];
+}
+
+const ERROR_KINDS_WITH_ACTIONS: ChatErrorKind[] = [
+  'all-agents-failed',
+  'fusion-unavailable',
+  'fatal',
+];
+
+const CANDIDATES: Candidate[] = [
+  // Header controls that turn icon-only up to 800 px.
+  {
+    name: 'AdminEntryButtonComponent',
+    scenarios: [
+      {
+        name: 'admin',
+        render: () =>
+          mount(AdminEntryButtonComponent, {
+            providers: [provideRouter([]), { provide: AuthService, useValue: authStub(ADMIN) }],
+          }),
+      },
+    ],
+  },
+  {
+    name: 'AuthStatusComponent',
+    scenarios: [
+      {
+        name: 'signed out',
+        render: () =>
+          mount(AuthStatusComponent, {
+            providers: [{ provide: AuthService, useValue: authStub(null) }],
+          }),
+      },
+      {
+        name: 'signed in',
+        render: () =>
+          mount(AuthStatusComponent, {
+            providers: [{ provide: AuthService, useValue: authStub(ADMIN) }],
+          }),
+      },
+    ],
+  },
+  {
+    // The compact top bar shows only an arrow for "Back to chat". The
+    // shell starts the connectivity poll: stubbed, so it fetches nothing.
+    name: 'AdminShellComponent',
+    scenarios: [
+      {
+        name: 'signed-in admin',
+        render: () =>
+          mount(AdminShellComponent, {
+            providers: [
+              provideRouter([]),
+              { provide: AuthService, useValue: authStub(ADMIN) },
+              { provide: ConnectivityService, useValue: connectivityStub(false) },
+            ],
+          }),
+      },
+      {
+        // The offline banner's "Retry now" above the top bar.
+        name: 'signed-in admin, gateway down',
+        render: () =>
+          mount(AdminShellComponent, {
+            providers: [
+              provideRouter([]),
+              { provide: AuthService, useValue: authStub(ADMIN) },
+              { provide: ConnectivityService, useValue: connectivityStub(true) },
+            ],
+          }),
+      },
+    ],
+  },
+  // Administration → Roles and Change log, and the preview panel.
+  {
+    name: 'AccessRolesPageComponent',
+    scenarios: [
+      {
+        name: 'role list',
+        render: () => mount(AccessRolesPageComponent, { providers: accessAdminProviders() }),
+      },
+      {
+        name: 'custom role open, preview open',
+        render: () =>
+          mount(AccessRolesPageComponent, {
+            providers: accessAdminProviders(),
+            act: async (f) => {
+              await clickByText(f, '.list .row .row-name', 'Finance');
+              await clickByText(f, '.form-actions button', 'View effect');
+              requireRendered(f, '[data-testid="preview-admission"]');
+            },
+          }),
+      },
+      {
+        name: 'import dry run',
+        render: () =>
+          mount(AccessRolesPageComponent, {
+            providers: accessAdminProviders(),
+            act: async (f) => {
+              await chooseImportFile(
+                f,
+                new File(
+                  [
+                    JSON.stringify({
+                      schemaVersion: 1,
+                      exportedAt: '2026-09-29T10:00:00.000Z',
+                      roles: [],
+                    }),
+                  ],
+                  'roles.json',
+                ),
+              );
+              requireRendered(f, '[data-testid="import-preview"]');
+            },
+          }),
+      },
+    ],
+  },
+  {
+    name: 'AccessPreviewComponent',
+    scenarios: [
+      {
+        name: 'empty form',
+        render: () =>
+          mount(AccessPreviewComponent, {
+            providers: accessAdminProviders(),
+            inputs: { roles: ACCESS_ROLES, status: ACCESS_STATUS },
+          }),
+      },
+      {
+        name: 'answer shown',
+        render: () =>
+          mount(AccessPreviewComponent, {
+            providers: accessAdminProviders(),
+            inputs: {
+              roles: ACCESS_ROLES,
+              status: ACCESS_STATUS,
+              preset: { roleIds: [FIN_REF.id] },
+            },
+          }),
+      },
+    ],
+  },
+  {
+    name: 'AccessAuditPageComponent',
+    scenarios: [
+      {
+        name: 'log with a row unfolded and an older page',
+        render: () =>
+          mount(AccessAuditPageComponent, {
+            providers: accessAdminProviders(),
+            act: async (f) => {
+              await clickByText(f, '.entry .mini', '');
+              requireRendered(f, '.diff');
+            },
+          }),
+      },
+    ],
+  },
+  {
+    name: 'ChatInputComponent',
+    scenarios: [{ name: 'composer', render: () => mount(ChatInputComponent) }],
+  },
+  {
+    name: 'CitationPanelComponent',
+    scenarios: [
+      {
+        name: 'filesystem snippet with images',
+        render: () => mount(CitationPanelComponent, { inputs: { snippet: FS_SNIPPET } }),
+      },
+    ],
+  },
+  {
+    name: 'ErrorBannerComponent',
+    scenarios: [
+      {
+        name: 'offline',
+        render: () =>
+          mount(ErrorBannerComponent, {
+            providers: [{ provide: ConnectivityService, useValue: connectivityStub(true) }],
+          }),
+      },
+    ],
+  },
+  {
+    name: 'ErrorInlineComponent',
+    scenarios: ERROR_KINDS_WITH_ACTIONS.map((kind) => ({
+      name: kind,
+      render: () => mount(ErrorInlineComponent, { inputs: { state: errorState(kind) } }),
+    })),
+  },
+  {
+    name: 'AccessBlockedOverlayComponent',
+    scenarios: [
+      {
+        name: 'no access (any more)',
+        render: () =>
+          mount(AccessBlockedOverlayComponent, {
+            providers: [
+              { provide: AuthService, useValue: authStub(ADMIN) },
+              { provide: CapabilitiesService, useValue: { blocked: signal(true).asReadonly() } },
+            ],
+          }),
+      },
+    ],
+  },
+  {
+    name: 'ImageLightboxComponent',
+    scenarios: [
+      {
+        name: 'open image',
+        render: () =>
+          mount(ImageLightboxComponent, {
+            inputs: { ref: { image: IMAGE, snippet: CONF_SNIPPET } },
+          }),
+      },
+    ],
+  },
+  {
+    name: 'MessageComponent',
+    scenarios: [
+      {
+        name: 'error message',
+        render: () =>
+          mount(MessageComponent, {
+            providers: [provideMarkdown()],
+            inputs: {
+              message: {
+                id: 'e1',
+                role: 'error',
+                content: 'boom',
+                errorKey: 'errors.unknown',
+                createdAt: 0,
+              },
+            },
+          }),
+      },
+      {
+        name: 'answer with citations, images and open sources',
+        render: () =>
+          mount(MessageComponent, {
+            providers: [provideMarkdown()],
+            inputs: { message: ANSWER },
+            act: (f) => {
+              const root = f.nativeElement as HTMLElement;
+              root.querySelector<HTMLButtonElement>('.sources-toggle')?.click();
+            },
+          }),
+      },
+    ],
+  },
+  {
+    name: 'MessageListComponent',
+    scenarios: [
+      {
+        name: 'onboarding',
+        render: () =>
+          mount(MessageListComponent, {
+            providers: [provideMarkdown()],
+            inputs: { messages: [] },
+          }),
+      },
+      {
+        name: 'conversation with inline error',
+        render: () =>
+          mount(MessageListComponent, {
+            providers: [provideMarkdown()],
+            inputs: {
+              messages: [{ id: 'u1', role: 'user', content: 'Question', createdAt: 0 }, ANSWER],
+              errorState: errorState('fatal'),
+            },
+          }),
+      },
+    ],
+  },
+  {
+    name: 'ThemeToggleComponent',
+    scenarios: [{ name: 'toggle', render: () => mount(ThemeToggleComponent) }],
+  },
+  {
+    name: 'LanguageSwitchComponent',
+    scenarios: [{ name: 'select', render: () => mount(LanguageSwitchComponent) }],
+  },
+  {
+    name: 'ThreadSidebarComponent',
+    scenarios: [
+      {
+        name: 'thread list',
+        render: () => mount(ThreadSidebarComponent, { providers: sidebarProviders() }),
+      },
+      {
+        name: 'search open',
+        render: () =>
+          mount(ThreadSidebarComponent, {
+            providers: sidebarProviders(),
+            act: (f) => f.componentInstance.toggleSearch(),
+          }),
+      },
+      {
+        name: 'inline rename',
+        render: () =>
+          mount(ThreadSidebarComponent, {
+            providers: sidebarProviders(),
+            act: (f) => f.componentInstance.startRename(THREADS[0]!),
+          }),
+      },
+      {
+        name: 'confirm delete',
+        render: () =>
+          mount(ThreadSidebarComponent, {
+            providers: sidebarProviders(),
+            act: (f) => f.componentInstance.askDelete(THREADS[0]!),
+          }),
+      },
+    ],
+  },
+  {
+    name: 'ChatPageComponent',
+    scenarios: [
+      {
+        name: 'desktop, signed-in admin',
+        render: () => {
+          stubViewport(1200);
+          return mount(ChatPageComponent, { providers: chatPageProviders(ADMIN) });
+        },
+      },
+      {
+        name: 'mobile drawer open, signed out',
+        render: () => {
+          stubViewport(600);
+          return mount(ChatPageComponent, {
+            providers: chatPageProviders(null),
+            act: (f) => f.componentInstance.toggleSidebar(),
+          });
+        },
+      },
+      {
+        name: 'streaming answer',
+        render: () => {
+          stubViewport(1200);
+          return mount(ChatPageComponent, {
+            providers: chatPageProviders(ADMIN),
+            act: (f) => f.componentInstance.chat.submit('What is the onboarding procedure?'),
+          });
+        },
+      },
+      {
+        name: 'role without documents, policy 403 notice',
+        render: () => {
+          stubViewport(1200);
+          return mount(ChatPageComponent, {
+            providers: chatPageProviders(ADMIN, roleAccess({ localChat: true })),
+            act: (f) => f.componentInstance.chat.submit('What does the policy say?'),
+          });
+        },
+      },
+      {
+        name: 'PDF attached, tool picker open, upload error',
+        render: () => {
+          stubViewport(1200);
+          return mount(ChatPageComponent, {
+            providers: chatPageProviders(ADMIN),
+            act: async (f) => {
+              const page = f.componentInstance;
+              page.onAttachFile(new File(['%PDF-1.4'], 'quote.pdf', { type: 'application/pdf' }));
+              await flush(f);
+              page.onSubmitQuestion('Analyse this document');
+              // A rejected second file renders the dismissible upload error.
+              page.onAttachFile(new File(['x'], 'notes.txt', { type: 'text/plain' }));
+            },
+          });
+        },
+      },
+    ],
+  },
+];
+
+describe('A11y smoke — rendered interactive elements have an accessible name', () => {
+  let matchMediaDescriptor: PropertyDescriptor | undefined;
+
+  function resetSharedState(): void {
+    localStorage.removeItem(THEME_STORAGE_KEY);
+    document.documentElement.removeAttribute('data-theme');
+  }
+
+  beforeEach(() => {
+    matchMediaDescriptor = Object.getOwnPropertyDescriptor(window, 'matchMedia');
+    resetSharedState();
+  });
+
+  afterEach(() => {
+    if (matchMediaDescriptor) {
+      Object.defineProperty(window, 'matchMedia', matchMediaDescriptor);
+    } else {
+      Reflect.deleteProperty(window, 'matchMedia');
+    }
+    resetSharedState();
+  });
+
+  for (const candidate of CANDIDATES) {
+    for (const scenario of candidate.scenarios) {
+      const key = `${candidate.name} (${scenario.name})`;
+      it(`${key}: every control has an accessible name`, async () => {
+        const root = await scenario.render();
+        const controls = interactiveElements(root);
+        expect(
+          controls.length,
+          `${key} renders no interactive markup, so it tests nothing`,
+        ).toBeGreaterThan(0);
+        const unnamed = controls.filter((el) => accessibleName(el) === '').map(describeElement);
+        expect(unnamed, `${key}: controls without an accessible name (see KNOWN_GAPS)`).toEqual([
+          ...(KNOWN_GAPS[key] ?? []),
+        ]);
+      });
+    }
+  }
+});
+
+describe('A11y smoke — focus in the blocked-access notice', () => {
+  /** Everything Tab can reach inside `root`. */
+  function focusStops(root: HTMLElement): HTMLElement[] {
+    return Array.from(
+      root.querySelectorAll<HTMLElement>(`${INTERACTIVE_SELECTOR}, [tabindex]`),
+    ).filter((el) => el.tabIndex >= 0 && !(el as HTMLButtonElement).disabled);
+  }
+
+  it('takes focus to its only button', async () => {
+    const root = await mount(AccessBlockedOverlayComponent, {
+      providers: [
+        { provide: AuthService, useValue: authStub(ADMIN) },
+        { provide: CapabilitiesService, useValue: { blocked: signal(true).asReadonly() } },
+      ],
+    });
+    const stops = focusStops(root);
+
+    expect(stops.map((el) => el.textContent?.trim())).toEqual(['Sign in again']);
+    expect(document.activeElement).toBe(stops[0]);
+    // The reported denial list is untouched by rendering (nothing sent).
+    expect(TestBed.inject(ACCESS_DENIALS)()).toBeNull();
+  });
+});
