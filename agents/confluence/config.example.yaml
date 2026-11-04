@@ -161,6 +161,7 @@ embeddings:
   batch_size: 32
   chunk_max_chars: 2000
   chunk_overlap_chars: 200
+  chunk_pack_chars: 1200            # merge short paragraphs (checklists, lists) up to ~300 tokens; 0 = off
   # Shards: data/confluence_{space_key}.faiss + data/confluence_meta_{space_key}.json
   index_dir: "data"
   index_prefix: "confluence"

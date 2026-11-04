@@ -320,9 +320,9 @@ def test_pnpm_services_run_a_filtered_script_from_the_root(monkeypatch):
     api = run_all.resolve_command("api", services["api"])
     root_script = run_all.resolve_command("x", {"type": "pnpm", "script": "build"})
 
-    assert api.cmd == ["pnpm", "--filter", "@polder-ai/api", "run", "dev"]
+    assert api.cmd == ["pnpm", "--silent", "--filter", "@polder-ai/api", "run", "dev"]
     assert api.cwd == run_all.REPO_ROOT
-    assert root_script.cmd == ["pnpm", "run", "build"]
+    assert root_script.cmd == ["pnpm", "--silent", "run", "build"]
 
 
 def test_llama_server_gets_model_loopback_port_and_extra_args(monkeypatch, tmp_path):
@@ -1895,3 +1895,9 @@ def test_the_installer_persists_the_machine_profile_and_guards_against_a_wrong_m
     # A different existing value stops the script unless -ForceProfile.
     assert "$currentMachineProfile -ne $Profile -and -not $ForceProfile" in script
     assert "throw" in script.split("-not $ForceProfile", 1)[1].split("}", 1)[0]
+
+
+def test_pnpm_services_run_silently_so_shutdown_is_not_reported_as_a_failure():
+    """pnpm reports the dev servers' SIGTERM exit (143) as ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL."""
+    resolved = run_all._resolve_pnpm("web", {"filter": "@polder-ai/web", "script": "dev"})
+    assert "--silent" in resolved.cmd  # also when pnpm resolves to `corepack pnpm`

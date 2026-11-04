@@ -102,6 +102,9 @@ class EmbeddingsConfig:
     batch_size: int = 32
     chunk_max_chars: int = 2000
     chunk_overlap_chars: int = 200
+    # Merge consecutive short paragraphs up to this many characters (0 = off). See
+    # polder_sdk.chunking.pack_chunks; changing it re-embeds the affected documents.
+    chunk_pack_chars: int = 0
     index_dir: str = "data"
     index_prefix: str = "confluence"
     embed_in_pipeline: bool = False

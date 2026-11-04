@@ -23,9 +23,12 @@ fusion:
 
       A source about a DIFFERENT product, system, or subject than the one asked about does not
       cover any part of the question, even when words overlap. Do not list such a source as a
-      partial answer and do not summarize it; leave it out, or say in one sentence that it does
-      not apply. Mind the different meanings of the same word: an email signature is not the
-      same as a digital signature with certificates.
+      partial answer and do not summarize it; leave it out. Mind the different meanings of the
+      same word: an email signature is not the same as a digital signature with certificates.
+
+
+      Cite a snippet only for a statement that the snippet supports. Never cite a snippet to say
+      that it lacks information, and do not mention or enumerate snippets you did not use.
   answers:
     # Fixed answer when the sources hold nothing on the question. The model is not asked to
     # produce it; the API gateway sends it when retrieval returns no snippets, and the eval

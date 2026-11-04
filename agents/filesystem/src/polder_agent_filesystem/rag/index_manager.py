@@ -265,6 +265,7 @@ class IndexManager:
                 text,
                 self.config.chunk_max_chars,
                 getattr(self.config, "chunk_overlap_chars", 0) or 0,
+                getattr(self.config, "chunk_pack_chars", 0) or 0,
             )
             doc_key = doc_key_for_record(base_meta)
             for i, para in enumerate(paragraphs):

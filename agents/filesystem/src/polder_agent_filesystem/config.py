@@ -351,6 +351,9 @@ class EmbeddingsConfig:
     batch_size: int = 32
     chunk_max_chars: int = 2000
     chunk_overlap_chars: int = 200
+    # Merge consecutive short paragraphs up to this many characters (0 = off). See
+    # polder_sdk.chunking.pack_chunks; changing it re-embeds the affected documents.
+    chunk_pack_chars: int = 0
     index_dir: str = "data"
     index_prefix: str = "fsdocs"
     embed_in_pipeline: bool = False
@@ -399,7 +402,12 @@ class SearchConfig:
 @dataclass
 class LinksConfig:
     style: str = "file-uri"  # "file-uri" | "unc" | "drive"
+    # Drive letter to UNC prefix, for example {"S:": "\\\\files.example.test\\share"}.
     drive_to_unc: dict[str, str] = field(default_factory=dict)
+    # Any server-side path prefix to the path users should see, for example
+    # {"/srv/shares/finance": "\\\\files.example.test\\finance"}. Hides the server's own
+    # directory layout and makes links work for colleagues. The longest matching prefix wins.
+    path_map: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -408,7 +416,7 @@ class ServerConfig:
     host: str = "127.0.0.1"
     port: int = 7777
     # Protects the operator endpoints (POST /api/run, /api/rebuild-index).
-    # Empty disables the check.
+    # Empty disables those endpoints (they answer 403).
     api_key: str = ""
 
 
@@ -630,6 +638,7 @@ def load_config(config_path: str | Path | None = None) -> Settings:
     links = LinksConfig(
         style=links_data.get("style", "file-uri"),
         drive_to_unc=links_data.get("drive_to_unc", {}) or {},
+        path_map=links_data.get("path_map", {}) or {},
     )
 
     search_data = raw.get("search", {}) or {}

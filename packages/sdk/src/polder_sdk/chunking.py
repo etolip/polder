@@ -65,12 +65,15 @@ def split_paragraph(text: str, max_chars: int, overlap: int = 0) -> list[str]:
     return [p for p in pieces if p]
 
 
-def chunk_paragraphs(text: str, max_chars: int, overlap: int = 0) -> list[str]:
+def chunk_paragraphs(text: str, max_chars: int, overlap: int = 0, pack_chars: int = 0) -> list[str]:
     """Split a document on blank lines, then split every paragraph that is too long.
 
     Paragraphs are stripped and empty ones dropped. ``max_chars <= 0`` keeps
     every paragraph whole. A ``max_chars`` below 200 is too small to split
     usefully, so an over-long paragraph is truncated to ``max_chars`` instead.
+
+    ``pack_chars > 0`` then merges consecutive short pieces (see :func:`pack_chunks`), so a
+    checklist does not become one tiny chunk per line.
 
     Replaces the ``[p.strip() for p in text.split("\\n\\n") if p.strip()]``
     pattern, including the truncation that usually follows it.
@@ -85,4 +88,32 @@ def chunk_paragraphs(text: str, max_chars: int, overlap: int = 0) -> list[str]:
             out.append(para[:max_chars])
         else:
             out.append(para)
-    return out
+    return pack_chunks(out, pack_chars)
+
+
+def pack_chunks(chunks: list[str], pack_chars: int) -> list[str]:
+    """Merge consecutive chunks while the merged text stays within ``pack_chars``.
+
+    Documents such as checklists, slides, and Word lists put every line in its own paragraph.
+    One chunk per line hurts retrieval twice: a 60-character chunk embeds poorly, and a
+    five-step procedure needs five hits to be answered completely. Packing keeps the order,
+    joins with a blank line, and never splits or truncates: a piece longer than ``pack_chars``
+    stays on its own. Choose ``pack_chars`` below the embedding model's input window (about four
+    characters per token) so the packed text is embedded in full. ``pack_chars <= 0`` disables
+    packing.
+    """
+    if pack_chars <= 0:
+        return list(chunks)
+    packed: list[str] = []
+    current = ""
+    for chunk in chunks:
+        if not current:
+            current = chunk
+        elif len(current) + 2 + len(chunk) <= pack_chars:
+            current = f"{current}\n\n{chunk}"
+        else:
+            packed.append(current)
+            current = chunk
+    if current:
+        packed.append(current)
+    return packed

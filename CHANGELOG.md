@@ -47,6 +47,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   media evals, pipeline runner) that discover agents from their `agent.yaml`.
 - Deploy templates: a hardened systemd unit for the inference tiers and Windows scheduled-task
   scripts.
+- Paragraph packing (`embeddings.chunk_pack_chars`, on in the example configs): short paragraphs
+  such as checklist lines are merged into one chunk, so a procedure is retrieved as a whole.
+- `links.path_map` in the file-share agent: show users the share path instead of the server's
+  directory layout.
 
 ### Security
 

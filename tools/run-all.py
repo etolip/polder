@@ -594,7 +594,10 @@ def _resolve_pnpm(name: str, spec: dict[str, Any]) -> ResolvedCommand:
     pnpm = resolve_pnpm()
     if pnpm is None:
         raise FileNotFoundError(f"{name}: {_PNPM_MISSING_HINT}")
-    cmd = [*pnpm]
+    # --silent drops pnpm's own reporter lines but keeps the script's output. Without it every
+    # normal shutdown logs ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL: the dev servers exit with 143 on
+    # SIGTERM and pnpm reports any non-zero exit as a failure. run-all reports exit codes itself.
+    cmd = [*pnpm, "--silent"]
     filter_arg = spec.get("filter") or ""
     if filter_arg:
         cmd += ["--filter", str(filter_arg), "run", script]

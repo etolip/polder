@@ -87,3 +87,45 @@ class TestChunkParagraphs:
     def test_overlap_is_forwarded(self) -> None:
         long = "c" * 1000
         assert chunk_paragraphs(long, 300, overlap=50) == split_paragraph(long, 300, overlap=50)
+
+
+def test_pack_chunks_merges_short_consecutive_pieces() -> None:
+    from polder_sdk.chunking import pack_chunks
+
+    lines = ["Checklist", "Day 1: laptop", "Day 1: password", "Week 1: training"]
+    assert pack_chunks(lines, 1000) == ["\n\n".join(lines)]
+
+
+def test_pack_chunks_respects_the_limit_and_keeps_order() -> None:
+    from polder_sdk.chunking import pack_chunks
+
+    pieces = ["a" * 40, "b" * 40, "c" * 40]
+    assert pack_chunks(pieces, 82) == ["a" * 40 + "\n\n" + "b" * 40, "c" * 40]
+
+
+def test_pack_chunks_never_splits_a_long_piece() -> None:
+    from polder_sdk.chunking import pack_chunks
+
+    pieces = ["short", "x" * 500, "tail"]
+    assert pack_chunks(pieces, 100) == ["short", "x" * 500, "tail"]
+
+
+def test_pack_chunks_disabled_returns_a_copy() -> None:
+    from polder_sdk.chunking import pack_chunks
+
+    pieces = ["one", "two"]
+    result = pack_chunks(pieces, 0)
+    assert result == pieces
+    assert result is not pieces
+
+
+def test_chunk_paragraphs_packs_a_word_style_list() -> None:
+    from polder_sdk.chunking import chunk_paragraphs
+
+    text = "Onboarding\n\nDay 1: collect your laptop.\n\nWeek 1: complete the training."
+    assert chunk_paragraphs(text, 2000, 200) == [
+        "Onboarding",
+        "Day 1: collect your laptop.",
+        "Week 1: complete the training.",
+    ]
+    assert chunk_paragraphs(text, 2000, 200, pack_chars=1200) == [text]
