@@ -228,10 +228,25 @@ def profile_backend(profile_id: str | None) -> str | None:
 
 
 def select_asset(config: LlamaConfig, os_name: str, arch: str, backend: str) -> Asset:
-    """Return the asset for this machine or raise with the available choices."""
+    """Return the asset for this machine or raise with the available choices.
+
+    ``cpu`` means "no GPU acceleration required", not "a build without GPU support". Where the
+    platform ships no separate CPU build (macOS on Apple Silicon only has the Metal build, which
+    also runs on the CPU), a ``cpu`` request falls back to the platform's default build. Explicit
+    GPU backends never fall back.
+    """
     for asset in config.assets:
         if (asset.os, asset.arch, asset.backend) == (os_name, arch, backend):
             return asset
+    fallback = default_backend(os_name, arch)
+    if backend == "cpu" and fallback != "cpu":
+        for asset in config.assets:
+            if (asset.os, asset.arch, asset.backend) == (os_name, arch, fallback):
+                info(
+                    f"no separate CPU build for {os_name}/{arch}; using the '{fallback}' build, "
+                    "which also runs on the CPU"
+                )
+                return asset
     choices = ", ".join(
         sorted({a.backend for a in config.assets if (a.os, a.arch) == (os_name, arch)})
     )

@@ -279,8 +279,9 @@ links:
 server:
   host: "127.0.0.1"                       # loopback only; expose through the API gateway
   port: 7777
-  # Required for POST /api/run and /api/rebuild-index (X-API-Key header).
-  api_key: "${POLDER_FILESYSTEM_API_KEY}"
+  # Key for POST /api/run and /api/rebuild-index (X-API-Key header). Empty disables both
+  # endpoints; the pipeline CLI works without it.
+  api_key: "${POLDER_FILESYSTEM_API_KEY:-}"
 
 logging:
   level: "INFO"

@@ -200,7 +200,9 @@ class _QwenSynthesizer:
             "Loading transformers synthesizer: %s (device=%s, dtype=%s)", model_path, device, dtype
         )
         tokenizer = AutoTokenizer.from_pretrained(str(model_path))
-        model = AutoModelForCausalLM.from_pretrained(str(model_path), torch_dtype=dtype).to(device)
+        model = AutoModelForCausalLM.from_pretrained(str(model_path), torch_dtype=dtype)
+        # transformers types `.to()` through a decorator that rejects a device string.
+        model = model.to(device)  # type: ignore[arg-type, unused-ignore]
         model.eval()
 
         self._tokenizer = tokenizer

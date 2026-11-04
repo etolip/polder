@@ -251,3 +251,16 @@ def test_tar_path_traversal_is_rejected(tmp_path):
     with pytest.raises(setup_llama.LlamaSetupError, match="unsafe"):
         setup_llama.safe_extract(archive, tmp_path / "out")
     assert not (tmp_path / "escape.txt").exists()
+
+
+def test_cpu_request_uses_the_metal_build_on_apple_silicon():
+    """macOS arm64 only ships a Metal build; it runs CPU-only too, so a cpu profile uses it."""
+    config = setup_llama.load_config(TOOLS_DIR / "llama.yaml")
+    asset = setup_llama.select_asset(config, "macos", "arm64", "cpu")
+    assert asset.backend == "metal"
+
+
+def test_explicit_gpu_backend_never_falls_back():
+    config = setup_llama.load_config(TOOLS_DIR / "llama.yaml")
+    with pytest.raises(setup_llama.LlamaSetupError, match="vulkan"):
+        setup_llama.select_asset(config, "macos", "arm64", "vulkan")

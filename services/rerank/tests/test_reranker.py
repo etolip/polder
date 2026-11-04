@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import types
 from typing import Any
 
 import pytest
@@ -115,3 +116,23 @@ def test_service_imports_without_torch() -> None:
         [sys.executable, "-c", code], capture_output=True, text=True, check=False
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_load_model_passes_the_pinned_revision(
+    monkeypatch: pytest.MonkeyPatch, private_environ: dict[str, str]
+) -> None:
+    """Offline, only the pinned commit resolves in the cache; the service must ask for it."""
+    seen: dict[str, object] = {}
+
+    class FakeCrossEncoder:
+        def __init__(self, name: str, **kwargs: object) -> None:
+            seen.update(name=name, **kwargs)
+
+    fake_torch = types.SimpleNamespace(set_num_threads=lambda n: None)
+    fake_st = types.SimpleNamespace(CrossEncoder=FakeCrossEncoder)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_st)
+
+    reranker_mod.load_model("example/any-model", max_length=128, revision="abc123")
+
+    assert seen == {"name": "example/any-model", "max_length": 128, "revision": "abc123"}

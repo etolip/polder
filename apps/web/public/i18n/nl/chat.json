@@ -118,7 +118,7 @@
     "rename": "Hernoem gesprek",
     "delete": "Verwijder gesprek",
     "time": {
-      "now": "Net",
+      "now": "Zojuist",
       "minutes": "{{ count }} min geleden",
       "oneHour": "1 uur geleden",
       "hours": "{{ count }} uur geleden",

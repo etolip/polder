@@ -64,7 +64,9 @@ def resolve_num_threads(configured: int) -> int:
     return max(1, (os.cpu_count() or 2) // 2)
 
 
-def load_model(model_name: str, max_length: int = 512, num_threads: int = 0) -> CrossEncoderLike:
+def load_model(
+    model_name: str, max_length: int = 512, num_threads: int = 0, revision: str | None = None
+) -> CrossEncoderLike:
     """Load the cross-encoder.
 
     Raises:
@@ -86,7 +88,8 @@ def load_model(model_name: str, max_length: int = 512, num_threads: int = 0) -> 
         ) from exc
 
     try:
-        model = CrossEncoder(model_name, max_length=max_length)
+        # Offline, the cache resolves a pinned commit but not a branch name it never saw.
+        model = CrossEncoder(model_name, max_length=max_length, revision=revision or None)
     except Exception as exc:
         raise ModelLoadError(f"failed to load cross-encoder {model_name!r}: {exc}") from exc
     logger.info(

@@ -81,3 +81,16 @@ def test_example_section_covers_every_setting() -> None:
     assert set(values) == set(RerankSettings.model_fields)
     # The shipped example must itself be a valid configuration.
     assert RerankSettings(**values).model_name == DEFAULT_MODEL
+
+
+def test_default_revision_matches_the_model_inventory() -> None:
+    """tools/download-models.py fetches this exact commit; the service must load the same one."""
+    import yaml
+
+    from polder_rerank.config import DEFAULT_MODEL, DEFAULT_MODEL_REVISION
+
+    inventory = yaml.safe_load(
+        (Path(__file__).resolve().parents[3] / "tools" / "models.yaml").read_text(encoding="utf-8")
+    )
+    entries = [m for m in inventory["models"] if m.get("repo_id") == DEFAULT_MODEL]
+    assert [m["revision"] for m in entries] == [DEFAULT_MODEL_REVISION]

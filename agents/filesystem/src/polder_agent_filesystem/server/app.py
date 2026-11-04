@@ -80,8 +80,13 @@ def create_app(
 
     def _check_api_key(request: Request) -> None:
         expected = settings.server.api_key
+        if not expected:
+            # Fail closed: without a configured key the admin endpoints are disabled, not open.
+            raise HTTPException(
+                status_code=403, detail="Admin endpoints are disabled: set server.api_key"
+            )
         provided = request.headers.get("X-API-Key", "")
-        if expected and not hmac.compare_digest(provided.encode(), expected.encode()):
+        if not hmac.compare_digest(provided.encode(), expected.encode()):
             raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
 
     @app.get("/healthz")

@@ -132,3 +132,15 @@ def safe_batch_size(configured_batch_size: int, device: str) -> int:
     if device == "mps":
         return min(configured_batch_size, 16)
     return configured_batch_size
+
+
+def allow_duplicate_openmp(platform: str = sys.platform) -> None:
+    """Let FAISS and torch share a process on macOS.
+
+    Both wheels ship their own ``libomp``. When the second runtime initializes, LLVM OpenMP aborts
+    the process ("OMP: Error #15") unless ``KMP_DUPLICATE_LIB_OK`` is set. This happens whenever
+    an agent embeds in-process (torch) next to its FAISS index. The variable must be set before
+    torch is imported; an explicit value from the environment is kept.
+    """
+    if platform == "darwin":
+        os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")

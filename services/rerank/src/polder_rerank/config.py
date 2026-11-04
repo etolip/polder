@@ -27,6 +27,8 @@ from polder_sdk.platform_config import load_section
 
 SECTION = "rerank"
 DEFAULT_MODEL = "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1"
+# Pinned commit of DEFAULT_MODEL; must match tools/models.yaml so the offline cache resolves it.
+DEFAULT_MODEL_REVISION = "1427fd652930e4ba29e8149678df786c240d8825"
 
 
 def require_loopback(host: str) -> str:
@@ -66,6 +68,9 @@ class RerankSettings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = Field(default=8004, ge=1, le=65535)
     model_name: str = DEFAULT_MODEL
+    # Hugging Face revision (commit) to load. Pinned so the service loads exactly the snapshot
+    # that tools/download-models.py fetched; empty means the repository's default branch.
+    model_revision: str = DEFAULT_MODEL_REVISION
     # Documents returned when the request carries no ``topK``.
     top_k_after_rerank: int = Field(default=5, ge=1)
     # Maximum tokens per (query, document) pair. Most snippets are shorter than 512 tokens;

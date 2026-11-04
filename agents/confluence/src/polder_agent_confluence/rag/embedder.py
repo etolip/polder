@@ -173,7 +173,11 @@ class Embedder:
 
     @property
     def dimension(self) -> int:
-        return int(self.model.get_sentence_embedding_dimension())
+        # sentence-transformers 6 renamed the method; keep both for older installs.
+        dimension = getattr(self.model, "get_embedding_dimension", None)
+        if dimension is None:
+            dimension = self.model.get_sentence_embedding_dimension
+        return int(dimension())
 
 
 # --- Optional shared embedding server (query + optionally corpus over HTTP) --

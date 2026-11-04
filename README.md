@@ -8,10 +8,11 @@ on hardware you already own, keeps every service on infrastructure you control, 
 offline when it has to.
 
 > [!IMPORTANT]
-> **Status: pre-alpha.** All v0.1 components are in the repository and their test suites pass, but
-> the full stack has not yet been verified end to end on a fresh machine, and some contracts
-> (agent registry, generic OpenID Connect) are still being finalized. Expect breaking changes until
-> v0.1.0. See the [roadmap](docs/roadmap.md).
+> **Status: pre-alpha.** All v0.1 components are in the repository and their test suites pass. The
+> quickstart below has been verified end to end on macOS (Apple Silicon) with the `cpu-16gb`
+> profile and the file-share agent; Linux and Windows have not been verified yet. Some contracts
+> (agent registry, generic OpenID Connect) are still being finalized, so expect breaking changes
+> until v0.1.0. See the [roadmap](docs/roadmap.md).
 
 ## Why "Polder"?
 
@@ -60,20 +61,28 @@ the [architecture decision records](docs/adr/).
 
 ## Quickstart
 
-Prerequisites: [uv](https://docs.astral.sh/uv/) (Python 3.12+), Node.js 24 LTS (22.22+ works), and
-pnpm via Corepack. Pick the [system profile](profiles/README.md) closest to your hardware.
+Prerequisites: [uv](https://docs.astral.sh/uv/) (Python 3.12+), Node.js 24 LTS (22.22+ works),
+pnpm via Corepack, and [Ollama](https://ollama.com) (the file-share agent classifies documents
+with a small local model). Pick the [system profile](profiles/README.md) closest to your hardware;
+`cpu-16gb` runs everything on one machine.
 
 ```bash
-python tools/setup.py --profile cpu-16gb     # uv sync, pnpm install, llama.cpp, models
+python tools/setup.py --profile cpu-16gb --with-ollama   # uv sync, pnpm, llama.cpp, ~4 GB of models
 cp agents/filesystem/config.example.yaml agents/filesystem/config.yaml
-#   edit the source roots in agents/filesystem/config.yaml
-POLDER_PROFILE=cpu-16gb uv run polder-filesystem-pipeline   # index your documents
-POLDER_PROFILE=cpu-16gb python tools/run-all.py             # start every service
+#   point sources.roots in agents/filesystem/config.yaml at your documents
+POLDER_PROFILE=cpu-16gb python tools/run-all.py          # starts every service; keep it running
 ```
 
-Then open <http://127.0.0.1:4200>. On loopback the app runs in single-user mode without sign-in.
-Platform settings live in [`polder.example.yaml`](polder.example.yaml); copy it to `polder.yaml` to
-change them. See [deployment](docs/deployment.md) and the
+The first start takes a minute or two while the models load. Then, in a second terminal, index
+your documents:
+
+```bash
+POLDER_PROFILE=cpu-16gb uv run polder-filesystem-pipeline
+```
+
+Open <http://127.0.0.1:4200> and ask a question. On loopback the app runs in single-user mode
+without sign-in. Platform settings live in [`polder.example.yaml`](polder.example.yaml); copy it to
+`polder.yaml` to change them. See [deployment](docs/deployment.md) and the
 [process supervisor](docs/operations/run-all.md) for details.
 
 ## Development

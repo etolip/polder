@@ -56,6 +56,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             state.settings.model_name,
             max_length=state.settings.max_length,
             num_threads=state.settings.torch_num_threads,
+            revision=state.settings.model_revision,
         )
         logger.info("rerank_model_ready", extra={"model_name": state.settings.model_name})
     except reranker_mod.ModelLoadError as exc:

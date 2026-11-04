@@ -44,6 +44,18 @@ components:
       model: "qwen3:4b"
       # Parallel requests only compete for the same CPU cores here.
       max_concurrent_classify: 1
+    embeddings:
+      # Index rebuilds use the shared embedding server too, so a single machine needs only the
+      # GGUF embedding model and queries and indexes are encoded by the same model.
+      service_for_rebuild: true
+
+  confluence:
+    embeddings:
+      service_for_rebuild: true
+
+  jira:
+    embeddings:
+      service_for_rebuild: true
 
 # No published measurements for this hardware class yet. See profiles/README.md
 # to contribute yours.

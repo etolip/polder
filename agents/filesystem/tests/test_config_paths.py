@@ -24,7 +24,6 @@ from polder_agent_filesystem.config import (
     load_config,
     resolve_config_path,
 )
-from polder_sdk.env import UnresolvedEnvVarError
 
 _AGENT_ROOT = Path(__file__).resolve().parents[1]
 _EXAMPLE = _AGENT_ROOT / EXAMPLE_CONFIG_NAME
@@ -207,10 +206,11 @@ def test_the_example_binds_and_talks_to_loopback_only(example_settings):
     assert {urlparse(url).hostname for url in urls if url} == {"127.0.0.1"}
 
 
-def test_the_example_needs_its_api_key_variable(monkeypatch):
+def test_the_example_starts_without_an_api_key(monkeypatch, tmp_path):
+    """No key is a valid quickstart setup: the admin endpoints are then disabled, not open."""
     monkeypatch.delenv(_API_KEY_ENV, raising=False)
-    with pytest.raises(UnresolvedEnvVarError, match=_API_KEY_ENV):
-        load_config(_EXAMPLE)
+    monkeypatch.chdir(tmp_path)
+    assert load_config(_EXAMPLE).server.api_key == ""
 
 
 def test_the_shipped_domains_example_matches_the_schema():

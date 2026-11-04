@@ -2,7 +2,7 @@
 
 import json
 import logging
-from typing import Any
+from typing import Any, Literal
 
 from tenacity import retry, stop_after_attempt, wait_exponential
 
@@ -53,7 +53,7 @@ class OllamaBackend:
     @staticmethod
     def _build_format(
         config: ClassifierConfig, known_keys: list[str] | None
-    ) -> str | dict[str, Any]:
+    ) -> Literal["json"] | dict[str, Any]:
         """Return the Ollama ``format`` argument: "json" or a JSON schema."""
         if not getattr(config, "structured_output", False):
             return "json"
@@ -80,7 +80,7 @@ class OllamaBackend:
         """Check if Ollama is reachable and the model is present."""
         try:
             models = self._client.list()
-            model_names = [m.model for m in models.models]
+            model_names = [m.model for m in models.models if m.model]
             available = any(self.config.model in name for name in model_names)
             if not available:
                 logger.warning(
