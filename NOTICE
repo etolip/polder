@@ -1,0 +1,7 @@
+Polder
+Copyright 2026 The Polder Authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Polder does not ship model weights. Models referenced by system profiles are
+downloaded by the operator and remain subject to their own licenses.

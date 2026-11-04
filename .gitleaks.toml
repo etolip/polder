@@ -1,0 +1,14 @@
+# gitleaks configuration. Runs in CI (.github/workflows/security.yml) over the full history.
+# Keep the allowlist narrow: never allowlist documentation or whole directories.
+
+title = "polder gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Generated lockfiles contain integrity hashes that look like secrets."
+paths = [
+  '''(^|/)uv\.lock$''',
+  '''(^|/)pnpm-lock\.yaml$''',
+]

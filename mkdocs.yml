@@ -1,0 +1,51 @@
+site_name: Polder
+site_description: Local-first, self-hosted AI platform. Reclaim your AI from the cloud.
+repo_url: https://github.com/polder-ai/polder
+repo_name: polder-ai/polder
+edit_uri: edit/develop/docs/
+copyright: Copyright 2026 The Polder Authors. Licensed under Apache-2.0.
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+    - search.highlight
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+
+nav:
+  - Home: index.md
+  - Roadmap: roadmap.md
+  - Architecture:
+      - Overview: architecture/overview.md
+  - Decisions (ADRs):
+      - adr/index.md
+      - adr/0001-record-architecture-decisions.md
+      - adr/0002-apache-2-license-and-dco.md
+      - adr/0003-gitflow-branching-model.md
+      - adr/0004-monorepo-with-uv-and-pnpm.md
+
+markdown_extensions:
+  - admonition
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.superfences
+
+validation:
+  links:
+    not_found: warn
+    absolute_links: info
+    unrecognized_links: warn

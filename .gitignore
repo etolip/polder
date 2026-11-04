@@ -1,0 +1,59 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.venv-*/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# Node
+node_modules/
+.pnpm-store/
+*.tsbuildinfo
+coverage/
+
+# Docs
+site/
+
+# Runtime data: never commit models, indices, databases, or exports
+models/
+data/
+exports/
+*.gguf
+*.safetensors
+*.faiss
+*.index
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.pkl
+*.log
+logs/
+
+# Secrets and local config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+certs/
+*.local.yaml
+.claude/settings.local.json
+
+# OS and editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
+*~

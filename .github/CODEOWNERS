@@ -1,0 +1,5 @@
+# Default owners for everything in the repository.
+# Area owners are added per path as the maintainer team grows, for example:
+#   /agents/      @polder-ai/agents
+#   /profiles/    @polder-ai/profiles
+*                 @polder-ai/maintainers

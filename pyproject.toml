@@ -1,0 +1,48 @@
+# Workspace root. Not a distributable package: it pins dev tooling and shared tool config.
+[project]
+name = "polder-workspace"
+version = "0.0.0"
+description = "Polder monorepo workspace (not published)."
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+dev = [
+  "mkdocs-material>=9.5",
+  "mypy>=1.13",
+  "pytest>=8.3",
+  "pytest-cov>=6.0",
+  "ruff>=0.8",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.workspace]
+# New agents and services are added here as workspace members.
+members = ["packages/sdk"]
+
+[tool.uv.sources]
+polder-sdk = { workspace = true }
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["node_modules", "site"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "PT"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["polder_sdk", "check_public_hygiene"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["packages/sdk/src", "tools/check_public_hygiene.py"]
+
+[tool.pytest.ini_options]
+testpaths = ["packages/sdk/tests", "tools/tests"]
+pythonpath = ["tools"]
+addopts = "-ra --strict-markers"
+markers = ["heavy: requires heavy ML dependencies (torch, faiss); runs in a dedicated CI job"]

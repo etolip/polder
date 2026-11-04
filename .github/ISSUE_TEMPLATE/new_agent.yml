@@ -1,0 +1,46 @@
+name: New agent proposal
+description: Propose an agent for a new kind of data source.
+title: "agent: <source name>"
+labels: ["kind/feature", "area/agents", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Agents ingest one kind of data source and answer `search`/`ask` requests over HTTP.
+        See [Adding an agent](https://github.com/polder-ai/polder/blob/develop/CONTRIBUTING.md#adding-an-agent).
+  - type: input
+    id: source
+    attributes:
+      label: Data source
+      placeholder: "e.g. IMAP mailbox, SharePoint export, Git repositories"
+    validations:
+      required: true
+  - type: textarea
+    id: ingestion
+    attributes:
+      label: How is the data obtained?
+      description: Export file, local directory, or API. Can it be done offline from an export?
+    validations:
+      required: true
+  - type: textarea
+    id: shards
+    attributes:
+      label: Natural shard unit
+      description: How should the corpus be split (per space, project, mailbox, folder)?
+  - type: textarea
+    id: links
+    attributes:
+      label: Deep links and citations
+      description: Can a hit link back to the original document? How?
+  - type: textarea
+    id: sensitivity
+    attributes:
+      label: Sensitive content
+      description: Credentials, personal data, or attachments that need redaction or exclusion.
+  - type: checkboxes
+    id: commitment
+    attributes:
+      label: Contribution
+      options:
+        - label: I can provide a synthetic test corpus (no real data)
+        - label: I'm willing to implement and maintain this agent

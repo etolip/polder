@@ -1,0 +1,44 @@
+name: New system profile
+description: Propose a system profile for hardware we don't cover yet.
+title: "profile: <hardware class>"
+labels: ["kind/feature", "area/profiles", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A system profile is a sparse overlay that tunes runtimes, models, and batch sizes for a
+        hardware class. See [Adding a system profile](https://github.com/polder-ai/polder/blob/develop/CONTRIBUTING.md#adding-a-system-profile).
+        Please don't include machine names, hostnames, or personal paths.
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware
+      placeholder: "e.g. AMD Ryzen AI Max+ 395, 128 GB unified memory"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options: [Linux, macOS, Windows]
+    validations:
+      required: true
+  - type: dropdown
+    id: accelerator
+    attributes:
+      label: Accelerator
+      options: [CPU only, Apple Metal, NVIDIA CUDA, AMD ROCm, Vulkan, Other]
+    validations:
+      required: true
+  - type: textarea
+    id: runtimes
+    attributes:
+      label: Runtimes and models
+      description: Which runtime (llama.cpp, Ollama, MLX, vLLM) and models, with their licenses.
+    validations:
+      required: true
+  - type: textarea
+    id: measured
+    attributes:
+      label: Measurements
+      description: Date, tool versions, prompt and generation throughput (tokens/s), memory use.

@@ -1,0 +1,4 @@
+# Directories without a package.json (for example, Python packages) are ignored by pnpm.
+packages:
+  - "packages/*"
+  - "apps/*"

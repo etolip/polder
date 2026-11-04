@@ -1,0 +1,15 @@
+{
+  "name": "polder",
+  "private": true,
+  "description": "Polder TypeScript workspace (apps and shared packages).",
+  "license": "Apache-2.0",
+  "packageManager": "pnpm@11.9.0",
+  "engines": {
+    "node": ">=22.22"
+  },
+  "scripts": {
+    "lint": "pnpm -r lint",
+    "test": "pnpm -r test",
+    "build": "pnpm -r build"
+  }
+}

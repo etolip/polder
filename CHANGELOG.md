@@ -1,0 +1,18 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
+adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- Repository skeleton: Apache-2.0 license, governance and contribution guides, Gitflow branch model.
+- `polder-sdk` Python package with strict `${VAR}` environment reference resolution.
+- `@polder-ai/shared-types` TypeScript package with the draft v1 search hit contract.
+- Public-hygiene check that blocks private IP addresses, non-example email addresses, and Windows
+  drive paths from being committed.
+- GitHub Actions workflows for CI (Python, TypeScript, docs, hygiene) and security scanning.
+- Documentation site (MkDocs Material) with the architecture overview and initial ADRs.

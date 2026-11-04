@@ -1,0 +1,19 @@
+# Optional local hooks: `uvx pre-commit install`. They mirror the CI checks.
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: ruff check
+        entry: uv run ruff check --fix
+        language: system
+        types: [python]
+      - id: ruff-format
+        name: ruff format
+        entry: uv run ruff format
+        language: system
+        types: [python]
+      - id: public-hygiene
+        name: public hygiene
+        entry: python3 tools/check_public_hygiene.py
+        language: system
+        types: [text]
