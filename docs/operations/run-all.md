@@ -10,8 +10,8 @@ needs only the uv workspace (PyYAML and `polder-sdk`).
 ```bash
 uv sync --all-packages                      # Python workspace (.venv)
 pnpm install                                # TypeScript workspace
-python tools/setup-llama.py                 # pinned llama.cpp under runtime/llama.cpp/
-python tools/download-models.py download    # GGUF models under models/, checksum-verified
+uv run python tools/setup-llama.py                 # pinned llama.cpp under runtime/llama.cpp/
+uv run python tools/download-models.py download    # GGUF models under models/, checksum-verified
 cp polder.example.yaml polder.yaml          # then each agent: config.example.yaml -> config.yaml
 
 .venv/bin/python tools/run-all.py --list    # show the inventory, start nothing

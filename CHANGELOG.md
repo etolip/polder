@@ -54,13 +54,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Security
 
-- Fusion escapes the user question and the previous answer like retrieved snippets, so neither can
-  close its prompt envelope.
+- Fusion escapes retrieved snippets, the user question, and the previous answer before they reach
+  the prompt, so none of them can close its prompt envelope.
 - Internal services refuse to start on a non-loopback host.
-- The filesystem, confluence, and jira agents' web pages escape every interpolated value
-  (previously titles, answers, and URLs could inject HTML), and jira search no longer blocks the
-  event loop.
+- The agents' status pages escape every interpolated value, and jira search runs off the event
+  loop.
 - The file-share agent's admin endpoints (`/api/run`, `/api/rebuild-index`) are disabled when no
-  API key is configured; previously an empty key left them open.
+  API key is configured.
 - The API checks the id_token nonce, requires a session secret of at least 32 characters, and
   allows anonymous mode only on loopback.

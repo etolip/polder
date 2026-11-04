@@ -62,15 +62,16 @@ the [architecture decision records](docs/adr/).
 ## Quickstart
 
 Prerequisites: [uv](https://docs.astral.sh/uv/) (Python 3.12+), Node.js 24 LTS (22.22+ works),
-pnpm via Corepack, and [Ollama](https://ollama.com) (the file-share agent classifies documents
+pnpm via Corepack, a C/C++ toolchain for one native Node module (see
+[CONTRIBUTING](CONTRIBUTING.md#development-setup)), and [Ollama](https://ollama.com) (the file-share agent classifies documents
 with a small local model). Pick the [system profile](profiles/README.md) closest to your hardware;
 `cpu-16gb` runs everything on one machine.
 
 ```bash
-python tools/setup.py --profile cpu-16gb --with-ollama   # uv sync, pnpm, llama.cpp, ~4 GB of models
+python3 tools/setup.py --profile cpu-16gb --with-ollama   # uv sync, pnpm, llama.cpp, ~4 GB of models
 cp agents/filesystem/config.example.yaml agents/filesystem/config.yaml
 #   point sources.roots in agents/filesystem/config.yaml at your documents
-POLDER_PROFILE=cpu-16gb python tools/run-all.py          # starts every service; keep it running
+POLDER_PROFILE=cpu-16gb python3 tools/run-all.py          # starts every service; keep it running
 ```
 
 The first start takes a minute or two while the models load. Then, in a second terminal, index

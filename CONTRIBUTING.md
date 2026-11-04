@@ -89,8 +89,11 @@ change as carefully as you would your own code.
 Prerequisites:
 
 - [uv](https://docs.astral.sh/uv/) 0.9 or newer (it manages Python 3.12+ for you)
-- Node.js 24 LTS and pnpm via Corepack (`corepack enable`)
+- Node.js 24 LTS (22.22+ works) and pnpm via Corepack (`corepack enable`)
+- A C/C++ toolchain for native Node modules (`better-sqlite3`): Xcode Command Line Tools on macOS,
+  `build-essential` and Python 3 on Debian/Ubuntu, Visual Studio Build Tools on Windows
 - Git 2.40 or newer
+- `python3` on PATH for the repository scripts (`tools/*.py`); on Windows use `py -3`
 
 ```bash
 uv sync --all-packages          # create .venv with every workspace package and dev tool
@@ -107,13 +110,18 @@ uv run ruff format --check .    # formatting (run without --check to fix)
 uv run mypy                     # type check
 uv run pytest                   # Python tests
 pnpm -r lint && pnpm -r test && pnpm -r build
-python tools/check_public_hygiene.py   # no private IPs, emails, or drive paths
+python3 tools/check_public_hygiene.py  # no private IPs, emails, or drive paths
 uv run mkdocs build --strict    # documentation
 ```
 
 Tests must run **offline**. Mock HTTP calls, use temporary directories or in-memory SQLite, and
-never depend on downloaded models. Tests that need heavy ML dependencies (torch, faiss) carry the
-`heavy` marker and run in a dedicated CI job.
+never depend on downloaded models. A test that needs the optional heavy ML extras (torch,
+sentence-transformers) must carry the `heavy` marker; CI runs `-m "not heavy"`, and a dedicated
+heavy job is planned. Tests that need the AGPL-licensed PyMuPDF extra carry `agpl` and skip when it
+is not installed.
+
+Optional: `uvx pre-commit install` runs ruff and the hygiene check on every commit
+(`.pre-commit-config.yaml`).
 
 ## Pull request checklist
 
@@ -133,32 +141,58 @@ A maintainer reviews every PR. We aim to respond within a week. If you hear noth
 
 ## Adding an agent
 
-An agent ingests one kind of data source and answers search and ask requests over HTTP. Agents are
-plugins: adding one must not require changes to the core.
+An agent ingests one kind of data source and answers search and ask requests over HTTP. Every
+agent adds evaluation and maintenance work, so start with a
+[new agent proposal](https://github.com/polder-ai/polder/issues/new?template=new_agent.yml) that
+shows the questions it will answer that existing agents can't. New agents are disabled by default.
 
-> [!NOTE]
-> The agent contract (manifest schema, HTTP API, and contract test suite) lands in v0.1. Until then,
-> open a [new agent proposal](https://github.com/polder-ai/polder/issues/new?template=new_agent.yml)
-> so we can shape the contract around real use cases.
+> [!IMPORTANT]
+> Agents are not yet plain plugins. The gateway and the web app still list the three built-in
+> agents by name, so adding one touches the files below. Removing these steps is the next
+> milestone (see the [architecture overview](docs/architecture/overview.md#agents-and-the-agent-contract)).
+> Use the `jira` agent as the reference: `git grep -il jira -- ':!agents/jira'` shows every place.
 
-An agent will consist of:
+### 1. The agent itself (`agents/<id>/`)
 
-- `agents/<id>/agent.yaml`: manifest (id, version, capabilities, port, entry points, config schema)
-- `agents/<id>/pyproject.toml`: depends on `polder-sdk`
-- `agents/<id>/src/`: a `Source`, a `Parser`, and a `Linker`. The SDK handles chunking, embedding,
-  storage, retrieval, and the server.
-- `agents/<id>/config.example.yaml`: a complete, runnable example configuration
-- `agents/<id>/tests/`: unit tests plus the shared contract test suite
-- `agents/<id>/eval/`: a small synthetic corpus and questions with their expected documents, used
-  to measure retrieval quality (recall@k, MRR) in CI
-- `docs/agents/<id>.md`: what it indexes, how to configure it, and known limitations
+Copy the structure of `agents/jira` (the smallest agent):
 
-Every `Document` must carry its metadata (timestamps, author, source URL) and, if the source has
-permissions, an access list. Retrieval filters on it before ranking.
+- `agent.yaml`: id, port, entry points, `config_env` (`POLDER_<ID>_CONFIG`), languages.
+- `pyproject.toml`: package `polder-agent-<id>`, depends on `polder-sdk`, console scripts
+  `polder-<id>-server`, `polder-<id>-pipeline`, `polder-<id>-rebuild-index`.
+- `src/polder_agent_<id>/`: config loader (same load order as the other agents), fetcher and
+  parser, `rag/` (embedder, index manager, search, synthesize), `server/app.py` (loopback only,
+  `POST /search`, `POST /ask`, `GET /healthz`, `GET /media/{id}`), `cli/`, and `locales/en` plus
+  `locales/nl`.
+- `config.example.yaml`: complete and runnable, `${ENV_VAR}` for secrets.
+- `tests/`: offline unit tests; `README.md`: what it indexes, configuration, limitations.
 
-Every agent adds evaluation and maintenance work. We add one when real questions need it, so the
-proposal should show the questions it will answer that existing agents can't. New agents are
-disabled by default.
+The Python tooling picks the new directory up automatically: the uv workspace, pytest, mypy, and
+ruff all use `agents/*` globs.
+
+### 2. Platform wiring (still required by hand)
+
+| Where | What to add |
+|---|---|
+| `packages/shared-types/src/index.ts` | The id in `AGENT_SOURCES` and the `agent.<id>.fetching/done/skipped` stream phases |
+| `apps/api/src/gateway/<id>.client.ts` | A client that calls the agent's `POST /search` and maps hits to `Snippet`s with ids `<prefix>-…` |
+| `apps/api/src/gateway/gateway.tokens.ts`, `gateway.module.ts`, `gateway.service.ts` | Register and call the client |
+| `apps/api/src/config/configuration.ts` | The `agents.<id>` section (endpoint, timeout, `topK`) and its default port |
+| `apps/api/src/access/access.errors.ts` | The display label in `SOURCE_LABELS` |
+| `apps/web/public/i18n/{en,nl}/common.json` | `common.sources.<id>` |
+| `apps/web/public/i18n/{en,nl}/chat.json` | `chat.thinking.phase.<id>Fetching/Done/Skipped` |
+| `apps/web/src/app/components/sources-list.component.ts`, `thinking-indicator.component.ts` | The source label and phase keys |
+| `polder.example.yaml` | `agents.<id>` with endpoint, `timeoutMs`, and `topK` |
+| `tools/run-all.yaml` | A service entry: `type: uv`, `command: polder-<id>-server`, `port`, `restart: on-failure` |
+| `tools/eval-media.py` | Only if the agent serves media: its request protocol in `SOURCES` |
+
+Optional: add the agent's overrides to the system profiles in `profiles/`, and list its modules in
+the gradual-typing override in `pyproject.toml` (`[[tool.mypy.overrides]]`) if they are not yet
+fully annotated.
+
+### 3. Check
+
+Run every check from [Running the checks locally](#running-the-checks-locally), start the stack
+with `tools/run-all.py`, index a small synthetic corpus, and ask a question in the web app.
 
 ## Adding a system profile
 
@@ -166,8 +200,10 @@ A system profile is a sparse YAML overlay that tunes Polder for a hardware class
 thread counts, batch sizes. Profiles may only override keys that already exist in the base
 configuration. An unknown key is an error, not a no-op.
 
-> [!NOTE]
-> The profile schema lands in v0.1. Community profiles will live in `profiles/community/`.
+Profiles maintained by the project live in `profiles/`; contributed profiles go into
+`profiles/community/`. The rules and every field are documented in
+[`profiles/README.md`](profiles/README.md), and CI validates each profile against the agents'
+example configurations.
 
 A good profile PR includes:
 
@@ -191,7 +227,8 @@ A good profile PR includes:
 1. `git switch -c release/X.Y develop`
 2. Bump versions, move **Unreleased** to `## [X.Y.0] - YYYY-MM-DD` in the changelog, open a PR
    into `main`.
-3. After merge: tag `vX.Y.0` on `main` and push the tag. The release workflow builds the artifacts.
+3. After merge: tag `vX.Y.0` on `main` and push the tag. (A release workflow that builds and
+   publishes artifacts from the tag is planned; until it exists, the tag is the release.)
 4. Merge `release/X.Y` back into `develop`.
 
 Hotfixes follow the same steps from `hotfix/X.Y.Z`, branched from `main`.

@@ -30,45 +30,25 @@ members = ["packages/sdk", "agents/*", "services/*"]
 
 [tool.uv.sources]
 polder-sdk = { workspace = true }
-polder-agent-confluence = { workspace = true }
-polder-agent-filesystem = { workspace = true }
-polder-agent-jira = { workspace = true }
-polder-fusion = { workspace = true }
-polder-rerank = { workspace = true }
-polder-document-tools = { workspace = true }
 
 [tool.ruff]
 line-length = 100
+# First-party detection for import sorting: every workspace package and the tools scripts.
+src = ["packages/*/src", "agents/*/src", "services/*/src", "tools"]
 target-version = "py312"
 extend-exclude = ["node_modules", "site"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "PT"]
 
-[tool.ruff.lint.isort]
-known-first-party = [
-  "agent_discovery",
-  "check_public_hygiene",
-  "polder_agent_confluence",
-  "polder_agent_filesystem",
-  "polder_agent_jira",
-  "polder_document_tools",
-  "polder_fusion",
-  "polder_rerank",
-  "polder_sdk",
-]
 
 [tool.mypy]
 python_version = "3.12"
 strict = true
 files = [
   "packages/sdk/src",
-  "agents/confluence/src",
-  "agents/filesystem/src",
-  "agents/jira/src",
-  "services/fusion/src",
-  "services/rerank/src",
-  "services/document-tools/src",
+  "agents/*/src",
+  "services/*/src",
   "tools/agent_discovery.py",
   "tools/check_public_hygiene.py",
 ]
@@ -100,13 +80,9 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = [
-  "packages/sdk/tests",
-  "agents/confluence/tests",
-  "agents/filesystem/tests",
-  "agents/jira/tests",
-  "services/fusion/tests",
-  "services/rerank/tests",
-  "services/document-tools/tests",
+  "packages/*/tests",
+  "agents/*/tests",
+  "services/*/tests",
   "tools/tests",
 ]
 pythonpath = ["tools"]

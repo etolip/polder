@@ -63,7 +63,7 @@ already stored in the shards.
 
 ```bash
 uv run --package polder-agent-confluence --extra local-models \
-    python tools/verify-embedding-parity.py --agent confluence
+    uv run python tools/verify-embedding-parity.py --agent confluence
 ```
 
 The check encodes built-in synthetic sentences on both sides and compares them by cosine
@@ -86,7 +86,7 @@ batch sizes) on synthetic text, in one subprocess per measurement.
 
 ```bash
 uv run --package polder-agent-confluence --extra local-models \
-    python tools/bench-embedding.py --agent confluence --threads 8,16,24 --quick
+    uv run python tools/bench-embedding.py --agent confluence --threads 8,16,24 --quick
 ```
 
 The output ends with the setting to apply, for example

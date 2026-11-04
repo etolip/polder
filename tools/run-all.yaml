@@ -218,4 +218,4 @@ services:
     enabled: false
     type: caddy
     restart: on-failure
-    caddyfile: deploy/caddy/Caddyfile
+    caddyfile: deploy/caddy/Caddyfile   # not shipped: create it from docs/operations/run-all.md

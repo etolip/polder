@@ -1,20 +1,26 @@
-# cpu-16gb: a CPU-only serving machine with 16 GB of RAM.
+# cpu-16gb: one machine, no GPU required, 16 GB of RAM. The quickstart profile.
 #
-# Role: serving. This machine answers questions: it runs the agents' HTTP APIs,
-# the fusion and rerank services, the API gateway, the shared embedding server
-# (llama-server with bge-m3 on 127.0.0.1:8010), and the strict and general
-# inference tiers (llama-server on 127.0.0.1:8005 and :8006). Heavy ingest runs
-# belong on an ingest machine.
+# Role: serving. This machine answers questions: it runs the agents' HTTP APIs, the fusion and
+# rerank services, the API gateway, the shared embedding server (llama-server with bge-m3 on
+# 127.0.0.1:8010), and the inference server (llama-server on 127.0.0.1:8005). It also indexes
+# small and medium corpora itself: index rebuilds use the shared embedding server, so only the
+# GGUF embedding model is needed. For large corpora, index on a stronger ingest machine (see
+# strix-halo-128gb or apple-silicon-36gb) and copy the shards over.
 #
-# The base config.example.yaml files already describe this setup (shared
-# embedding server, inference server for /ask), so the overlay is deliberately
-# small: only the values that would not fit or would run badly here.
+# Hardware: any x86-64 or ARM64 machine with 6 or more cores and 16 GB of RAM on Linux, macOS, or
+# Windows. llama.cpp runs on the CPU; on Apple Silicon setup-llama installs the Metal build, which
+# also runs on the CPU. Verified end to end on macOS (Apple Silicon); Linux and Windows are not yet
+# verified.
+#
+# The base config.example.yaml files already describe this setup (shared embedding server,
+# inference server for /ask), so the overlay is deliberately small: only the values that would
+# not fit or would run badly here.
 
 profile:
   id: cpu-16gb
   role: serving
-  description: "CPU-only serving machine: x86-64, 6 or more cores, 16 GB RAM, no GPU"
-  # Linux or Windows; no CPU vendor pin.
+  description: "Single machine, no GPU required: 6 or more cores, 16 GB RAM"
+  # Any platform and CPU vendor.
   match: {}
   expect:
     # Total physical memory; a 16 GB machine reports a little less.
