@@ -1,6 +1,6 @@
-# Polder
+<p align="center"><img src="docs/brand/polder-logo.svg" alt="Polder" width="320"></p>
 
-**Reclaim your AI from the cloud.**
+<p align="center"><strong>Reclaim your AI from the cloud.</strong></p>
 
 Polder is a local-first, self-hosted AI platform for organizations that want to use large language
 models on their own data without handing that data to a cloud AI vendor. It runs open-weight models
