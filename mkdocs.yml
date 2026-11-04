@@ -30,6 +30,10 @@ nav:
   - Home: index.md
   - Roadmap: roadmap.md
   - Brand: brand/README.md
+  - Operations:
+      - Deployment: deployment.md
+      - Process supervisor: operations/run-all.md
+      - Maintenance: operations/maintenance.md
   - Architecture:
       - Overview: architecture/overview.md
   - Decisions (ADRs):

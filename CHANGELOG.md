@@ -33,6 +33,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `polder-agent-jira`: issue-tracker backup agent (Jira XML) with per-project shards, attachments and
   OCR, English and Dutch catalogs.
 
+- Operator tooling: `tools/setup.py` bootstrap (uv, pnpm, llama.cpp, models per profile),
+  `setup-llama.py` with SHA256-pinned llama.cpp release downloads (no vendored binaries),
+  `download-models.py` with a license per model and opt-in for restricted licenses, and the
+  `run-all.py` process supervisor with a single service-type table.
+- System profiles `cpu-16gb`, `strix-halo-128gb` and `apple-silicon-36gb`, plus a
+  `profiles/community/` convention; every committed profile is validated in CI.
+- Maintenance tools (config snapshots, embedding parity, DB checkpoints, media pruning and stats,
+  media evals, pipeline runner) that discover agents from their `agent.yaml`.
+- Deploy templates: a hardened systemd unit for the inference tiers and Windows scheduled-task
+  scripts.
+
 ### Security
 
 - Fusion escapes the user question and the previous answer like retrieved snippets, so neither can

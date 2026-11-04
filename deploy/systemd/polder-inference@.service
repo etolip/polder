@@ -1,0 +1,103 @@
+# Polder inference tier: llama-server bound to loopback, no network egress.
+#
+# Template unit: the instance name is the tier, and the tier's settings come
+# from /etc/polder/inference-<tier>.env:
+#
+#   polder-inference@strict    127.0.0.1:8005  offline consumers
+#   polder-inference@general   127.0.0.1:8006  consumers with network access
+#
+# Install (see deploy/systemd/README.md and docs/deployment.md):
+#   sudo install -m 0644 deploy/systemd/polder-inference@.service /etc/systemd/system/
+#   sudo install -d -m 0755 /etc/polder
+#   sudo install -m 0644 deploy/systemd/inference-strict.env  /etc/polder/
+#   sudo install -m 0644 deploy/systemd/inference-general.env /etc/polder/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now polder-inference@strict polder-inference@general
+#
+# Paths assume a checkout in /opt/polder, owned by root and readable by the
+# unprivileged `polder` account, with llama.cpp installed by
+# tools/setup-llama.py (runtime/llama.cpp/current) and the model files fetched
+# by tools/download-models.py.
+
+[Unit]
+Description=Polder inference server (%i tier)
+Documentation=https://github.com/polder-ai/polder/blob/main/docs/deployment.md
+After=network.target
+StartLimitBurst=5
+StartLimitIntervalSec=60s
+
+[Service]
+Type=simple
+User=polder
+Group=polder
+WorkingDirectory=/opt/polder
+EnvironmentFile=/etc/polder/inference-%i.env
+
+# Never download anything at runtime.
+Environment=HF_HUB_OFFLINE=1
+
+# Model integrity: refuse to start unless the GGUF matches its pin in
+# tools/models.yaml. A non-zero exit fails the unit before llama-server runs.
+ExecStartPre=/opt/polder/.venv/bin/python /opt/polder/tools/download-models.py verify --only ${POLDER_INFERENCE_MODEL_NAME}
+
+# Loopback only: the host is fixed here on purpose, not configurable.
+# --ctx-size and --n-predict cap the work one request can cause;
+# --log-disable keeps prompts and answers out of the journal.
+ExecStart=/opt/polder/runtime/llama.cpp/current/llama-server \
+  --model ${POLDER_INFERENCE_MODEL} \
+  --host 127.0.0.1 \
+  --port ${POLDER_INFERENCE_PORT} \
+  --ctx-size ${POLDER_INFERENCE_CTX_SIZE} \
+  --n-predict ${POLDER_INFERENCE_N_PREDICT} \
+  --threads ${POLDER_INFERENCE_THREADS} \
+  --log-disable \
+  --jinja \
+  --chat-template-kwargs ${POLDER_INFERENCE_CHAT_TEMPLATE_KWARGS}
+
+# Recover from crashes, but give up on a crash loop (StartLimit* above).
+Restart=on-failure
+RestartSec=5s
+
+# --- Hardening ---------------------------------------------------------------
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+# Blocks /dev/dri and other devices. For a GPU (Vulkan) build, set
+# PrivateDevices=false in a drop-in and add DeviceAllow=/dev/dri/renderD128 rw.
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service @network-io
+SystemCallErrorNumber=EPERM
+UMask=0077
+
+# Egress deny: only loopback traffic in or out. PrivateNetwork=true would hide
+# the listener from its consumers; this keeps 127.0.0.1 reachable and blocks
+# every other address.
+IPAddressDeny=any
+IPAddressAllow=127.0.0.0/8
+IPAddressAllow=::1/128
+
+# The server reads models and its own binaries, nothing else from the checkout.
+ReadOnlyPaths=/opt/polder/models
+InaccessiblePaths=-/opt/polder/data
+InaccessiblePaths=-/opt/polder/agents
+InaccessiblePaths=-/opt/polder/services
+InaccessiblePaths=-/opt/polder/apps
+InaccessiblePaths=-/opt/polder/exports
+
+[Install]
+WantedBy=multi-user.target

@@ -63,3 +63,7 @@ agents/*/config.yaml
 agents/*/domains.yaml
 agents/*/sample-data/
 polder.yaml
+eval/media-questions.yaml
+
+# Downloaded runtimes (llama.cpp); see tools/setup-llama.py
+runtime/

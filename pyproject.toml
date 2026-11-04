@@ -47,6 +47,7 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "PT"]
 
 [tool.ruff.lint.isort]
 known-first-party = [
+  "agent_discovery",
   "check_public_hygiene",
   "polder_agent_confluence",
   "polder_agent_filesystem",
@@ -68,6 +69,7 @@ files = [
   "services/fusion/src",
   "services/rerank/src",
   "services/document-tools/src",
+  "tools/agent_discovery.py",
   "tools/check_public_hygiene.py",
 ]
 

@@ -1,0 +1,106 @@
+# Pinned llama.cpp release for tools/setup-llama.py.
+#
+# Polder ships no llama.cpp binaries. setup-llama.py downloads the archive that
+# matches this machine (OS, CPU architecture, and GPU backend) from the official
+# llama.cpp GitHub releases, verifies it against the `sha256` pinned below
+# BEFORE extracting anything, and unpacks it under `install_dir`.
+#
+# Trust anchor: every `sha256` below is the digest GitHub computed for the
+# release asset when it was uploaded (the `digest` field of the asset in the
+# GitHub REST API, also shown on the release page). `size` is the asset size in
+# bytes from the same source. Nothing here was computed from a mirror.
+#
+# Upgrading llama.cpp
+#   1. Pick a release that has been out for a while: llama.cpp publishes several
+#      builds a day, and a fresh build has had little real-world exposure.
+#   2. Read the digests from the release page or the API:
+#        GET https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/<tag>
+#   3. Update `version` and every `name`, `size`, and `sha256` below. Remove an
+#      entry rather than leaving a stale pin, or set `sha256: null` on purpose
+#      (setup-llama.py then refuses it unless `--allow-unpinned` is passed).
+#   4. Re-run your evaluation set: a new build can change outputs (sampling,
+#      kernels, chat templates) and embedding vectors.
+#
+# Adding a backend (CUDA, ROCm, SYCL, ...): add an entry with its own `backend`
+# value and select it with `--backend` or `profile.llama.backend` in a profile.
+#
+# License: llama.cpp is MIT licensed. Each archive carries upstream's LICENSE
+# file; keep it next to the binaries.
+
+version: "b11803"
+published: "2026-10-21"
+
+# {version} and {name} are filled in from the selected asset. Only HTTPS
+# downloads from github.com are accepted.
+url_template: "https://github.com/ggml-org/llama.cpp/releases/download/{version}/{name}"
+
+# Relative paths resolve against the repository root. Gitignored.
+install_dir: "runtime/llama.cpp"
+
+assets:
+  # --- Linux ------------------------------------------------------------------
+  - os: linux
+    arch: x86_64
+    backend: cpu
+    name: "llama-b11803-bin-ubuntu-x64.tar.gz"
+    size: 22331049
+    sha256: "2c718373086c9eda54d1e994cd5197aa079a4247e3dc4ec9edee8254cee08746"
+  - os: linux
+    arch: x86_64
+    backend: vulkan
+    name: "llama-b11803-bin-ubuntu-vulkan-x64.tar.gz"
+    size: 34976185
+    sha256: "dac1fc5070dd9f737f97fce15965070a3f9b7d586c66186b509604a3a7ac731c"
+  - os: linux
+    arch: arm64
+    backend: cpu
+    name: "llama-b11803-bin-ubuntu-arm64.tar.gz"
+    size: 18036531
+    sha256: "d15bfa2ececaa7c9d825af7d3fe8f87aaaf8fd246206ba0d9c850c62f900a1a7"
+  - os: linux
+    arch: arm64
+    backend: vulkan
+    name: "llama-b11803-bin-ubuntu-vulkan-arm64.tar.gz"
+    size: 28324584
+    sha256: "d7995c61c81c566a829adef73f48005ef3be5436df5421df5350fd41f48c891b"
+
+  # --- macOS ------------------------------------------------------------------
+  # The arm64 build uses Metal on the GPU by default.
+  - os: macos
+    arch: arm64
+    backend: metal
+    name: "llama-b11803-bin-macos-arm64.tar.gz"
+    size: 16145482
+    sha256: "742ad51ee1bcf2606b5875d3a45824f8e6fd9000dc4d7488107448e0d40ddd12"
+  - os: macos
+    arch: x86_64
+    backend: cpu
+    name: "llama-b11803-bin-macos-x64.tar.gz"
+    size: 11882158
+    sha256: "9c85965695aa70cef61f89b7f584419fd788e07d184247c6cb32a9b9b8744e24"
+
+  # --- Windows ----------------------------------------------------------------
+  - os: windows
+    arch: x86_64
+    backend: cpu
+    name: "llama-b11803-bin-win-cpu-x64.zip"
+    size: 24069022
+    sha256: "68a11f1f0ab78587bfc42071d2dbd4aa1b621357ddc375c1ee25a24e76d27954"
+  - os: windows
+    arch: x86_64
+    backend: vulkan
+    name: "llama-b11803-bin-win-vulkan-x64.zip"
+    size: 36865376
+    sha256: "01d38d95c7cb22eb615c2ea3269c9e1623d64b663b9df72c71de3ab1fec72716"
+  - os: windows
+    arch: arm64
+    backend: cpu
+    name: "llama-b11803-bin-win-cpu-arm64.zip"
+    size: 12692561
+    sha256: "315288ba2131fb18bb6776f9a1234de1d37d83c43ada9db7b54b761f783dd6ec"
+  - os: windows
+    arch: arm64
+    backend: vulkan
+    name: "llama-b11803-bin-win-vulkan-arm64.zip"
+    size: 25079115
+    sha256: "b2108ec07b6d7424af9a04c6ef3840ce72c5ec5fb94533b31501d5f6b4157040"

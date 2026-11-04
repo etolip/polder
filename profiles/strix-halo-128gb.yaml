@@ -1,0 +1,113 @@
+# strix-halo-128gb: AMD Ryzen AI Max (Strix Halo) with 128 GB unified memory.
+#
+# Role: ingest. This machine builds the indexes: it runs the agents' pipelines
+# and shard rebuilds, the filesystem domain classifier, and the shared
+# embedding server, and it serves no questions (no inference tiers, no web
+# stack). Copy the finished shards to the serving machine.
+#
+# GPU work runs through Vulkan, in two engines:
+#   * llama.cpp (Vulkan build, see llama.backend) serves bge-m3 on
+#     127.0.0.1:8010 with every layer on the iGPU (-ngl 99). The agents send
+#     their corpus embedding there (embeddings.service_for_rebuild below)
+#     instead of spreading it over the CPU cores.
+#   * Ollama (its own bundled Vulkan backend) runs the filesystem classifier.
+#     Check with `ollama ps` that the model runs 100% on the GPU.
+#
+# Memory: the iGPU's share is set in firmware (UMA frame buffer size). What the
+# OS reports as system memory is what remains, so leave enough for the
+# pipelines: with 32 GB assigned to the iGPU, about 96 GB stays visible.
+
+profile:
+  id: strix-halo-128gb
+  role: ingest
+  description: "AMD Ryzen AI Max+ 395 (Strix Halo), Radeon 8060S iGPU, 128 GB LPDDR5X unified memory"
+  match:
+    # Matches the CPU name on Linux and the processor identifier on Windows.
+    cpu_contains: "AMD"
+  expect:
+    # OS-visible memory after the iGPU carve-out (see above).
+    unified_memory_gb_min: 96
+
+  llama:
+    backend: vulkan
+    # Layers offloaded to the iGPU by the llama-server instances on this machine.
+    gpu_layers: 99
+  ollama:
+    host: "http://127.0.0.1:11434"
+    # Set OLLAMA_NUM_PARALLEL=6 (or more) on the Ollama service, matching
+    # filesystem.classifier.max_concurrent_classify below, and restart it.
+    num_parallel_hint: 6
+  setup:
+    # classifier = the Ollama client; local-models / local-embeddings = the
+    # in-process bge-m3 fallback used when the embedding server is unreachable.
+    extras: [classifier, local-models, local-embeddings]
+
+components:
+  filesystem:
+    classifier:
+      # Throughput only: the model and prompt are unchanged, so the
+      # classifications are the same as with fewer slots. Needs
+      # OLLAMA_NUM_PARALLEL >= 6 and the base num_ctx (8192) per slot.
+      max_concurrent_classify: 6
+    embeddings:
+      # The shard rebuild embeds through the shared server on the iGPU. This
+      # changes which engine produces the stored vectors: run
+      # tools/verify-embedding-parity.py before you enable it on a corpus
+      # that already has shards from the in-process model.
+      service_for_rebuild: true
+      batch_size: 64
+      # Fallback when the server is unreachable: in-process on the CPU (torch
+      # has no GPU path on this iGPU), with a warning in the log. If the server
+      # drops out mid-rebuild, the shard mixes vectors from both engines;
+      # rebuild it.
+      device: "cpu"
+    research:
+      # No inference tier on an ingest machine.
+      qa_inference_url: ""
+
+  confluence:
+    embeddings:
+      service_for_rebuild: true
+      batch_size: 64
+      device: "cpu"
+    research:
+      qa_inference_url: ""
+
+  jira:
+    embeddings:
+      service_for_rebuild: true
+      batch_size: 64
+      device: "cpu"
+    research:
+      qa_inference_url: ""
+
+# Observations on this hardware class. Settings above, numbers here.
+measured:
+  date: "2026-08"
+  os: "Windows 11"
+  memory: "128 GB LPDDR5X-8000, 32 GB assigned to the iGPU"
+  tools:
+    ollama: "0.32.9 (Vulkan backend)"
+
+  # Ollama decode throughput, one model loaded at a time, 256 output tokens,
+  # 100% on the GPU. Decode speed follows the ACTIVE parameters per token, not
+  # the file size: the larger mixture-of-experts model decodes about 6x faster.
+  # Measure with one model loaded; two large models in a 32 GB carve-out spill
+  # and the numbers mean nothing.
+  ollama_decode:
+    - model: "dense 27B, Q4_K_M, 16.2 GB"
+      tokens_per_s: 6.0
+    - model: "mixture of experts, 35B total / 3B active, Q4_K_M, 22.3 GB"
+      tokens_per_s: 38.0
+
+  # bge-m3: llama-server (bge-m3-f16.gguf, all layers on the iGPU) against
+  # sentence-transformers on the CPU, max_seq_length 384, chunk_max_chars 2000,
+  # measured with tools/verify-embedding-parity.py. "raw" sends over-long
+  # chunks untruncated: llama-server cuts at its context size while
+  # sentence-transformers cuts at max_seq_length tokens, which is why the
+  # rebuild path truncates at the tokenizer limit first.
+  embedding_parity:
+    dimension: 1024
+    min_cosine_short_texts: 0.99977
+    min_cosine_long_chunks_truncated: 0.99976
+    min_cosine_long_chunks_raw: 0.91882
