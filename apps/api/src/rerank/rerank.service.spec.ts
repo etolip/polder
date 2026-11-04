@@ -1,0 +1,115 @@
+/**
+ * Unit tests for RerankService — covers enabled/disabled, fallback on
+ * client error, top-K truncation and reordering against the input snippets.
+ */
+
+import type { Snippet } from '@polder-ai/shared-types';
+
+import { RerankService } from './rerank.service';
+import { RerankClient } from './rerank.client';
+import type { RerankConfig } from '../config/configuration';
+
+function snippet(id: string): Snippet {
+  return {
+    id,
+    source: 'confluence',
+    title: id,
+    url: `http://x/${id}`,
+    score: 1,
+    text: `text-${id}`,
+    metadata: {},
+  };
+}
+
+const enabledCfg: RerankConfig = {
+  enabled: true,
+  endpoint: 'http://127.0.0.1:8004',
+  timeoutMs: 1000,
+  topKAfterRerank: 5,
+  modelName: 'cross-encoder/mmarco-mMiniLMv2-L12-H384-v1',
+};
+
+const disabledCfg: RerankConfig = { ...enabledCfg, enabled: false };
+
+describe('RerankService', () => {
+  it('returns snippets unchanged when rerank is disabled (no HTTP call)', async () => {
+    const client = { rerank: jest.fn() } as unknown as RerankClient;
+    const svc = new RerankService(client, disabledCfg);
+    const snippets = [snippet('a'), snippet('b')];
+    const out = await svc.rerank('q', snippets);
+    expect(out.snippets).toEqual(snippets);
+    expect(out.applied).toBe(false);
+    expect(out.fallbackReason).toBe('disabled');
+    expect(client.rerank).not.toHaveBeenCalled();
+  });
+
+  it('returns snippets unchanged on empty input (skips HTTP)', async () => {
+    const client = { rerank: jest.fn() } as unknown as RerankClient;
+    const svc = new RerankService(client, enabledCfg);
+    const out = await svc.rerank('q', []);
+    expect(out.snippets).toEqual([]);
+    expect(out.applied).toBe(false);
+    expect(client.rerank).not.toHaveBeenCalled();
+  });
+
+  it('reorders snippets by score and forwards the request id', async () => {
+    const rerank = jest.fn().mockResolvedValue({
+      ranked: [
+        { id: 'c', score: 0.9 },
+        { id: 'a', score: 0.4 },
+        { id: 'b', score: 0.1 },
+      ],
+    });
+    const client = { rerank } as unknown as RerankClient;
+    const svc = new RerankService(client, enabledCfg);
+    const snippets = [snippet('a'), snippet('b'), snippet('c')];
+    const out = await svc.rerank('q', snippets, { requestId: 'req-7' });
+    expect(out.applied).toBe(true);
+    expect(out.snippets.map((s) => s.id)).toEqual(['c', 'a', 'b']);
+    const call = rerank.mock.calls[0];
+    expect(call[1]).toBe('req-7');
+    // Snippets are converted into {id, text} pairs for the wire payload.
+    expect(call[0].documents).toEqual([
+      { id: 'a', text: 'text-a' },
+      { id: 'b', text: 'text-b' },
+      { id: 'c', text: 'text-c' },
+    ]);
+  });
+
+  it('falls back to the raw fan-out order when the rerank service throws', async () => {
+    const rerank = jest.fn().mockRejectedValue(new Error('connection refused'));
+    const client = { rerank } as unknown as RerankClient;
+    const svc = new RerankService(client, enabledCfg);
+    const snippets = [snippet('a'), snippet('b')];
+    const out = await svc.rerank('q', snippets);
+    expect(out.snippets).toEqual(snippets);
+    expect(out.applied).toBe(false);
+    expect(out.fallbackReason).toMatch(/connection refused/);
+  });
+
+  it('drops unknown ids returned by the reranker (defensive)', async () => {
+    const rerank = jest.fn().mockResolvedValue({
+      ranked: [
+        { id: 'a', score: 0.5 },
+        { id: 'unknown-99', score: 0.4 },
+      ],
+    });
+    const client = { rerank } as unknown as RerankClient;
+    const svc = new RerankService(client, enabledCfg);
+    const snippets = [snippet('a'), snippet('b')];
+    const out = await svc.rerank('q', snippets);
+    expect(out.applied).toBe(true);
+    expect(out.snippets.map((s) => s.id)).toEqual(['a']);
+  });
+
+  it('falls back to raw fan-out when the reranker returns zero matching ids', async () => {
+    const rerank = jest.fn().mockResolvedValue({ ranked: [{ id: 'mystery', score: 1 }] });
+    const client = { rerank } as unknown as RerankClient;
+    const svc = new RerankService(client, enabledCfg);
+    const snippets = [snippet('a'), snippet('b')];
+    const out = await svc.rerank('q', snippets);
+    expect(out.applied).toBe(false);
+    expect(out.fallbackReason).toBe('empty-ranking');
+    expect(out.snippets).toEqual(snippets);
+  });
+});

@@ -1,0 +1,290 @@
+/**
+ * ChatStreamService persistence tests — drives the streaming flow with a
+ * userId in the invocation context and asserts that user + assistant
+ * messages are persisted, follow-up turns include the prior assistant
+ * answer in threadSummary, and partial assistant content is persisted on
+ * cancellation.
+ */
+
+import { Subject } from 'rxjs';
+import { ConfigService } from '@nestjs/config';
+import { DataSource } from 'typeorm';
+import type { FusionStreamChunk, Snippet, StreamEvent } from '@polder-ai/shared-types';
+
+import { ChatStreamService } from './chat-stream.service';
+import { ThreadsService } from '../threads/threads.service';
+import type { FanOutEvent, GatewayService } from '../gateway/gateway.service';
+import type { FusionService } from '../fusion/fusion.service';
+import type { RerankService } from '../rerank/rerank.service';
+
+// Pass-through reranker; tests already use a setTimeout(20)
+// barrier between the fan-out completion and the fusion emissions, which
+// is enough for the rerank promise to resolve and the fusion stream to be
+// subscribed before the test pumps fusion events.
+const passthroughRerank = {
+  rerank: jest.fn().mockImplementation(async (_q: string, snippets) => ({
+    snippets,
+    applied: false,
+    latencyMs: null,
+    fallbackReason: 'disabled',
+  })),
+} as unknown as RerankService;
+
+// Pass-through relevance gate (always keep the summary).
+const passthroughRelevance = {
+  filter: jest.fn().mockImplementation(async (_q: string, summary?: string) => summary),
+} as unknown as import('../threads/thread-relevance.service').ThreadRelevanceService;
+import { createInMemoryDataSource } from '../persistence/test-utils';
+import { UserEntity } from '../persistence/entities/user.entity';
+import { ThreadEntity } from '../persistence/entities/thread.entity';
+import { MessageEntity } from '../persistence/entities/message.entity';
+
+function snippet(id: string): Snippet {
+  return { id, source: 'confluence', title: id, url: 'http://x', score: 1, text: id, metadata: {} };
+}
+
+function buildThreadsSvc(ds: DataSource): ThreadsService {
+  const cfg = {
+    get: (k: string) =>
+      k === 'threads'
+        ? {
+            databasePath: ':memory:',
+            lastN: 10,
+            followupContextTurns: 1,
+            autoTitleMaxChars: 60,
+          }
+        : undefined,
+  } as unknown as ConfigService;
+  return new ThreadsService(cfg, ds.getRepository(ThreadEntity), ds.getRepository(MessageEntity));
+}
+
+describe('ChatStreamService threads integration', () => {
+  let ds: DataSource;
+  beforeEach(async () => {
+    ds = await createInMemoryDataSource();
+    await ds
+      .getRepository(UserEntity)
+      .insert({ id: 'user-a', createdAt: Date.now(), lastSeenAt: Date.now() });
+  });
+  afterEach(async () => {
+    await ds.destroy();
+  });
+
+  it('persists both user and assistant messages on a fresh thread', async () => {
+    const threads = buildThreadsSvc(ds);
+    const fanOut$ = new Subject<FanOutEvent>();
+    const fusion$ = new Subject<FusionStreamChunk>();
+    const gateway = {
+      fanOutObservable: jest.fn().mockReturnValue(fanOut$.asObservable()),
+    } as unknown as GatewayService;
+    const fusion = {
+      synthesizeStream: jest.fn().mockReturnValue(fusion$.asObservable()),
+    } as unknown as FusionService;
+    const svc = new ChatStreamService(
+      gateway,
+      fusion,
+      passthroughRerank,
+      threads,
+      passthroughRelevance,
+    );
+
+    const events: StreamEvent[] = [];
+    const stream$ = svc.stream({ question: 'hi' }, 'req-1', { userId: 'user-a' });
+    const completed = new Promise<void>((resolve, reject) => {
+      stream$.subscribe({ next: (e) => events.push(e), complete: resolve, error: reject });
+    });
+
+    // Wait for setup (thread create + user msg persist) to finish before
+    // driving gateway events. The setup runs in a microtask chain.
+    await new Promise((r) => setTimeout(r, 20));
+
+    fanOut$.next({
+      source: 'confluence',
+      phase: 'agent.confluence.done',
+      latencyMs: 5,
+      snippets: [snippet('conf-1')],
+    });
+    fanOut$.complete();
+    // Allow the rerank promise to resolve and subscribe to the fusion stream.
+    await new Promise((r) => setTimeout(r, 5));
+
+    fusion$.next({ type: 'token', text: 'Hello ' });
+    fusion$.next({ type: 'token', text: 'world' });
+    fusion$.next({ type: 'done', citations: [{ snippetId: 'conf-1', positions: [0] }] });
+    fusion$.complete();
+    await completed;
+
+    const allMessages = await ds.getRepository(MessageEntity).find({ order: { createdAt: 'ASC' } });
+    expect(allMessages).toHaveLength(2);
+    expect(allMessages[0].role).toBe('user');
+    expect(allMessages[0].content).toBe('hi');
+    expect(allMessages[1].role).toBe('assistant');
+    expect(allMessages[1].content).toBe('Hello world');
+    expect(allMessages[1].mode).toBe('local');
+    expect(allMessages[1].interrupted).toBe(0);
+
+    const done = events.find((e): e is Extract<StreamEvent, { type: 'done' }> => e.type === 'done');
+    expect(done?.thread).toBeDefined();
+    expect(done?.thread?.threadId).toBe(allMessages[0].threadId);
+    expect(done?.thread?.messageId).toBe(allMessages[1].id);
+  });
+
+  it('feeds prior assistant content as threadSummary on follow-up', async () => {
+    const threads = buildThreadsSvc(ds);
+    // Pre-seed a thread with a prior turn.
+    const t = await threads.create('user-a', 't');
+    await threads.persistMessage({
+      threadId: t.id,
+      role: 'user',
+      content: 'first question',
+    });
+    await threads.persistMessage({
+      threadId: t.id,
+      role: 'assistant',
+      content: 'first answer',
+    });
+
+    const fanOut$ = new Subject<FanOutEvent>();
+    const fusion$ = new Subject<FusionStreamChunk>();
+    const gateway = {
+      fanOutObservable: jest.fn().mockReturnValue(fanOut$.asObservable()),
+    } as unknown as GatewayService;
+    const synthSpy = jest.fn().mockReturnValue(fusion$.asObservable());
+    const fusion = { synthesizeStream: synthSpy } as unknown as FusionService;
+    const svc = new ChatStreamService(
+      gateway,
+      fusion,
+      passthroughRerank,
+      threads,
+      passthroughRelevance,
+    );
+
+    const completed = new Promise<void>((resolve, reject) => {
+      svc
+        .stream({ question: 'second question', threadId: t.id }, 'req-2', { userId: 'user-a' })
+        .subscribe({
+          next: () => undefined,
+          complete: resolve,
+          error: reject,
+        });
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    fanOut$.next({
+      source: 'confluence',
+      phase: 'agent.confluence.done',
+      latencyMs: 1,
+      snippets: [snippet('conf-1')],
+    });
+    fanOut$.complete();
+    await new Promise((r) => setTimeout(r, 5));
+    fusion$.next({ type: 'token', text: 'second answer' });
+    fusion$.next({ type: 'done', citations: [] });
+    fusion$.complete();
+    await completed;
+
+    expect(synthSpy).toHaveBeenCalled();
+    const summaryArg = synthSpy.mock.calls[0][3] as string | undefined;
+    expect(summaryArg).toContain('first question');
+    expect(summaryArg).toContain('first answer');
+  });
+
+  it('persists partial assistant content on cancellation', async () => {
+    const threads = buildThreadsSvc(ds);
+    const fanOut$ = new Subject<FanOutEvent>();
+    const fusion$ = new Subject<FusionStreamChunk>();
+    const gateway = {
+      fanOutObservable: jest.fn().mockReturnValue(fanOut$.asObservable()),
+    } as unknown as GatewayService;
+    const fusion = {
+      synthesizeStream: jest.fn().mockReturnValue(fusion$.asObservable()),
+    } as unknown as FusionService;
+    const svc = new ChatStreamService(
+      gateway,
+      fusion,
+      passthroughRerank,
+      threads,
+      passthroughRelevance,
+    );
+
+    const sub = svc.stream({ question: 'q' }, 'req-3', { userId: 'user-a' }).subscribe({
+      next: () => undefined,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    fanOut$.next({
+      source: 'confluence',
+      phase: 'agent.confluence.done',
+      latencyMs: 1,
+      snippets: [snippet('conf-1')],
+    });
+    fanOut$.complete();
+    await new Promise((r) => setTimeout(r, 5));
+    fusion$.next({ type: 'token', text: 'partial' });
+    // Cancel mid-stream by unsubscribing.
+    sub.unsubscribe();
+    // Give the persist promise a tick.
+    await new Promise((r) => setTimeout(r, 30));
+
+    const messages = await ds.getRepository(MessageEntity).find({ order: { createdAt: 'ASC' } });
+    expect(messages.length).toBeGreaterThanOrEqual(2);
+    const assistant = messages.find((m) => m.role === 'assistant');
+    expect(assistant?.content).toBe('partial');
+    expect(assistant?.interrupted).toBe(1);
+  });
+
+  it('persists a partial answer as interrupted when fusion fails mid-answer', async () => {
+    const threads = buildThreadsSvc(ds);
+    const fanOut$ = new Subject<FanOutEvent>();
+    const fusion$ = new Subject<FusionStreamChunk>();
+    const gateway = {
+      fanOutObservable: jest.fn().mockReturnValue(fanOut$.asObservable()),
+    } as unknown as GatewayService;
+    const fusion = {
+      synthesizeStream: jest.fn().mockReturnValue(fusion$.asObservable()),
+    } as unknown as FusionService;
+    const svc = new ChatStreamService(
+      gateway,
+      fusion,
+      passthroughRerank,
+      threads,
+      passthroughRelevance,
+    );
+
+    const events: StreamEvent[] = [];
+    const completed = new Promise<void>((resolve, reject) => {
+      svc.stream({ question: 'q' }, 'req-4', { userId: 'user-a' }).subscribe({
+        next: (e) => events.push(e),
+        complete: resolve,
+        error: reject,
+      });
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    fanOut$.next({
+      source: 'confluence',
+      phase: 'agent.confluence.done',
+      latencyMs: 1,
+      snippets: [snippet('conf-1')],
+    });
+    fanOut$.complete();
+    await new Promise((r) => setTimeout(r, 5));
+    fusion$.next({ type: 'token', text: 'Up to ' });
+    fusion$.next({ type: 'token', text: 'here' });
+    fusion$.error(new Error('fusion stream stalled: no data for 30000ms'));
+    await completed;
+
+    const done = events.find((e): e is Extract<StreamEvent, { type: 'done' }> => e.type === 'done');
+    expect(done?.interrupted).toBe(true);
+    expect(done?.thread?.messageId).toBeDefined();
+
+    // The reload path (thread detail DTO) carries the flag and the sources.
+    const detail = await threads.detail('user-a', done!.thread!.threadId);
+    const assistant = detail.messages.find((m) => m.role === 'assistant');
+    expect(assistant?.content).toBe('Up to here');
+    expect(assistant?.interrupted).toBe(true);
+    expect(assistant?.snippets?.map((s) => s.id)).toEqual(['conf-1']);
+    // A complete user message never carries the flag.
+    expect(detail.messages.find((m) => m.role === 'user')?.interrupted).toBeUndefined();
+  });
+});

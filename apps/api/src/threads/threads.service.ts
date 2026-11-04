@@ -1,0 +1,288 @@
+/**
+ * ThreadsService — business logic for the /api/threads surface.
+ *
+ * Ownership rule: every read/write is scoped by userId. Methods that take
+ * a threadId AND a userId throw NotFoundException when the row does not
+ * belong to the caller. This avoids leaking enumeration data — same shape
+ * regardless of whether the thread exists at all or simply belongs to
+ * someone else.
+ *
+ * Auto-prune: when creating a thread we delete the oldest threads beyond
+ * `config.threads.lastN` for that user. Cascade on the messages FK keeps
+ * the messages table in sync.
+ */
+
+import { Inject, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { randomUUID } from 'node:crypto';
+import { Repository } from 'typeorm';
+import type {
+  ApiErrorBody,
+  Citation,
+  Snippet,
+  Thread,
+  ThreadMessage,
+} from '@polder-ai/shared-types';
+
+import type { PolderConfig, ThreadsConfig } from '../config/configuration';
+import { THREAD_REPOSITORY, MESSAGE_REPOSITORY } from '../persistence/persistence.module';
+import { ThreadEntity } from '../persistence/entities/thread.entity';
+import { MessageEntity, type MessageRole } from '../persistence/entities/message.entity';
+
+/** The value of the legacy `messages.mode` column (NOT NULL): every answer is local. */
+const MESSAGE_MODE = 'local';
+
+/** Title of a thread created without one (and of a blank first question). */
+const DEFAULT_THREAD_TITLE = 'New chat';
+
+/** Labels of the previous turns in the threadSummary sent to fusion. */
+const SUMMARY_QUESTION_LABEL = 'Previous question';
+const SUMMARY_ANSWER_LABEL = 'Previous answer';
+
+export interface PersistMessageInput {
+  threadId: string;
+  role: MessageRole;
+  content: string;
+  citations?: Citation[];
+  snippets?: Snippet[];
+  /** Marks `content` as a partial answer (generation stopped early). */
+  interrupted?: boolean;
+}
+
+@Injectable()
+export class ThreadsService {
+  private readonly logger = new Logger(ThreadsService.name);
+
+  constructor(
+    private readonly cfg: ConfigService,
+    @Inject(THREAD_REPOSITORY) private readonly threads: Repository<ThreadEntity>,
+    @Inject(MESSAGE_REPOSITORY) private readonly messages: Repository<MessageEntity>,
+  ) {}
+
+  private threadsCfg(): ThreadsConfig {
+    return (
+      this.cfg.get<PolderConfig['threads']>('threads') ?? {
+        databasePath: 'data/threads.db',
+        lastN: 20,
+        followupContextTurns: 1,
+        autoTitleMaxChars: 60,
+        followupRelevanceThreshold: 0,
+      }
+    );
+  }
+
+  async list(userId: string): Promise<Thread[]> {
+    const rows = await this.threads.find({
+      where: { userId },
+      order: { updatedAt: 'DESC' },
+      take: this.threadsCfg().lastN,
+    });
+    return rows.map(toThreadDto);
+  }
+
+  async getOwned(userId: string, threadId: string): Promise<ThreadEntity> {
+    const row = await this.threads.findOne({ where: { id: threadId } });
+    if (!row || row.userId !== userId) {
+      throw new NotFoundException({
+        statusCode: 404,
+        code: 'thread_not_found',
+        message: 'Thread not found.',
+      } satisfies ApiErrorBody);
+    }
+    return row;
+  }
+
+  async detail(
+    userId: string,
+    threadId: string,
+  ): Promise<{ thread: Thread; messages: ThreadMessage[] }> {
+    const thread = await this.getOwned(userId, threadId);
+    const messages = await this.messages.find({
+      where: { threadId },
+      order: { createdAt: 'ASC' },
+    });
+    return {
+      thread: toThreadDto(thread),
+      messages: messages.map(toMessageDto),
+    };
+  }
+
+  async create(userId: string, title?: string): Promise<Thread> {
+    const now = Date.now();
+    const row: ThreadEntity = Object.assign(new ThreadEntity(), {
+      id: randomUUID(),
+      userId,
+      title: title && title.trim().length > 0 ? title : DEFAULT_THREAD_TITLE,
+      createdAt: now,
+      updatedAt: now,
+      messageCount: 0,
+      hasSpecial: 0,
+    });
+    await this.threads.insert(row);
+    await this.pruneOldest(userId);
+    return toThreadDto(row);
+  }
+
+  async rename(userId: string, threadId: string, title: string): Promise<Thread> {
+    const trimmed = title.trim();
+    if (trimmed.length === 0) {
+      throw new NotFoundException({ message: 'title must be a non-empty string' });
+    }
+    const row = await this.getOwned(userId, threadId);
+    row.title = trimmed.slice(0, 200);
+    row.updatedAt = Date.now();
+    await this.threads.save(row);
+    return toThreadDto(row);
+  }
+
+  async remove(userId: string, threadId: string): Promise<void> {
+    await this.getOwned(userId, threadId);
+    // Cascade in the migration handles messages, but be explicit so unit
+    // tests using in-memory SQLite (where FK enforcement may be off) work.
+    await this.messages.delete({ threadId });
+    await this.threads.delete({ id: threadId });
+  }
+
+  /**
+   * Auto-derive a thread title from the user's first question.
+   * Truncates at the configured max chars and falls back to the last word
+   * boundary so we don't cut off mid-word.
+   */
+  deriveTitle(question: string): string {
+    const max = this.threadsCfg().autoTitleMaxChars;
+    const cleaned = question.replace(/\s+/g, ' ').trim();
+    if (cleaned.length <= max) {
+      return cleaned.length > 0 ? cleaned : DEFAULT_THREAD_TITLE;
+    }
+    const truncated = cleaned.slice(0, max);
+    const lastSpace = truncated.lastIndexOf(' ');
+    if (lastSpace > Math.floor(max * 0.6)) {
+      return truncated.slice(0, lastSpace).trimEnd();
+    }
+    return truncated.trimEnd();
+  }
+
+  /**
+   * Persist a message and bump the parent thread counters.
+   * Used by AskService and ChatStreamService.
+   */
+  async persistMessage(input: PersistMessageInput): Promise<MessageEntity> {
+    const id = randomUUID();
+    const now = Date.now();
+    const row: MessageEntity = Object.assign(new MessageEntity(), {
+      id,
+      threadId: input.threadId,
+      role: input.role,
+      content: input.content,
+      mode: MESSAGE_MODE,
+      citations:
+        input.citations && input.citations.length > 0 ? JSON.stringify(input.citations) : '',
+      snippets: input.snippets && input.snippets.length > 0 ? JSON.stringify(input.snippets) : '',
+      interrupted: input.interrupted ? 1 : 0,
+      createdAt: now,
+    });
+    await this.messages.insert(row);
+
+    const thread = await this.threads.findOne({ where: { id: input.threadId } });
+    if (thread) {
+      thread.messageCount += 1;
+      thread.updatedAt = now;
+      await this.threads.save(thread);
+    }
+    return row;
+  }
+
+  /**
+   * Concatenate the last `followupContextTurns` user/assistant pairs into a
+   * compact threadSummary string. Returns undefined when no prior turns
+   * exist so the caller can omit the field on the FusionRequest.
+   *
+   * Raw snippets are deliberately NOT included — they are already condensed
+   * into the previous assistant answer, and re-feeding them would inflate
+   * the prompt token budget without adding signal.
+   */
+  async buildThreadSummary(threadId: string): Promise<string | undefined> {
+    const turns = this.threadsCfg().followupContextTurns;
+    if (turns <= 0) {
+      return undefined;
+    }
+    const rows = await this.messages.find({
+      where: { threadId },
+      order: { createdAt: 'DESC' },
+      take: turns * 2,
+    });
+    if (rows.length === 0) {
+      return undefined;
+    }
+    rows.reverse();
+    const parts: string[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      const m = rows[i];
+      if (m.role === 'user') {
+        parts.push(`${SUMMARY_QUESTION_LABEL}: ${m.content}`);
+      } else if (m.role === 'assistant') {
+        parts.push(`${SUMMARY_ANSWER_LABEL}: ${m.content}`);
+      }
+    }
+    return parts.length > 0 ? parts.join('\n') : undefined;
+  }
+
+  private async pruneOldest(userId: string): Promise<void> {
+    const lastN = this.threadsCfg().lastN;
+    const total = await this.threads.count({ where: { userId } });
+    if (total <= lastN) {
+      return;
+    }
+    const overflow = total - lastN;
+    const oldest = await this.threads.find({
+      where: { userId },
+      order: { updatedAt: 'ASC' },
+      take: overflow,
+    });
+    if (oldest.length === 0) return;
+    const ids = oldest.map((t) => t.id);
+    this.logger.debug(`pruning ${ids.length} stale thread(s) for user ${userId}`);
+    for (const id of ids) {
+      await this.messages.delete({ threadId: id });
+    }
+    await this.threads.delete(ids);
+  }
+}
+
+function toThreadDto(row: ThreadEntity): Thread {
+  return {
+    id: row.id,
+    title: row.title,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    messageCount: row.messageCount,
+  };
+}
+
+function toMessageDto(row: MessageEntity): ThreadMessage {
+  const m: ThreadMessage = {
+    id: row.id,
+    threadId: row.threadId,
+    role: row.role,
+    content: row.content,
+    createdAt: row.createdAt,
+  };
+  if (row.interrupted) {
+    m.interrupted = true;
+  }
+  if (row.citations && row.citations.length > 0) {
+    try {
+      m.citations = JSON.parse(row.citations) as Citation[];
+    } catch {
+      // ignore corrupt JSON — drop the field rather than throwing.
+    }
+  }
+  if (row.snippets && row.snippets.length > 0) {
+    try {
+      m.snippets = JSON.parse(row.snippets) as Snippet[];
+    } catch {
+      // ignore
+    }
+  }
+  return m;
+}

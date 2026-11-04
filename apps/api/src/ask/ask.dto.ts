@@ -1,0 +1,93 @@
+/**
+ * Request validation for POST /api/ask.
+ *
+ * We avoid pulling in class-validator/Joi for this minimal schema and
+ * validate manually in the controller; the global throttler already
+ * protects the endpoint from abuse.
+ *
+ * `sources` accepts every agent source (AGENT_SOURCES, filesystem
+ * included); an unknown name is a 400 here. Whether the user may query a
+ * known source is the controller's check against their access (roles and
+ * permissions), a 403.
+ *
+ * A validation failure is a 400 ApiErrorBody with code `invalid_request`
+ * and `field` set (see invalidRequestBody).
+ */
+
+import { AGENT_SOURCES } from '@polder-ai/shared-types';
+import type { AgentSource, ApiErrorBody, AskRequest } from '@polder-ai/shared-types';
+
+const VALID_SOURCES: ReadonlySet<string> = new Set<string>(AGENT_SOURCES);
+
+export class AskRequestValidationError extends Error {
+  constructor(
+    public readonly field: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'AskRequestValidationError';
+  }
+}
+
+/** The 400 body for a request that failed validation (shared with the threads routes). */
+export function invalidRequestBody(err: { field: string; message: string }): ApiErrorBody {
+  return { statusCode: 400, code: 'invalid_request', field: err.field, message: err.message };
+}
+
+export function parseAskRequest(body: unknown): AskRequest {
+  if (!body || typeof body !== 'object') {
+    throw new AskRequestValidationError('body', 'request body must be a JSON object');
+  }
+  const b = body as Record<string, unknown>;
+  const question = b['question'];
+  if (typeof question !== 'string' || question.trim().length === 0) {
+    throw new AskRequestValidationError(
+      'question',
+      'question is required and must be a non-empty string',
+    );
+  }
+  if (question.length > 4000) {
+    throw new AskRequestValidationError('question', 'question must not exceed 4000 characters');
+  }
+
+  const out: AskRequest = { question };
+
+  if (b['topK'] !== undefined) {
+    const topK = b['topK'];
+    if (typeof topK !== 'number' || !Number.isInteger(topK) || topK < 1 || topK > 50) {
+      throw new AskRequestValidationError('topK', 'topK must be an integer between 1 and 50');
+    }
+    out.topK = topK;
+  }
+
+  if (b['threadId'] !== undefined) {
+    if (typeof b['threadId'] !== 'string' || (b['threadId'] as string).length === 0) {
+      throw new AskRequestValidationError(
+        'threadId',
+        'threadId must be a non-empty string when provided',
+      );
+    }
+    if ((b['threadId'] as string).length > 64) {
+      throw new AskRequestValidationError('threadId', 'threadId must not exceed 64 characters');
+    }
+    out.threadId = b['threadId'] as string;
+  }
+
+  if (b['sources'] !== undefined) {
+    if (!Array.isArray(b['sources']) || b['sources'].length === 0) {
+      throw new AskRequestValidationError(
+        'sources',
+        'sources must be a non-empty array when provided',
+      );
+    }
+    const sources = b['sources'] as unknown[];
+    for (const s of sources) {
+      if (typeof s !== 'string' || !VALID_SOURCES.has(s)) {
+        throw new AskRequestValidationError('sources', `unknown source: ${String(s)}`);
+      }
+    }
+    out.sources = sources as AgentSource[];
+  }
+
+  return out;
+}

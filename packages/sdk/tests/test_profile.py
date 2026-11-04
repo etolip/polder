@@ -470,3 +470,11 @@ def test_profiles_dir_uses_project_root(monkeypatch, tmp_path):
     monkeypatch.delenv("POLDER_PROFILES_DIR", raising=False)
     monkeypatch.setenv("POLDER_ROOT", str(tmp_path))
     assert profile_mod.profiles_dir() == tmp_path / "profiles"
+
+
+def test_project_root_finds_platform_config_marker(monkeypatch, tmp_path):
+    monkeypatch.delenv("POLDER_ROOT", raising=False)
+    (tmp_path / "polder.example.yaml").write_text("{}\n", encoding="utf-8")
+    nested = tmp_path / "apps" / "api"
+    nested.mkdir(parents=True)
+    assert profile_mod.project_root(nested) == tmp_path.resolve()

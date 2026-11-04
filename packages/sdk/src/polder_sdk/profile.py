@@ -52,6 +52,7 @@ import yaml
 logger = logging.getLogger(__name__)
 
 ENV_ROOT = "POLDER_ROOT"
+ROOT_FILE_MARKERS = ("polder.yaml", "polder.example.yaml")
 ENV_PROFILE = "POLDER_PROFILE"
 ENV_PROFILES_DIR = "POLDER_PROFILES_DIR"
 ENV_STRICT = "POLDER_PROFILE_STRICT"
@@ -106,15 +107,18 @@ def project_root(start: Path | None = None) -> Path:
 
     The SDK is an installed package, so its own location says nothing about where the
     deployment lives. Resolution order: ``POLDER_ROOT``; otherwise the nearest ancestor of
-    ``start`` (default: the working directory) that contains a ``profiles/`` directory;
-    otherwise ``start`` itself.
+    ``start`` (default: the working directory) that contains a root marker (a ``profiles/``
+    directory, ``polder.yaml`` or ``polder.example.yaml``); otherwise ``start`` itself.
+    The TypeScript API gateway resolves the root with the same rules.
     """
     override = os.environ.get(ENV_ROOT, "").strip()
     if override:
         return Path(override).expanduser()
     origin = (start or Path.cwd()).resolve()
     for candidate in (origin, *origin.parents):
-        if (candidate / "profiles").is_dir():
+        if (candidate / "profiles").is_dir() or any(
+            (candidate / marker).is_file() for marker in ROOT_FILE_MARKERS
+        ):
             return candidate
     return origin
 

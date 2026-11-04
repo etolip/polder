@@ -1,0 +1,220 @@
+/**
+ * The shared platform configuration file (`polder.yaml`), located and read with the same rules
+ * as the Python SDK (`polder_sdk.platform_config` and `polder_sdk.profile.project_root`), so the
+ * gateway and the platform services always read the same file:
+ *
+ *   1. `POLDER_CONFIG`: an explicit file; a missing file is an error.
+ *   2. Otherwise the project root: `POLDER_ROOT`, else the nearest ancestor of the working
+ *      directory that contains `profiles/`, `polder.yaml` or `polder.example.yaml`, else the
+ *      working directory itself.
+ *   3. `polder.yaml` in that root.
+ *   4. `polder.example.yaml` in that root, with a warning, so a fresh checkout still starts.
+ *
+ * `${VAR}` references are resolved like `polder_sdk.env.resolve_env_refs`: `${NAME}` is required,
+ * `${NAME:-default}` falls back when NAME is unset or empty, and `$${` is a literal `${`. Every
+ * missing variable is reported at once, so an unset secret never reaches runtime as a literal
+ * placeholder.
+ *
+ * Stdlib and js-yaml only: the TypeORM CLI loads this file too (through data-source.ts).
+ */
+
+import { existsSync, realpathSync, readFileSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+
+import * as yaml from 'js-yaml';
+
+export const ENV_CONFIG = 'POLDER_CONFIG';
+export const ENV_ROOT = 'POLDER_ROOT';
+export const CONFIG_NAME = 'polder.yaml';
+export const EXAMPLE_NAME = 'polder.example.yaml';
+const ROOT_FILE_MARKERS = [CONFIG_NAME, EXAMPLE_NAME] as const;
+const ROOT_DIR_MARKER = 'profiles';
+
+/** The platform config file exists but cannot be used. */
+export class PlatformConfigError extends Error {
+  override name = 'PlatformConfigError';
+}
+
+/** A `${NAME}` reference without a value, with its location in the config tree. */
+export interface MissingEnvVar {
+  name: string;
+  path: string;
+}
+
+/** One or more required `${NAME}` references are not set. */
+export class UnresolvedEnvVarError extends Error {
+  override name = 'UnresolvedEnvVarError';
+
+  constructor(readonly missing: MissingEnvVar[]) {
+    super(
+      'Unset environment variable(s): ' +
+        missing.map((m) => `${m.name} (at ${m.path || '<root>'})`).join(', '),
+    );
+  }
+}
+
+/** Where to look, and what to report; every field defaults to the real process. */
+export interface LookupOptions {
+  env?: NodeJS.ProcessEnv;
+  cwd?: string;
+  /** Called once per process and path when the example file is used. */
+  warn?: (message: string) => void;
+}
+
+function expandHome(path: string): string {
+  return path === '~' || path.startsWith('~/') ? join(homedir(), path.slice(1)) : path;
+}
+
+function isFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isDir(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** Like Python's Path.resolve(): absolute, with symlinks resolved when the path exists. */
+function realPath(path: string): string {
+  const absolute = resolve(path);
+  try {
+    return existsSync(absolute) ? realpathSync.native(absolute) : absolute;
+  } catch {
+    return absolute;
+  }
+}
+
+/**
+ * Root of the Polder installation: `POLDER_ROOT`, else the nearest ancestor of the working
+ * directory with a root marker (`profiles/`, `polder.yaml`, `polder.example.yaml`), else the
+ * working directory. Relative paths in the config resolve against it.
+ */
+export function projectRoot(options: Pick<LookupOptions, 'env' | 'cwd'> = {}): string {
+  const env = options.env ?? process.env;
+  const cwd = options.cwd ?? process.cwd();
+  const override = (env[ENV_ROOT] ?? '').trim();
+  if (override) {
+    return resolve(cwd, expandHome(override));
+  }
+  const origin = realPath(cwd);
+  for (let candidate = origin; ; candidate = dirname(candidate)) {
+    if (
+      isDir(join(candidate, ROOT_DIR_MARKER)) ||
+      ROOT_FILE_MARKERS.some((marker) => isFile(join(candidate, marker)))
+    ) {
+      return candidate;
+    }
+    if (dirname(candidate) === candidate) {
+      return origin;
+    }
+  }
+}
+
+const warnedExamplePaths = new Set<string>();
+
+/** Path of the platform config file, or null when there is none at all. */
+export function platformConfigPath(options: LookupOptions = {}): string | null {
+  const env = options.env ?? process.env;
+  const cwd = options.cwd ?? process.cwd();
+  const override = (env[ENV_CONFIG] ?? '').trim();
+  if (override) {
+    const path = resolve(cwd, expandHome(override));
+    if (!isFile(path)) {
+      throw new PlatformConfigError(`${ENV_CONFIG} points to a missing file: ${path}`);
+    }
+    return path;
+  }
+  const root = projectRoot({ env, cwd });
+  const config = join(root, CONFIG_NAME);
+  if (isFile(config)) {
+    return config;
+  }
+  const example = join(root, EXAMPLE_NAME);
+  if (isFile(example)) {
+    if (!warnedExamplePaths.has(example)) {
+      warnedExamplePaths.add(example);
+      (options.warn ?? ((m: string) => process.emitWarning(m)))(
+        `no ${CONFIG_NAME} in ${root}; using ${EXAMPLE_NAME}`,
+      );
+    }
+    return example;
+  }
+  return null;
+}
+
+/**
+ * The top-level mapping of the platform config file, without env resolution (that happens per
+ * section, so a missing secret only stops the component that reads it).
+ */
+export function readPlatformFile(path: string): Record<string, unknown> {
+  let data: unknown;
+  try {
+    data = yaml.load(readFileSync(path, 'utf-8'));
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new PlatformConfigError(`${path} is not valid YAML: ${reason}`);
+  }
+  if (data === undefined || data === null) {
+    return {};
+  }
+  if (typeof data !== 'object' || Array.isArray(data)) {
+    throw new PlatformConfigError(`${path} must contain a mapping at the top level`);
+  }
+  return data as Record<string, unknown>;
+}
+
+const REF = /\$\$\{|\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g;
+
+/**
+ * A copy of `value` with every `${NAME}` reference resolved. Objects and arrays are traversed;
+ * non-string leaves are returned unchanged. `path` prefixes the locations in the error.
+ */
+export function resolveEnvRefs(
+  value: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+  path = '',
+): unknown {
+  const missing: MissingEnvVar[] = [];
+  const resolved = resolveNode(value, env, path, missing);
+  if (missing.length > 0) {
+    throw new UnresolvedEnvVarError(missing);
+  }
+  return resolved;
+}
+
+function resolveNode(
+  value: unknown,
+  env: NodeJS.ProcessEnv,
+  path: string,
+  missing: MissingEnvVar[],
+): unknown {
+  if (typeof value === 'string') {
+    return value.replace(REF, (match: string, name?: string, fallback?: string) => {
+      if (name === undefined) return '${'; // the $${ escape
+      const current = env[name];
+      if (current) return current;
+      if (fallback !== undefined) return fallback;
+      missing.push({ name, path });
+      return match;
+    });
+  }
+  if (Array.isArray(value)) {
+    return value.map((item, i) => resolveNode(item, env, `${path}[${i}]`, missing));
+  }
+  if (value !== null && typeof value === 'object' && !(value instanceof Date)) {
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value)) {
+      out[key] = resolveNode(item, env, path ? `${path}.${key}` : key, missing);
+    }
+    return out;
+  }
+  return value;
+}
