@@ -7,6 +7,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.0-alpha.1] - 2026-11-04
+
+First pre-release. All v0.1 components are in place and the quickstart was verified end to
+end on macOS (Apple Silicon) with the `cpu-16gb` profile. Not yet done for v0.1.0: the agent
+contract and registry, generic OpenID Connect, document-level access control, guardrails, tracing,
+and evaluation sets per agent (see the roadmap).
+
 ### Added
 
 - Repository skeleton: Apache-2.0 license, governance and contribution guides, Gitflow branch model.
@@ -63,3 +70,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   API key is configured.
 - The API checks the id_token nonce, requires a session secret of at least 32 characters, and
   allows anonymous mode only on loopback.
+
+[Unreleased]: https://github.com/polder-ai/polder/compare/v0.1.0-alpha.1...develop
+[0.1.0-alpha.1]: https://github.com/polder-ai/polder/releases/tag/v0.1.0-alpha.1
