@@ -1901,3 +1901,97 @@ def test_pnpm_services_run_silently_so_shutdown_is_not_reported_as_a_failure():
     """pnpm reports the dev servers' SIGTERM exit (143) as ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL."""
     resolved = run_all._resolve_pnpm("web", {"filter": "@polder-ai/web", "script": "dev"})
     assert "--silent" in resolved.cmd  # also when pnpm resolves to `corepack pnpm`
+
+
+# ---------------------------------------------------------------------------
+# Agents without a configuration of their own are not started
+# ---------------------------------------------------------------------------
+
+AGENT_SERVICES = ("filesystem-agent", "confluence-agent", "jira-agent")
+
+
+def _agent_spec(agent: str = "jira") -> dict:
+    return {
+        "type": "uv",
+        "command": f"polder-{agent}-server",
+        "requires_config": f"agents/{agent}/config.yaml",
+        "config_env": f"POLDER_{agent.upper()}_CONFIG",
+    }
+
+
+def test_the_shipped_agents_need_a_config_of_their_own():
+    services = _shipped()
+
+    for name in AGENT_SERVICES:
+        agent = name.removesuffix("-agent")
+        assert services[name]["requires_config"] == f"agents/{agent}/config.yaml"
+        assert services[name]["config_env"] == f"POLDER_{agent.upper()}_CONFIG"
+    for name, spec in services.items():
+        if name not in AGENT_SERVICES:
+            assert "requires_config" not in spec, name
+
+
+def test_a_service_without_the_key_is_never_held_back(tmp_path):
+    assert run_all.missing_config_file({"type": "uv"}, root=tmp_path, environ={}) is None
+
+
+def test_an_agent_without_config_yaml_is_held_back_until_the_file_exists(tmp_path):
+    spec = _agent_spec()
+
+    assert run_all.missing_config_file(spec, root=tmp_path, environ={}) == "agents/jira/config.yaml"
+
+    (tmp_path / "agents" / "jira").mkdir(parents=True)
+    (tmp_path / "agents" / "jira" / "config.example.yaml").write_text("x: 1\n", encoding="utf-8")
+    assert run_all.missing_config_file(spec, root=tmp_path, environ={}) is not None, (
+        "the example file does not count as a configuration"
+    )
+
+    (tmp_path / "agents" / "jira" / "config.yaml").write_text("x: 1\n", encoding="utf-8")
+    assert run_all.missing_config_file(spec, root=tmp_path, environ={}) is None
+
+
+def test_a_config_named_by_the_environment_counts_as_configured(tmp_path):
+    spec = _agent_spec()
+
+    assert run_all.missing_config_file(spec, root=tmp_path, environ={"POLDER_JIRA_CONFIG": ""})
+    assert (
+        run_all.missing_config_file(
+            spec, root=tmp_path, environ={"POLDER_JIRA_CONFIG": "/etc/polder/jira.yaml"}
+        )
+        is None
+    )
+
+
+def test_run_skips_an_unconfigured_agent_with_one_notice(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(run_all, "REPO_ROOT", tmp_path)
+    monkeypatch.delenv("POLDER_JIRA_CONFIG", raising=False)
+    resolved: list[str] = []
+    monkeypatch.setattr(run_all, "resolve_command", lambda name, spec: resolved.append(name))
+
+    rc = run_all.run([("jira-agent", _agent_spec())])
+
+    assert rc == 0
+    assert resolved == [], "the agent must not be resolved, let alone started"
+    out = [line for line in capsys.readouterr().out.splitlines() if "jira-agent" in line]
+    assert len(out) == 1
+    assert "jira-agent skipped" in out[0]
+    assert "agents/jira/config.yaml" in out[0]
+    assert "agents/jira/config.example.yaml" in out[0]
+
+
+def test_run_still_starts_an_agent_that_has_a_config(monkeypatch, tmp_path):
+    (tmp_path / "agents" / "jira").mkdir(parents=True)
+    (tmp_path / "agents" / "jira" / "config.yaml").write_text("x: 1\n", encoding="utf-8")
+    monkeypatch.setattr(run_all, "REPO_ROOT", tmp_path)
+    monkeypatch.delenv("POLDER_JIRA_CONFIG", raising=False)
+    resolved: list[str] = []
+
+    def stop_here(name, spec):
+        resolved.append(name)
+        raise FileNotFoundError("not started in a unit test")
+
+    monkeypatch.setattr(run_all, "resolve_command", stop_here)
+
+    run_all.run([("jira-agent", _agent_spec())])
+
+    assert resolved == ["jira-agent"]

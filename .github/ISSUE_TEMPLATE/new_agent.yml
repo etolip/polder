@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         Agents ingest one kind of data source and answer `search`/`ask` requests over HTTP.
-        See [Adding an agent](https://github.com/polder-ai/polder/blob/develop/CONTRIBUTING.md#adding-an-agent).
+        See [Adding an agent](https://github.com/polder-ai/polder/blob/main/CONTRIBUTING.md#adding-an-agent).
   - type: input
     id: source
     attributes:

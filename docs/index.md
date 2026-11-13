@@ -29,5 +29,5 @@ models on their own data without handing that data to a cloud AI vendor.
 - [Architecture overview](architecture/overview.md): what runs today, the target design, and the
   security model
 - [Architecture decision records](adr/index.md): why things are the way they are
-- [Contributing guide](https://github.com/polder-ai/polder/blob/develop/CONTRIBUTING.md): how to
+- [Contributing guide](https://github.com/polder-ai/polder/blob/main/CONTRIBUTING.md): how to
   propose agents, system profiles, and fixes

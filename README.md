@@ -99,8 +99,8 @@ uv run mkdocs serve           # documentation site
 ## Contributing
 
 Contributions are welcome, especially new agents, system profiles for hardware we don't have, and
-documentation. Start with [CONTRIBUTING.md](CONTRIBUTING.md). We use Gitflow: open pull requests
-against `develop`. All commits need a DCO sign-off (`git commit -s`).
+documentation. Start with [CONTRIBUTING.md](CONTRIBUTING.md). We use trunk-based development:
+open pull requests against `main`. All commits need a DCO sign-off (`git commit -s`).
 
 Please read our [Code of Conduct](CODE_OF_CONDUCT.md). Report vulnerabilities privately as described
 in [SECURITY.md](SECURITY.md).

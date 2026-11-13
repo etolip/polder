@@ -93,7 +93,7 @@ The gateway, however, still has one hand-written client per agent and a fixed li
 | `GET /` (status page) | ✓ | ✓ | ✓ |
 
 Adding an agent today therefore touches the gateway, shared types, web app, and tooling. The
-[contributing guide](https://github.com/polder-ai/polder/blob/develop/CONTRIBUTING.md#adding-an-agent)
+[contributing guide](https://github.com/polder-ai/polder/blob/main/CONTRIBUTING.md#adding-an-agent)
 lists every place.
 
 **Target (draft).** An agent is only a directory under `agents/`:
@@ -112,7 +112,7 @@ lists every place.
 
 A system profile is a **sparse overlay** on the base configuration for one hardware class. The
 rules are implemented in `polder_sdk.profile` and documented in
-[`profiles/README.md`](https://github.com/polder-ai/polder/blob/develop/profiles/README.md):
+[`profiles/README.md`](https://github.com/polder-ai/polder/blob/main/profiles/README.md):
 
 - It may only override keys that already exist. An unknown key is an error, not a no-op.
 - `match` and `expect` describe the hardware; Polder warns when the running machine doesn't fit.

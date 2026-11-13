@@ -7,6 +7,37 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Shared Claude Code configuration in `.claude/`: a conservative permission file, the skills
+  `verify`, `add-agent`, `add-profile`, and `release`, and role subagents. `AGENTS.md` stays the
+  tool-neutral source for every assistant.
+
+### Changed
+
+- The branch model moves from Gitflow to trunk-based development: contributors branch from and open
+  pull requests against `main`, and a release is a tagged version-bump commit on `main` (see
+  ADR 0005).
+- CI, security, and Scorecard workflows target `main` and `release/**`. All actions are pinned to
+  commit SHAs, and Dependabot runs monthly with grouped minor and patch updates and a seven-day
+  cooldown.
+
+### Fixed
+
+- Setup downloads the bge-m3 tokenizer files for the `cpu-16gb` profile and records the pinned
+  revision in the Hugging Face cache, so indexing works offline on a clean machine. In
+  0.1.0-alpha.1 the quickstart stopped at the indexing step.
+- The reranker download shrinks from about 3.7 GiB to about 490 MB: only the files the service
+  loads are fetched.
+- `setup.py --with-ollama` checks for a running Ollama before it downloads anything, and its
+  closing lines and dry run print real commands.
+- `run-all` skips an agent that has no `config.yaml` of its own, with one notice naming the file to
+  create.
+- A failed embedding preflight in the filesystem agent prints one line of cause and one command,
+  and no longer suggests a download at runtime.
+- The DCO check no longer fails Dependabot pull requests, and it rejects an empty author email.
+  Scorecard and the scheduled CodeQL run are limited to the canonical, public repository.
+
 ## [0.1.0-alpha.1] - 2026-11-04
 
 First pre-release. All v0.1 components are in place and the quickstart was verified end to

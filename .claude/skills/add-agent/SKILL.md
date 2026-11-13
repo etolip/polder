@@ -1,0 +1,49 @@
+---
+name: add-agent
+description: >
+  Add a new data-source agent (a plugin under agents/<id>/ that ingests one kind of source and
+  answers search and ask requests over HTTP), including the platform wiring that is still manual.
+  Use when the user wants a new agent, connector, or data source.
+argument-hint: '[agent-id]'
+---
+
+# Add a data-source agent
+
+The procedure is in `CONTRIBUTING.md`, section "Adding an agent". Read it first; it is the source
+of truth, and this skill only adds how to carry it out. The agent id is `$ARGUMENTS`; if it is
+empty, ask for one (lowercase, one word, named after the source type, not after an organization).
+
+## 1. Plan
+
+- Confirm that a new agent proposal exists or that the user accepts the maintenance cost. New
+  agents are disabled by default.
+- List the questions the agent must answer that existing agents cannot, and the source format.
+- Use `agents/jira` as the reference. List every place the platform names an agent:
+
+  ```bash
+  git grep -il jira -- ':!agents/jira'
+  ```
+
+- Present the plan (files to create, files to wire, test strategy) and wait for approval.
+
+## 2. Build
+
+1. Create `agents/<id>/` with the structure of `agents/jira`: `agent.yaml`, `pyproject.toml`,
+   `src/polder_agent_<id>/`, a complete `config.example.yaml` with `${ENV_VAR}` for secrets,
+   `tests/`, and `README.md`.
+2. The server binds to loopback only. No telemetry, no runtime downloads, no calls to third
+   parties beyond the source the user configures.
+3. Wire the platform: every row of the "Platform wiring" table in `CONTRIBUTING.md`, including
+   both locales (`en` and `nl`) in the web app.
+4. Tests run offline on synthetic data written by the test itself. Never use a real export, and
+   never read files under `agents/*/data/`, `agents/*/exports/`, or `agents/*/sample-data/`.
+5. Add a `CHANGELOG.md` entry under **Unreleased**.
+
+Split the work: the agent package fits `ai-engineer`; the wiring rows follow existing siblings and
+fit `software-engineer`; the README fits `technical-writer`.
+
+## 3. Check
+
+Run `/verify` (Python, TypeScript, and hygiene all apply). Then tell the user how to try it end
+to end: start the stack with `tools/run-all.py`, index a small synthetic corpus, and ask a
+question in the web app. Report that end-to-end step as not run unless you ran it.

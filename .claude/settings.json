@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "permissions": {
+    "allow": [
+      "Bash(uv run ruff check *)",
+      "Bash(uv run ruff format --check *)",
+      "Bash(uv run mypy *)",
+      "Bash(uv run pytest *)",
+      "Bash(uv run mkdocs build *)",
+      "Bash(pnpm -r lint)",
+      "Bash(pnpm -r test)",
+      "Bash(pnpm -r build)",
+      "Bash(python3 tools/check_public_hygiene.py *)"
+    ],
+    "ask": [
+      "Bash(git push *)",
+      "Bash(git reset --hard *)",
+      "Bash(git clean *)",
+      "Bash(git checkout -- *)",
+      "Bash(python3 tools/setup.py *)",
+      "Bash(uv run python tools/setup-llama.py *)",
+      "Bash(uv run python tools/setup-ollama.py *)",
+      "Bash(uv run python tools/download-models.py *)",
+      "Bash(uv run python tools/cleanup-models.py *)",
+      "Bash(uv run python tools/prune-media.py *)"
+    ],
+    "deny": [
+      "Read(**/*.gguf)",
+      "Read(**/*.safetensors)",
+      "Read(**/*.faiss)",
+      "Read(**/*.index)",
+      "Read(**/*.db)",
+      "Read(**/*.db-wal)",
+      "Read(**/*.db-shm)",
+      "Read(**/*.sqlite)",
+      "Read(**/*.pkl)",
+      "Read(/models/**)",
+      "Read(/data/**)",
+      "Read(/exports/**)",
+      "Read(/agents/*/data/**)",
+      "Read(/agents/*/exports/**)",
+      "Read(/agents/*/sample-data/**)",
+      "Read(**/.env)",
+      "Read(**/.env.*)",
+      "Read(**/*.pem)",
+      "Read(**/*.key)",
+      "Read(**/certs/**)"
+    ]
+  }
+}

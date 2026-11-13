@@ -50,7 +50,11 @@ logs/
 *.crt
 certs/
 *.local.yaml
+
+# Per-user AI assistant files (the shared .claude/ configuration is committed)
 .claude/settings.local.json
+.claude/worktrees/
+CLAUDE.local.md
 
 # OS and editors
 .DS_Store

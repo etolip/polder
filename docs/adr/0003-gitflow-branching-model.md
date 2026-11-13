@@ -1,6 +1,6 @@
 # 0003. Gitflow branching model
 
-- **Status:** Accepted
+- **Status:** Superseded by [0005](0005-trunk-based-development.md)
 - **Date:** 2026-11-04
 
 ## Context

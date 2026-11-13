@@ -20,40 +20,48 @@ By participating you agree to follow our [Code of Conduct](CODE_OF_CONDUCT.md).
 For anything bigger than a bug fix, please open an issue first so we can agree on the approach
 before you invest time in it.
 
-## Branching model: Gitflow
+## Branching model: trunk-based
 
-We use [Gitflow](https://nvie.com/posts/a-successful-git-branching-model/).
+`main` is the default branch and the only long-lived branch. Every change reaches it through a
+short-lived branch and a pull request. We record the reasoning in
+[ADR 0005](docs/adr/0005-trunk-based-development.md).
 
 | Branch | Purpose | Branches from | Merges into |
 |---|---|---|---|
-| `main` | Released code only. Every commit is a tagged release (`vX.Y.Z`). | — | — |
-| `develop` | Integration branch and the **default branch**. | — | — |
-| `feature/<short-name>` | New functionality | `develop` | `develop` |
-| `fix/<short-name>` | Non-urgent bug fixes | `develop` | `develop` |
-| `release/<X.Y>` | Release stabilization: version bump, changelog, fixes only | `develop` | `main` **and** `develop` |
-| `hotfix/<X.Y.Z>` | Urgent fix for a released version | `main` | `main` **and** `develop` |
+| `main` | Default branch. Releases are tagged commits on it (`vX.Y.Z`). | — | — |
+| `feature/<short-name>` | New functionality | `main` | `main` |
+| `fix/<short-name>` | Bug fixes | `main` | `main` |
+| `docs/<short-name>` | Documentation only | `main` | `main` |
+| `ci/<short-name>` | Workflow and tooling changes | `main` | `main` |
+| `release/<X.Y>` | Patches for an older release line. Maintainers only; created from a tag when needed. | tag `vX.Y.0` | — |
 
-**As an outside contributor** you only need the first rows: fork the repository, create a
-`feature/*` or `fix/*` branch from `develop`, and open your pull request against `develop`.
-Maintainers handle release and hotfix branches.
+`main` is not always a released version. To run a release, check out its tag
+(`git checkout vX.Y.Z`).
+
+**As a contributor** you only need the first rows: fork the repository, create a branch from
+`main`, and open your pull request against `main`.
 
 ```bash
 git clone https://github.com/<you>/polder.git
 cd polder
 git remote add upstream https://github.com/polder-ai/polder.git
 git fetch upstream
-git switch -c feature/my-change upstream/develop
+git switch -c feature/my-change upstream/main
 ```
 
-Keep your branch up to date by rebasing on `upstream/develop`. Please don't merge `develop` into
-your feature branch.
+Keep your branch up to date by rebasing on `upstream/main`. Please don't merge `main` into your
+branch:
+
+```bash
+git fetch upstream
+git rebase upstream/main
+git push --force-with-lease
+```
 
 ### Merge strategy
 
-- `feature/*` and `fix/*` → `develop`: **squash merge**. The PR title becomes the commit message,
-  so it must follow Conventional Commits.
-- `release/*` and `hotfix/*` → `main`: **merge commit**, then tagged `vX.Y.Z`. The same branch is
-  merged back into `develop`.
+All pull requests into `main` are **squash-merged**. The PR title becomes the commit message, so it
+must follow Conventional Commits.
 
 ## Commit messages: Conventional Commits
 
@@ -79,10 +87,13 @@ git commit -s -m "feat(agents): add a mailbox agent"
 ```
 
 This adds a `Signed-off-by: Your Name <you@example.com>` trailer. A pull request check enforces it.
-To fix a missing sign-off, run `git rebase --signoff upstream/develop` and force-push.
+To fix a missing sign-off, run `git rebase --signoff upstream/main` and then
+`git push --force-with-lease`.
 
 If an AI assistant helped write your change, you are still the author who signs off. Review the
-change as carefully as you would your own code.
+change as carefully as you would your own code. Assistants follow [AGENTS.md](AGENTS.md); Claude
+Code also picks up the shared settings, skills, and subagents in `.claude/` (see
+[CLAUDE.md](CLAUDE.md)).
 
 ## Development setup
 
@@ -125,7 +136,7 @@ Optional: `uvx pre-commit install` runs ruff and the hygiene check on every comm
 
 ## Pull request checklist
 
-- [ ] The PR targets `develop` (or a `release/*` branch for release fixes).
+- [ ] The PR targets `main` (maintainers: or a `release/*` branch for a patch to an older release).
 - [ ] The title follows Conventional Commits.
 - [ ] Every commit is signed off (DCO).
 - [ ] Tests cover the change and pass locally.
@@ -224,11 +235,58 @@ A good profile PR includes:
 
 ## Releases (maintainers)
 
-1. `git switch -c release/X.Y develop`
-2. Bump versions, move **Unreleased** to `## [X.Y.0] - YYYY-MM-DD` in the changelog, open a PR
-   into `main`.
-3. After merge: tag `vX.Y.0` on `main` and push the tag. (A release workflow that builds and
-   publishes artifacts from the tag is planned; until it exists, the tag is the release.)
-4. Merge `release/X.Y` back into `develop`.
+A release is a version-bump commit on `main` with an annotated tag on that commit. There is no
+release branch for a normal release. The `/release` skill in `.claude/skills/release/SKILL.md`
+walks through these steps for Claude Code.
 
-Hotfixes follow the same steps from `hotfix/X.Y.Z`, branched from `main`.
+### Version notations
+
+Every workspace package carries the version, in two notations. Python packages (`pyproject.toml`)
+and `agent.yaml` use [PEP 440](https://peps.python.org/pep-0440/), for example `0.2.0a1`.
+`package.json` files use [SemVer](https://semver.org/), for example `0.2.0-alpha.1`. Git tags and
+changelog headings use SemVer (`v0.2.0-alpha.1`). For a final release such as `0.2.0` both
+notations are the same. Leave the workspace root `pyproject.toml` (`0.0.0`, not published) alone.
+
+### Cut a release
+
+1. Update `main` and check that CI passes on it:
+   `git switch main && git pull --ff-only`.
+2. Create a branch: `git switch -c chore/release-X.Y.Z`.
+3. Bump the version in every package. This lists each place:
+
+   ```bash
+   git grep -n -E '^version|"version"' -- '*/pyproject.toml' '*/*/pyproject.toml' '*/package.json' '*/*/package.json' 'agents/*/agent.yaml'
+   ```
+
+   Then run `uv lock` and check that the diff only changes Polder package versions.
+4. In [CHANGELOG.md](CHANGELOG.md), move **Unreleased** to `## [X.Y.Z] - YYYY-MM-DD`, leave an
+   empty **Unreleased** heading above it, and update the compare links at the bottom.
+5. Run the [checks](#running-the-checks-locally), commit with `git commit -s -m "chore(release): X.Y.Z"`,
+   and open a pull request with the same title.
+6. After the squash merge, tag the merge commit and push the tag:
+
+   ```bash
+   git switch main && git pull --ff-only
+   git log -1 --format=%s        # must read: chore(release): X.Y.Z
+   git tag -a vX.Y.Z -m "Polder X.Y.Z"
+   git push origin vX.Y.Z
+   ```
+
+A release workflow that builds and publishes artifacts from the tag is planned. Until it exists,
+the tag is the release.
+
+### Patch an older release line
+
+Create a `release/X.Y` branch only when a release line older than `main` needs a patch. The fix
+lands on `main` first. Then backport it through a pull request into the release branch:
+
+```bash
+git switch -c release/X.Y vX.Y.0
+git push origin release/X.Y
+git switch -c fix/backport-short-name release/X.Y
+git cherry-pick -x <commit-on-main>
+```
+
+Open a pull request from the backport branch into `release/X.Y`. Then bump the version and update
+the changelog in a second pull request into `release/X.Y`, as in steps 3 to 5 above, and tag
+`vX.Y.Z` on the merge commit.

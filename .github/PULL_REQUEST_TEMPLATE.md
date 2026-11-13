@@ -8,7 +8,7 @@
 
 ## Checklist
 
-- [ ] Targets `develop` (or a `release/*` branch for release fixes)
+- [ ] Targets `main` (maintainers: or a `release/*` branch for a patch to an older release)
 - [ ] Title follows Conventional Commits (it becomes the squash commit message)
 - [ ] All commits are signed off (`git commit -s`)
 - [ ] Tests added or updated, and they run offline
