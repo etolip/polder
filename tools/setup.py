@@ -512,6 +512,12 @@ def closing_lines(
     run_all = "uv run python tools/run-all.py" if os.name == "nt" else "python3 tools/run-all.py"
     if profile_id:
         run_all += f" --profile {profile_id}"
+    profile = profile_id or "<your-profile>"
+    if os.name == "nt":
+        index = f'$env:POLDER_PROFILE = "{profile}"; uv run polder-filesystem-pipeline'
+    else:
+        index = f"POLDER_PROFILE={profile} uv run polder-filesystem-pipeline"
+    index_line = f"  then, in a second terminal: {index}   (indexes the documents)"
     lines = ["dry run: nothing was changed. After a real run, next:" if dry_run else "done. Next:"]
     if not dry_run and not (root / FILESYSTEM_CONFIG).is_file():
         lines.append(
@@ -519,8 +525,10 @@ def closing_lines(
             "   (then point sources.roots at your documents)"
         )
         lines.append(f"  2. {run_all}   (starts every service; keep it running)")
+        lines.append(index_line)
     else:
         lines.append(f"  {run_all}   (starts every service; keep it running)")
+        lines.append(index_line)
         if config_created:
             lines.append(
                 "  The filesystem agent indexes the sample corpus in examples/corpus; set "

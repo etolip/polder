@@ -333,3 +333,16 @@ def test_the_closing_lines_on_windows_run_run_all_through_uv(tmp_path, monkeypat
     monkeypatch.setattr(setup.os, "name", "nt")
     text = "\n".join(setup.closing_lines("cpu-16gb", root=tmp_path))
     assert "uv run python tools/run-all.py --profile cpu-16gb" in text
+
+
+def test_the_closing_lines_name_the_indexing_step(tmp_path):
+    # A newcomer who runs only what setup prints must also index, or the first question finds
+    # nothing.
+    text = "\n".join(setup.closing_lines("cpu-16gb", root=tmp_path))
+    assert "POLDER_PROFILE=cpu-16gb uv run polder-filesystem-pipeline" in text
+
+
+def test_the_closing_lines_on_windows_set_the_profile_the_powershell_way(tmp_path, monkeypatch):
+    monkeypatch.setattr(setup.os, "name", "nt")
+    text = "\n".join(setup.closing_lines("cpu-16gb", root=tmp_path))
+    assert '$env:POLDER_PROFILE = "cpu-16gb"; uv run polder-filesystem-pipeline' in text

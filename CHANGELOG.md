@@ -44,7 +44,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `cache_ref: main`, so the `apple-silicon-36gb` and `strix-halo-128gb` profiles also load the
   model offline after setup.
 - `setup.py --with-ollama` checks for a running Ollama before it downloads anything, and its
-  closing lines and dry run print real commands.
+  closing lines and dry run print real commands, including the indexing step.
 - `run-all` skips an agent that has no `config.yaml` of its own, with one notice naming the file to
   create.
 - A failed embedding preflight in the filesystem agent prints one line of cause and one command,

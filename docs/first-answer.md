@@ -46,25 +46,27 @@ You also need an internet connection for step 2. Polder never downloads anything
 
 ### What it costs
 
-<!-- numbers: update after the verification run -->
+Measured on 2026-11-13 on a fresh clone with empty model caches (macOS, Apple Silicon, profile
+`cpu-16gb`). Python and Node packages came from warm caches in that run; their sizes are what the
+packages take on disk.
 
-| Kind | What | Download | Disk in the repository | Disk outside the repository | Memory |
-|---|---|---|---|---|---|
-| GGUF models | `bge-m3-f16` (1.16 GB) and `Qwen3.5-4B-Q4_K_M` (2.74 GB) | 3.90 GB | 3.63 GiB (`models/`) | none | not measured per kind |
-| Hugging Face snapshots | reranker (about 0.49 GB) and bge-m3 tokenizer files (about 22 MB) | about 0.5 GB | none | about 0.5 GB (Hugging Face cache) | not measured per kind |
-| Ollama model | `qwen3:4b` | to be measured | none | to be measured (Ollama store) | not measured per kind |
-| llama.cpp | one archive for your OS, 12 to 24 MB | 12 to 24 MB | unpacked size to be measured (`runtime/`) | none | not measured per kind |
-| Python and Node packages | `.venv/`, `node_modules/` | to be measured | to be measured | uv and pnpm caches: to be measured | not measured per kind |
-| **Total, previous release (measured)** | `0.1.0-alpha.1` on the `cpu-16gb` profile | about 11 GB | 5.5 GiB | 8 GiB | 12.6 GB with the stack running |
-| **Total, this release (expected)** | previous release minus the smaller reranker download (3.2 GiB) | about 7.6 GB | about 5.5 GiB | about 4.8 GiB | 12.6 GB, expected unchanged |
+| Kind | What | Download | Disk in the repository | Disk outside the repository |
+|---|---|---|---|---|
+| GGUF models | `bge-m3-f16` and `Qwen3.5-4B-Q4_K_M` | 3.9 GB | 3.6 GB (`models/`) | none |
+| Hugging Face files | reranker (6 files) and the bge-m3 tokenizer (5 files) | 0.5 GB | none | 0.5 GB (Hugging Face cache) |
+| Ollama model | `qwen3:4b`, the document classifier | 2.5 GB | none | 2.3 GB (Ollama model store) |
+| llama.cpp | one archive for your platform | 16 MB | 39 MB (`runtime/`) | none |
+| Python and Node packages | `.venv/` and `node_modules/` | not measured (the caches were warm) | 1.7 GB | uv and pnpm caches, about 1.9 GB |
+| **Total** | | **6.9 GB** of models, plus the packages | **about 5.5 GB** | **about 4.7 GB** |
 
-Sizes of the GGUF files, the reranker, the tokenizer files, and the llama.cpp archives come from
-`size` and the comments in `tools/models.yaml` and from `tools/llama.yaml`. The totals for the
-previous release come from one measured run on a fresh clone (the disk figure inside the
-repository is the measured total minus the figure outside it); the "this release" row is derived
-from them. GB is 10^9 bytes and GiB is 2^30 bytes. The 16 GB profile leaves about 3 GB of memory
-for everything else, so close other heavy programs while Polder runs. For where each part lands,
-see [What lives where](what-lives-where.md).
+Memory: with every service running the stack uses about 8 GB, and up to about 13.6 GB while the
+classifier model is loaded during indexing (sum of resident memory, which counts shared model
+pages more than once). On a machine with exactly 16 GB that is tight; it has not been measured on
+one yet. Time: about 14 minutes from clone to first answer on a fast connection, of which about
+10 minutes is downloading.
+
+GB is 10^9 bytes. Close other heavy programs while Polder runs. For where each part lands, see
+[What lives where](what-lives-where.md).
 
 ## 1. Get the code
 
