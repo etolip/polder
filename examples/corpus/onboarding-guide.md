@@ -1,7 +1,7 @@
 # Onboarding guide: your first weeks at Kestrelbrook Software
 
-Welcome to Kestrelbrook Software, a small company that builds Tidewell, a shift-scheduling
-app for clinics. This guide covers what happens in your first weeks.
+Welcome to Kestrelbrook Software, a small company that builds Rotawick, a shift-scheduling
+app for shops and cafés. This guide covers what happens in your first weeks.
 
 ## Day one
 

@@ -1,7 +1,7 @@
 # Sample corpus
 
 `examples/corpus/` holds eight short documents of an invented company, Kestrelbrook Software,
-which makes a shift-scheduling app called Tidewell. The filesystem agent indexes this folder by
+which makes a shift-scheduling app called Rotawick. The filesystem agent indexes this folder by
 default (`agents/filesystem/config.example.yaml`), so a fresh checkout can answer a first
 question with citations without any documents of your own.
 
@@ -36,7 +36,7 @@ To run these questions end to end, follow the
 | 1 | How quickly must the on-call engineer acknowledge a SEV1 page? | Within 10 minutes; after that the pager escalates to the secondary | `oncall-runbook.md` |
 | 2 | Hoeveel mag ik per dag declareren aan maaltijden op zakenreis? (Dutch question, English document) | EUR 25 per day | `expense-policy.md` |
 | 3 | Hoeveel vakantiedagen heb ik en wanneer vervallen meegenomen dagen? | 25 days per year for full-time; at most 5 carry over and expire on 1 April | `verlofregeling.txt` |
-| 4 | How long is the Tidewell free trial and how many staff fit in one workspace? | 21 days; up to 250 staff members | `product-faq.txt` |
+| 4 | How long is the Rotawick free trial and how many staff fit in one workspace? | 21 days; up to 250 staff members | `product-faq.txt` |
 | 5 | What is the salary range for a senior engineer? | Not answerable: no document in the corpus mentions salaries. A good answer says it found nothing and does not guess | none |
 
 A cited answer to questions 1 to 4 should name the document in the right-hand column. For

@@ -3,7 +3,9 @@
 Each heading below is a message you can see, quoted from the code or the web app. Find your
 message, read the cause, and run the one command that fixes it. Setup messages start with
 `[setup] ERROR:` and run-all messages with `[run-all]`. Run the commands from the repository root.
-On Windows, use `py -3` in place of `python3`.
+On Windows, use `py -3` in place of `python3` for setup and the other tools, but start run-all
+with `uv run python tools/run-all.py`: on Windows run-all does not switch to the project's own
+Python by itself.
 
 For the steps these messages come from, see the [first-answer tutorial](first-answer.md).
 

@@ -39,7 +39,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   revision in the Hugging Face cache, so indexing works offline on a clean machine. In
   0.1.0-alpha.1 the quickstart stopped at the indexing step.
 - The reranker download shrinks from about 3.7 GiB to about 490 MB: only the files the service
-  loads are fetched.
+  loads are fetched. Hugging Face entries in `tools/models.yaml` accept `allow_patterns` for this,
+  and `cache_ref` to record the pinned revision under a branch name. Both bge-m3 entries use
+  `cache_ref: main`, so the `apple-silicon-36gb` and `strix-halo-128gb` profiles also load the
+  model offline after setup.
 - `setup.py --with-ollama` checks for a running Ollama before it downloads anything, and its
   closing lines and dry run print real commands.
 - `run-all` skips an agent that has no `config.yaml` of its own, with one notice naming the file to
@@ -115,5 +118,5 @@ and evaluation sets per agent (see the roadmap).
 - The API checks the id_token nonce, requires a session secret of at least 32 characters, and
   allows anonymous mode only on loopback.
 
-[Unreleased]: https://github.com/polder-ai/polder/compare/v0.1.0-alpha.1...develop
+[Unreleased]: https://github.com/polder-ai/polder/compare/v0.1.0-alpha.1...main
 [0.1.0-alpha.1]: https://github.com/polder-ai/polder/releases/tag/v0.1.0-alpha.1

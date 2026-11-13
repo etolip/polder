@@ -1,6 +1,6 @@
-# On-call runbook: Tidewell platform
+# On-call runbook: Rotawick platform
 
-This runbook is for the engineer who is on call for the Tidewell platform.
+This runbook is for the engineer who is on call for the Rotawick platform.
 
 ## Rotation
 
@@ -13,7 +13,7 @@ This runbook is for the engineer who is on call for the Tidewell platform.
 
 | Severity | Meaning | Acknowledge within |
 |---|---|---|
-| SEV1 | Tidewell is down for all customers | 10 minutes |
+| SEV1 | Rotawick is down for all customers | 10 minutes |
 | SEV2 | A major feature is broken for some customers | 30 minutes |
 | SEV3 | Minor problem, workaround exists | next working day |
 
@@ -28,7 +28,7 @@ During a SEV1 the status page is updated every 30 minutes, even when there is no
 3. Reach the servers through the bastion host at 198.51.100.20; direct access from outside
    is blocked.
 4. If the API is unresponsive, restart it on api1.example.test with
-   `systemctl restart tidewell-api` and watch the error rate for 5 minutes.
+   `systemctl restart rotawick-api` and watch the error rate for 5 minutes.
 5. If the last release caused the problem, follow rollback procedure R-3: redeploy the
    previous tagged release and announce the rollback in the incident channel.
 

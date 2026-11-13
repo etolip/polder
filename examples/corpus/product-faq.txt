@@ -1,7 +1,7 @@
-Tidewell product FAQ
+Rotawick product FAQ
 ====================
 
-Tidewell is the shift-scheduling app from Kestrelbrook Software, made for small clinics
+Rotawick is the shift-scheduling app from Kestrelbrook Software, made for small shops and cafés
 and care teams. This FAQ is for the support team and for customers.
 
 Q: How long is the free trial?

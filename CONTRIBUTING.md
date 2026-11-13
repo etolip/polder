@@ -281,7 +281,7 @@ notations are the same. Leave the workspace root `pyproject.toml` (`0.0.0`, not 
 
    ```bash
    git switch main && git pull --ff-only
-   git log -1 --format=%s        # must read: chore(release): X.Y.Z
+   git log -1 --format=%s        # must start with: chore(release): X.Y.Z (a squash merge adds " (#N)")
    git tag -a vX.Y.Z -m "Polder X.Y.Z"
    git push origin vX.Y.Z
    ```

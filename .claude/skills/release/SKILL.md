@@ -56,7 +56,7 @@ Give the maintainer the remaining steps, in order, without running them:
 
 1. Open a pull request titled `chore(release): X.Y.Z` into `main` (or into `release/X.Y` for a
    patch). It is squash-merged.
-2. After the merge, update the target branch and check that `git log -1 --format=%s` reads
-   `chore(release): X.Y.Z`. Then tag that commit and push the tag:
+2. After the merge, update the target branch and check that `git log -1 --format=%s` starts
+   with `chore(release): X.Y.Z` (a squash merge appends ` (#N)`). Then tag that commit and push the tag:
    `git tag -a vX.Y.Z -m "Polder X.Y.Z" && git push origin vX.Y.Z`. The tag uses the SemVer form
    (`v0.2.0-alpha.1`).

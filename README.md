@@ -71,7 +71,9 @@ step and what to do when one fails. Install these first: Git, Python 3.12 (to ru
 script), [uv](https://docs.astral.sh/uv/) 0.9 or newer, Node.js 24 LTS with Corepack, a C/C++
 toolchain for one native Node module, and [Ollama](https://ollama.com), installed and running. The
 tutorial lists the checks, the Windows commands, and what the download and the disk space cost.
-On Windows, use `py -3` in place of `python3`; the tutorial shows the other differences.
+On Windows (PowerShell) the commands differ in three places: `py -3 tools/setup.py …` for setup,
+`uv run python tools/run-all.py --profile cpu-16gb` to start, and
+`$env:POLDER_PROFILE = "cpu-16gb"` instead of `export`. The tutorial shows every difference.
 
 ```bash
 git clone https://github.com/polder-ai/polder.git

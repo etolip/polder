@@ -51,7 +51,7 @@ You also need an internet connection for step 2. Polder never downloads anything
 | Kind | What | Download | Disk in the repository | Disk outside the repository | Memory |
 |---|---|---|---|---|---|
 | GGUF models | `bge-m3-f16` (1.16 GB) and `Qwen3.5-4B-Q4_K_M` (2.74 GB) | 3.90 GB | 3.63 GiB (`models/`) | none | not measured per kind |
-| Hugging Face snapshots | reranker (about 0.45 GB) and bge-m3 tokenizer files (about 22 MB) | about 0.5 GB | none | about 0.5 GB (Hugging Face cache) | not measured per kind |
+| Hugging Face snapshots | reranker (about 0.49 GB) and bge-m3 tokenizer files (about 22 MB) | about 0.5 GB | none | about 0.5 GB (Hugging Face cache) | not measured per kind |
 | Ollama model | `qwen3:4b` | to be measured | none | to be measured (Ollama store) | not measured per kind |
 | llama.cpp | one archive for your OS, 12 to 24 MB | 12 to 24 MB | unpacked size to be measured (`runtime/`) | none | not measured per kind |
 | Python and Node packages | `.venv/`, `node_modules/` | to be measured | to be measured | uv and pnpm caches: to be measured | not measured per kind |

@@ -7,7 +7,7 @@ Sanne Okafor (support), Daan Veenstra (finance)
 
 ## Besluiten
 
-1. Release 4.2 van Tidewell staat gepland voor 14 oktober. De feature freeze is op
+1. Release 4.2 van Rotawick staat gepland voor 14 oktober. De feature freeze is op
    26 september.
 2. Het budget voor externe penetratietests is vastgesteld op EUR 18.000 voor het hele jaar.
 3. PDF-export wordt uitgesteld naar het vierde kwartaal, omdat de iCal-koppeling voorgaat.
