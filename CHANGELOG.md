@@ -12,6 +12,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Shared Claude Code configuration in `.claude/`: a conservative permission file, the skills
   `verify`, `add-agent`, `add-profile`, and `release`, and role subagents. `AGENTS.md` stays the
   tool-neutral source for every assistant.
+- A sample corpus in `examples/corpus/`: eight invented English and Dutch documents, with demo
+  questions and expected answers in `examples/README.md`. The filesystem agent's example
+  configuration indexes it by default; `POLDER_FILESYSTEM_ROOT` points it at a folder of your own.
+- The filesystem agent indexes `.txt` and `.md` files and logs one line per scan for files it
+  skipped because of an unsupported extension.
+- `tools/setup.py` creates `agents/filesystem/config.yaml` from the example when it is missing.
 
 ### Changed
 
