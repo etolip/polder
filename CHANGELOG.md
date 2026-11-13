@@ -7,6 +7,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.0-alpha.2] - 2026-11-13
+
+Makes the quickstart work on a clean machine. In 0.1.0-alpha.1 it stopped at the indexing step;
+this release reaches a cited answer from a fresh clone with empty model caches, without editing a
+configuration file and without documents of your own (verified on macOS with Apple Silicon and the
+`cpu-16gb` profile). It also moves the project to trunk-based development: `main` is the default
+branch. Still open for v0.1.0: the agent contract and registry, generic OpenID Connect,
+document-level access control, guardrails, tracing, evaluation sets per agent, and a first CI run.
+
 ### Added
 
 - Shared Claude Code configuration in `.claude/`: a conservative permission file, the skills
@@ -118,5 +127,6 @@ and evaluation sets per agent (see the roadmap).
 - The API checks the id_token nonce, requires a session secret of at least 32 characters, and
   allows anonymous mode only on loopback.
 
-[Unreleased]: https://github.com/polder-ai/polder/compare/v0.1.0-alpha.1...main
+[Unreleased]: https://github.com/polder-ai/polder/compare/v0.1.0-alpha.2...main
+[0.1.0-alpha.2]: https://github.com/polder-ai/polder/compare/v0.1.0-alpha.1...v0.1.0-alpha.2
 [0.1.0-alpha.1]: https://github.com/polder-ai/polder/releases/tag/v0.1.0-alpha.1
