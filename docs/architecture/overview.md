@@ -1,7 +1,7 @@
 # Architecture overview
 
 !!! note "How to read this page"
-    Polder is pre-alpha. Every section says what **runs today** and, where it differs, the
+    Polder is in alpha. Every section says what **runs today** and, where it differs, the
     **target** for v0.1.0. Target designs are open for discussion; significant ones get an
     [ADR](../adr/index.md) before they are built.
 

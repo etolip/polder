@@ -1,27 +1,31 @@
 # Process supervisor (run-all)
 
 `tools/run-all.py` starts every service of a native Polder installation in parallel, prefixes
-each line of their output with `[<service>]`, restarts a service that crashes, writes a daily
+each line of their output with `[<service>]`, restarts a service that crashes, can write a daily
 log file, and stops everything cleanly on Ctrl+C. It runs on Linux, macOS, and Windows and
 needs only the uv workspace (PyYAML and `polder-sdk`).
 
-## Quickstart
+## Start the platform
+
+Run `tools/setup.py` once first. For a first run, follow the
+[first-answer tutorial](../first-answer.md), which covers setup, start, and a first question.
+After setup:
 
 ```bash
-uv sync --all-packages                      # Python workspace (.venv)
-pnpm install                                # TypeScript workspace
-uv run python tools/setup-llama.py                 # pinned llama.cpp under runtime/llama.cpp/
-uv run python tools/download-models.py download    # GGUF models under models/, checksum-verified
-cp polder.example.yaml polder.yaml          # then each agent: config.example.yaml -> config.yaml
-
-.venv/bin/python tools/run-all.py --list    # show the inventory, start nothing
-.venv/bin/python tools/run-all.py           # start everything that is enabled
+.venv/bin/python tools/run-all.py --list                     # show the inventory, start nothing
+.venv/bin/python tools/run-all.py --profile cpu-16gb         # start everything that is enabled
 ```
 
 On Windows use `.venv\Scripts\python.exe`. `uv run python tools/run-all.py` works too. Started
 with a Python that lacks PyYAML, run-all re-runs itself with `.venv` (Linux and macOS) or prints
 the command to use (Windows). Missing prerequisites (uv, pnpm, the venv, `node_modules`, the
 llama.cpp binary, models) are listed once at startup; `--bootstrap` runs `tools/setup.py` first.
+
+An agent starts only when it has a configuration of its own: `agents/<id>/config.yaml`, or the
+environment variable named by `config_env` in `tools/run-all.yaml`. Setup creates
+`agents/filesystem/config.yaml` from the example. The `confluence` and `jira` agents need
+credentials, so run-all skips them with one notice each until you copy their
+`config.example.yaml` to `config.yaml` and edit it.
 
 ## What it starts
 
@@ -237,9 +241,16 @@ did not answer within the budget.
 
 ## Troubleshooting
 
-- **"port N is already in use"** at startup usually means a previous run did not stop cleanly.
-  Find the process with `lsof -i :N` (Linux, macOS) or
-  `Get-NetTCPConnection -LocalPort N | Select-Object OwningProcess` (Windows) and stop it.
+For the messages a first run produces, see [Troubleshooting](../troubleshooting.md).
+
+### Leftover processes
+
+**"port N is already in use"** at startup usually means a previous run did not stop cleanly.
+Find the process with `lsof -i :N` (Linux, macOS) or
+`Get-NetTCPConnection -LocalPort N | Select-Object OwningProcess` (Windows) and stop it.
+
+### Other messages
+
 - **"stays down after N restarts"**: the service crashed `restart_max` times within the window.
   Its own output just above the message in the log says why.
 - **"profile '…' points llama.dir at …"**: the profile names a llama.cpp directory that does

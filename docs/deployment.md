@@ -5,7 +5,8 @@ bootstrap, the llama.cpp runtime, models and their licenses, system profiles, an
 tiers with their hardening checklist for Linux, Windows, and macOS.
 
 To start and supervise the whole platform on one machine after setup, see
-[Running the platform](operations/run-all.md).
+[Running the platform](operations/run-all.md). For a first run on a laptop, follow the
+[first-answer tutorial](first-answer.md) instead; this page is the reference behind it.
 
 Polder is local-first. Every service binds to loopback, the services never download anything at
 runtime, and the only network access happens when you run the setup tools, which fetch pinned,

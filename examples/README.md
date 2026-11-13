@@ -13,6 +13,9 @@ corpus, not inside it, so it is not indexed.
 
 To index your own folder instead, set `POLDER_FILESYSTEM_ROOT` to its absolute path.
 
+To run these questions end to end, follow the
+[first-answer tutorial](../docs/first-answer.md).
+
 ## Documents
 
 | File | Language | What it holds |

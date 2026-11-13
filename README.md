@@ -8,11 +8,16 @@ on hardware you already own, keeps every service on infrastructure you control, 
 offline when it has to.
 
 > [!IMPORTANT]
-> **Status: pre-alpha.** All v0.1 components are in the repository and their test suites pass. The
-> quickstart below has been verified end to end on macOS (Apple Silicon) with the `cpu-16gb`
-> profile and the file-share agent; Linux and Windows have not been verified yet. Some contracts
-> (agent registry, generic OpenID Connect) are still being finalized, so expect breaking changes
-> until v0.1.0. See the [roadmap](docs/roadmap.md).
+> **Status: alpha.** All v0.1 components are in the repository and their test suites pass. For
+> you, alpha means:
+>
+> - The quickstart below has been verified end to end only on macOS (Apple Silicon) with the
+>   `cpu-16gb` profile and the file-share agent. Linux and Windows have not been verified.
+> - Some contracts (agent registry, generic OpenID Connect) are still being finalized. Expect
+>   breaking changes until v0.1.0.
+> - `main` is work in progress. Run a release tag, as the quickstart shows.
+>
+> See the [roadmap](docs/roadmap.md).
 
 ## Why "Polder"?
 
@@ -22,18 +27,18 @@ stack: it brings it back from the cloud and keeps your data behind your own wall
 
 ## Principles
 
-- **Local-first.** Inference, embeddings, and retrieval run on your machines. Services bind to
-  loopback by default.
-- **Offline-capable.** No telemetry, no runtime model downloads, no calls home. Air-gapped
-  deployments are a first-class target.
-- **Pluggable.** Data sources are *agents* and hardware setups are *system profiles*. Both are
-  plugins with a documented contract, so you can add your own without touching the core.
-- **Hardware-aware.** The same stack runs on a CPU-only laptop, Apple Silicon, AMD, or an
-  NVIDIA workstation. A system profile picks the right runtimes, models, and batch sizes.
-- **Vendor-neutral.** Every model backend speaks the OpenAI-compatible API (llama.cpp, Ollama,
-  LM Studio, MLX, vLLM).
+Each principle says what the software does today and what it aims for. The roadmap tracks the
+gap.
 
-## Architecture (v0.1)
+| Principle | Today | Goal |
+|---|---|---|
+| **Local-first** | Inference, embeddings, and retrieval run on your machine. Agents and internal services refuse to bind anywhere but loopback. | Unchanged. |
+| **Offline-capable** | No telemetry. Services never download models at runtime. Setup downloads pinned, checksum-verified files once, so it needs a network. | Documented air-gapped deployments. |
+| **Pluggable** | Data sources are *agents* and hardware setups are *system profiles*. Three agents ship in the repository. Adding an agent means editing platform files as well ([CONTRIBUTING](CONTRIBUTING.md#adding-an-agent)). | Agents and profiles as plugins with a documented contract, added without touching the core. |
+| **Hardware-aware** | Three profiles: `cpu-16gb` (any x86-64 or ARM64 machine, no GPU needed), `apple-silicon-36gb`, and `strix-halo-128gb` (AMD, Vulkan). Only `cpu-16gb` on macOS has been verified end to end. | A profile for NVIDIA GPUs. |
+| **Vendor-neutral** | The inference and embedding clients speak the OpenAI-compatible API. Setup installs llama.cpp for that, and the file-share agent uses Ollama to classify documents. | More runtimes (vLLM, MLX, LM Studio) as plugins. They are not supported today. |
+
+## Architecture (today)
 
 ```
             ┌──────────────────────────── your network ────────────────────────────┐
@@ -61,40 +66,47 @@ the [architecture decision records](docs/adr/).
 
 ## Quickstart
 
-Prerequisites: [uv](https://docs.astral.sh/uv/) (Python 3.12+), Node.js 24 LTS (22.22+ works),
-pnpm via Corepack, a C/C++ toolchain for one native Node module (see
-[CONTRIBUTING](CONTRIBUTING.md#development-setup)), and [Ollama](https://ollama.com) (the file-share agent classifies documents
-with a small local model). Pick the [system profile](profiles/README.md) closest to your hardware;
-`cpu-16gb` runs everything on one machine.
+This is the short version of the [first-answer tutorial](docs/first-answer.md), which explains each
+step and what to do when one fails. Install these first: Git, Python 3.12 (to run the setup
+script), [uv](https://docs.astral.sh/uv/) 0.9 or newer, Node.js 24 LTS with Corepack, a C/C++
+toolchain for one native Node module, and [Ollama](https://ollama.com), installed and running. The
+tutorial lists the checks, the Windows commands, and what the download and the disk space cost.
+On Windows, use `py -3` in place of `python3`; the tutorial shows the other differences.
 
 ```bash
-python3 tools/setup.py --profile cpu-16gb --with-ollama   # uv sync, pnpm, llama.cpp, ~4 GB of models
-cp agents/filesystem/config.example.yaml agents/filesystem/config.yaml
-#   point sources.roots in agents/filesystem/config.yaml at your documents
-POLDER_PROFILE=cpu-16gb python3 tools/run-all.py          # starts every service; keep it running
+git clone https://github.com/polder-ai/polder.git
+cd polder
+git checkout "$(git describe --tags --abbrev=0)"
+corepack enable
+python3 tools/setup.py --profile cpu-16gb --with-ollama
+python3 tools/run-all.py --profile cpu-16gb      # keep it running
 ```
 
-The first start takes a minute or two while the models load. Then, in a second terminal, index
-your documents:
+In a second terminal in the same folder, index the sample documents:
 
 ```bash
-POLDER_PROFILE=cpu-16gb uv run polder-filesystem-pipeline
+export POLDER_PROFILE=cpu-16gb
+uv run polder-filesystem-pipeline
 ```
 
-Open <http://127.0.0.1:4200> and ask a question. On loopback the app runs in single-user mode
-without sign-in. Platform settings live in [`polder.example.yaml`](polder.example.yaml); copy it to
-`polder.yaml` to change them. See [deployment](docs/deployment.md) and the
-[process supervisor](docs/operations/run-all.md) for details.
+Open <http://127.0.0.1:4200> and ask: *How quickly must the on-call engineer acknowledge a SEV1
+page?* The answer cites `oncall-runbook.md`. Press Ctrl+C in the first terminal to stop. Platform
+settings live in [`polder.example.yaml`](polder.example.yaml); copy it to `polder.yaml` to change
+them. See [what lives where](docs/what-lives-where.md), [troubleshooting](docs/troubleshooting.md),
+[deployment](docs/deployment.md), and the [process supervisor](docs/operations/run-all.md).
 
 ## Development
 
 ```bash
+corepack enable               # makes pnpm available at the pinned version
 uv sync --all-packages        # Python workspace and dev tools
-corepack enable && pnpm install
+pnpm install                  # TypeScript workspace
 uv run pytest                 # Python tests
 pnpm -r test                  # TypeScript tests
 uv run mkdocs serve           # documentation site
 ```
+
+If `corepack enable` fails, see [CONTRIBUTING](CONTRIBUTING.md#development-setup).
 
 ## Contributing
 

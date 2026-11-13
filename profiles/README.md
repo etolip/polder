@@ -7,9 +7,12 @@ runnable on its own; a profile changes only what it names.
 
 | Profile | Role | Hardware class |
 |---|---|---|
-| [`cpu-16gb`](cpu-16gb.yaml) | serving | x86-64, 6 or more cores, 16 GB RAM, no GPU |
+| [`cpu-16gb`](cpu-16gb.yaml) | serving | any x86-64 or ARM64 machine, 6 or more cores, 16 GB RAM, no GPU needed; verified on Apple Silicon |
 | [`strix-halo-128gb`](strix-halo-128gb.yaml) | ingest | AMD Ryzen AI Max (Strix Halo), 128 GB unified memory, Vulkan |
 | [`apple-silicon-36gb`](apple-silicon-36gb.yaml) | ingest | Apple Silicon, 36 GB unified memory, Metal |
+
+**Which one?** One laptop, any platform: `cpu-16gb`. The other two are ingest machines for larger
+corpora.
 
 Community-contributed profiles live in [`community/`](community/).
 

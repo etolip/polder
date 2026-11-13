@@ -100,16 +100,30 @@ Code also picks up the shared settings, skills, and subagents in `.claude/` (see
 Prerequisites:
 
 - [uv](https://docs.astral.sh/uv/) 0.9 or newer (it manages Python 3.12+ for you)
-- Node.js 24 LTS (22.22+ works) and pnpm via Corepack (`corepack enable`)
+- Node.js 24 LTS (22.22+ works) with Corepack, which provides the `pnpm` version that
+  `packageManager` in `package.json` pins
 - A C/C++ toolchain for native Node modules (`better-sqlite3`): Xcode Command Line Tools on macOS,
   `build-essential` and Python 3 on Debian/Ubuntu, Visual Studio Build Tools on Windows
 - Git 2.40 or newer
 - `python3` on PATH for the repository scripts (`tools/*.py`); on Windows use `py -3`
 
 ```bash
+corepack enable                 # makes `pnpm` available at the pinned version
 uv sync --all-packages          # create .venv with every workspace package and dev tool
-corepack enable && pnpm install # TypeScript workspace
+pnpm install                    # TypeScript workspace
 ```
+
+If `corepack enable` fails (on Windows it can lack permission to write next to `node.exe`), or
+`pnpm` is still not found, put `corepack` in front of every `pnpm` command in this guide, for
+example `corepack pnpm install`. Or let the setup script do both installs. It falls back to
+`corepack pnpm` by itself:
+
+```bash
+python3 tools/setup.py --only python,node
+```
+
+To start the platform and index the sample corpus, follow the
+[first-answer tutorial](docs/first-answer.md).
 
 ### Running the checks locally
 

@@ -28,6 +28,10 @@ theme:
 
 nav:
   - Home: index.md
+  - Get started:
+      - First answer (tutorial): first-answer.md
+      - Troubleshooting: troubleshooting.md
+      - What lives where: what-lives-where.md
   - Roadmap: roadmap.md
   - Brand: brand/README.md
   - Operations:

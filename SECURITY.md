@@ -5,7 +5,7 @@ reports seriously.
 
 ## Supported versions
 
-Polder is pre-alpha. Until v1.0.0, only the latest release and the `main` branch receive
+Polder is in alpha. Until v1.0.0, only the latest release and the `main` branch receive
 security fixes.
 
 | Version | Supported |

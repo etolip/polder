@@ -1,14 +1,18 @@
 # Roadmap
 
 This roadmap describes intent, not commitments. Discuss changes in
-[GitHub Discussions](https://github.com/polder-ai/polder/discussions).
+[GitHub Discussions](https://github.com/polder-ai/polder/discussions). A ticked item exists in the
+repository today; it does not mean the item is verified on every platform. The ticks were last
+checked against the code on 2026-11-13.
 
 ## v0.1.0: first usable release
 
 **Goal:** a new user can run Polder on a laptop from the README alone, index a folder of
 documents, and chat with cited answers.
 
-- [x] Repository skeleton: license, governance, branch model, CI, security scanning, docs site
+- [x] Repository skeleton: license, governance, branch model, documentation source (MkDocs)
+- [ ] CI and security scanning: the workflows exist in `.github/workflows/` and have not run on
+      GitHub yet
 - [x] `polder-sdk` core modules: system profiles, device detection, inference and embedding
       clients, VLM OCR, chunking, retrieval helpers, shard metadata and reuse, media store,
       locale catalogs, platform config
@@ -20,11 +24,14 @@ documents, and chat with cited answers.
       fallback answers
 - [ ] Tracing with OpenTelemetry, off by default and exported only to a self-hosted collector
 - [ ] Evaluation sets per agent (synthetic corpus + questions) and an end-to-end citation check
-- [x] Agents: file shares (PDF, Office, HTML, text with OCR), wiki exports, issue-tracker backups
+- [x] Agents: file shares (PDF, Office, HTML, plain text, Markdown), wiki exports, issue-tracker
+      backups. OCR of scanned PDFs and images needs the optional `ocr` extra and the Tesseract
+      binary
 - [x] Services: answer fusion with citation validation, cross-encoder reranking, document tools
 - [x] Web UI and API gateway with OIDC (Keycloak-compatible) and a local single-user mode
 - [ ] Generic OpenID Connect discovery and claim-to-role mapping
-- [x] System profiles: CPU-only, Apple Silicon, AMD unified memory
+- [x] System profiles: CPU-only, Apple Silicon, AMD unified memory. Only `cpu-16gb` on macOS
+      has been run end to end
 - [ ] System profile for NVIDIA GPUs, and a published profile schema
 - [x] Process supervisor for native installs
 - [ ] `docker compose` quickstart
