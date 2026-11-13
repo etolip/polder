@@ -14,6 +14,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Community profile `profiles/community/strix-halo-serving.yaml`: a Strix Halo machine (Ryzen AI
   Max, 128 GB, Vulkan) that runs the whole serving stack, with the measurements from one machine
   reported in #6.
+- An answer that ends up without a single valid citation is marked `uncited` by fusion on both
+  endpoints, passed through by the gateway on `/api/ask` and `/api/chat/stream` (and stored with
+  the thread, migration 000009), and shown in the web app with a note to check it before relying
+  on it (#26).
 
 ### Changed
 
@@ -57,6 +61,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `[dijkzicht-conserven-bv-back-upschema]`, into the citation of the one retrieved snippet it
   names, also when it is truncated with `…`, instead of leaving the answer uncited; a slug that
   names no snippet or several is removed as before and now listed in `invalidCitations` (#20).
+- Fusion answers were often uncited when the model wrote a label or file name before the id
+  (`[Cite: fs-0-0]`, `[oncall-runbook.md:fs-0-0]`); such markers now become `[fs-0-0]`, a slug can
+  map through a one-word name of at least twelve characters (`verlofregeling`), and the system
+  prompt shows one example of the exact citation form (#26).
 
 ### Security
 
