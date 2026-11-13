@@ -89,6 +89,8 @@ PARSER_VERSIONS: dict[str, int] = {
     "xslt": 1,
     "html": 1,
     "htm": 1,
+    "txt": 1,
+    "md": 1,
 }
 
 PARSER_VERSION_HISTORY: dict[str, dict[int, str]] = {
@@ -137,6 +139,11 @@ PARSER_VERSION_HISTORY: dict[str, dict[int, str]] = {
         "stripped, headings kept as [h1..h4] section markers)"
     },
     "htm": {1: "2026-07-15 — same parser as html"},
+    "txt": {
+        1: "2026-11-13 — initial plain-text reader (UTF-8/UTF-16 BOM/cp1252, line "
+        "endings normalized, NUL-byte files reported as not text)"
+    },
+    "md": {1: "2026-11-13 — same reader as txt; Markdown is kept as written, not rendered"},
 }
 
 # Bump when the domain taxonomy, the prompt, or the classifier model changes the outcome.

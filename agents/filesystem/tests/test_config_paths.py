@@ -28,6 +28,8 @@ from polder_agent_filesystem.config import (
 _AGENT_ROOT = Path(__file__).resolve().parents[1]
 _EXAMPLE = _AGENT_ROOT / EXAMPLE_CONFIG_NAME
 _API_KEY_ENV = "POLDER_FILESYSTEM_API_KEY"
+_ROOT_ENV = "POLDER_FILESYSTEM_ROOT"
+_REPO_ROOT = _AGENT_ROOT.parents[1]
 
 
 def _write_minimal_config(directory: Path, index_dir: str) -> Path:
@@ -190,8 +192,61 @@ def test_the_example_resolves_its_data_inside_the_agent(example_settings):
     assert Path(s.embeddings.index_dir) == agent / "data"
     assert Path(s.storage.database_path) == agent / "data" / "filesystem.db"
     assert Path(s.media.dir).is_relative_to(agent)
-    for root in s.sources.roots:
-        assert Path(root.path).is_relative_to(agent / "sample-data"), root.path
+
+
+def test_the_example_root_is_the_sample_corpus_from_any_working_directory(
+    example_settings, monkeypatch
+):
+    """The default root resolves to examples/corpus however the agent is started."""
+    monkeypatch.delenv(_ROOT_ENV, raising=False)
+    corpus = _REPO_ROOT / "examples" / "corpus"
+    roots = example_settings.sources.roots
+    assert [r.key for r in roots] == ["corpus"]
+    assert Path(roots[0].path) == corpus
+    assert ".." not in Path(roots[0].path).parts
+    assert corpus.is_dir()
+    # The same result from the repository root, as the rebuild CLI is run there.
+    monkeypatch.chdir(_REPO_ROOT)
+    assert Path(load_config(_EXAMPLE).sources.roots[0].path) == corpus
+
+
+def test_one_environment_variable_redirects_the_example_root(monkeypatch, tmp_path):
+    mine = tmp_path / "my docs"
+    mine.mkdir()
+    monkeypatch.setenv(_ROOT_ENV, str(mine))
+    monkeypatch.chdir(tmp_path)
+    roots = load_config(_EXAMPLE).sources.roots
+    assert [Path(r.path) for r in roots] == [mine]
+
+
+def test_a_relative_root_from_the_environment_resolves_against_the_config_directory(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv(_ROOT_ENV, "docs")
+    monkeypatch.chdir(tmp_path)
+    assert Path(load_config(_EXAMPLE).sources.roots[0].path) == _AGENT_ROOT.resolve() / "docs"
+
+
+def test_a_root_that_climbs_out_of_the_config_directory_is_normalized(tmp_path):
+    config = tmp_path / "agent" / "config.yaml"
+    config.parent.mkdir()
+    config.write_text(
+        textwrap.dedent("""
+            sources:
+              roots:
+                - key: "up"
+                  path: "../../shared/./docs"
+        """),
+        encoding="utf-8",
+    )
+    path = load_config(config).sources.roots[0].path
+    assert Path(path) == tmp_path.resolve().parent / "shared" / "docs"
+    assert ".." not in Path(path).parts
+
+
+def test_the_example_enables_plain_text_and_markdown(example_settings):
+    enabled = example_settings.parsers.enabled_extensions()
+    assert {"txt", "md"} <= set(enabled)
 
 
 def test_the_example_binds_and_talks_to_loopback_only(example_settings):

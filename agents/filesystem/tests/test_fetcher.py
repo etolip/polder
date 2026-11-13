@@ -92,3 +92,78 @@ def test_disabled_root_skipped(tree):
     sources = _sources(tree)
     sources.roots[0].enabled = False
     assert scan_all_roots(sources, {"pdf"}) == {}
+
+
+# --- Files skipped for an unsupported extension ------------------------------------
+
+
+def _unsupported_lines(caplog) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelname == "INFO" and "unsupported extension" in r.getMessage()
+    ]
+
+
+def test_unsupported_files_are_summarized_in_one_info_line(tmp_path, caplog):
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "a.pdf").write_bytes(b"p" * 200)
+    (tmp_path / "notes.txt").write_bytes(b"t" * 200)
+    (tmp_path / "sub" / "more.txt").write_bytes(b"t" * 200)
+    (tmp_path / "sub" / "photo.PNG").write_bytes(b"i" * 200)
+    (tmp_path / "Makefile").write_bytes(b"m" * 200)
+    sources = _sources(tmp_path)
+    with caplog.at_level("INFO", logger="filesystem.fetcher"):
+        files = scan_all_roots(sources, {"pdf"}, min_file_size_bytes=100)
+    assert _parsable(files["test"]) == ["a.pdf"]
+    lines = _unsupported_lines(caplog)
+    assert len(lines) == 1, lines
+    assert "Skipped 4 file(s)" in lines[0]
+    assert "txt (2)" in lines[0]
+    assert "png (1)" in lines[0]
+    assert "(none) (1)" in lines[0]
+    assert "pdf" not in lines[0]
+
+
+def test_the_summary_counts_across_all_roots_in_one_line(tmp_path, caplog):
+    (tmp_path / "one").mkdir()
+    (tmp_path / "two").mkdir()
+    (tmp_path / "one" / "a.txt").write_bytes(b"t" * 200)
+    (tmp_path / "two" / "b.txt").write_bytes(b"t" * 200)
+    sources = SourcesConfig(
+        roots=[
+            SourceRootConfig(key="one", path=str(tmp_path / "one")),
+            SourceRootConfig(key="two", path=str(tmp_path / "two")),
+        ],
+    )
+    with caplog.at_level("INFO", logger="filesystem.fetcher"):
+        scan_all_roots(sources, {"pdf"})
+    lines = _unsupported_lines(caplog)
+    assert len(lines) == 1, lines
+    assert "Skipped 2 file(s)" in lines[0]
+    assert "txt (2)" in lines[0]
+
+
+def test_no_summary_when_every_file_is_supported(tree, caplog):
+    sources = _sources(tree)
+    with caplog.at_level("INFO", logger="filesystem.fetcher"):
+        scan_all_roots(sources, {"pdf", "docx", "xlsx", "txt"}, min_file_size_bytes=100)
+    assert _unsupported_lines(caplog) == []
+
+
+def test_excluded_files_are_not_counted_as_unsupported(tmp_path, caplog):
+    (tmp_path / "~$lock.txt").write_bytes(b"l" * 200)
+    (tmp_path / "scratch.tmp").write_bytes(b"s" * 200)
+    sources = _sources(tmp_path)
+    with caplog.at_level("INFO", logger="filesystem.fetcher"):
+        scan_all_roots(sources, {"pdf"}, min_file_size_bytes=100)
+    assert _unsupported_lines(caplog) == []
+
+
+def test_scan_root_on_its_own_logs_its_summary(tree, caplog):
+    sources = _sources(tree)
+    with caplog.at_level("INFO", logger="filesystem.fetcher"):
+        scan_root(sources.roots[0], sources, {"pdf", "docx", "xlsx"}, min_file_size_bytes=100)
+    lines = _unsupported_lines(caplog)
+    assert len(lines) == 1
+    assert "txt (1)" in lines[0]

@@ -206,3 +206,122 @@ def test_without_a_profile_the_run_command_has_no_profile_flag(tmp_path):
 
 def test_a_dry_run_says_nothing_was_changed(tmp_path):
     assert "dry run" in setup.closing_lines("cpu-16gb", dry_run=True, root=tmp_path)[0]
+
+
+# ---------------------------------------------------------------------------
+# The filesystem agent's configuration
+# ---------------------------------------------------------------------------
+
+
+def _checkout_with_example(tmp_path: Path) -> Path:
+    """A stand-in checkout that holds only the example configuration."""
+    example = tmp_path / setup.FILESYSTEM_CONFIG_EXAMPLE
+    example.parent.mkdir(parents=True)
+    example.write_text("language: en\n", encoding="utf-8")
+    return tmp_path
+
+
+def test_a_missing_filesystem_config_is_created_from_the_example(tmp_path, capsys):
+    root = _checkout_with_example(tmp_path)
+
+    created = setup.ensure_filesystem_config(root=root)
+
+    assert created is True
+    assert (root / setup.FILESYSTEM_CONFIG).read_text(encoding="utf-8") == "language: en\n"
+    lines = [ln for ln in capsys.readouterr().out.splitlines() if "created" in ln]
+    assert len(lines) == 1
+    assert "config.yaml" in lines[0]
+    assert "examples/corpus" in lines[0]
+
+
+def test_an_existing_filesystem_config_is_never_overwritten(tmp_path, capsys):
+    root = _checkout_with_example(tmp_path)
+    target = root / setup.FILESYSTEM_CONFIG
+    target.write_text("language: nl\n", encoding="utf-8")
+
+    created = setup.ensure_filesystem_config(root=root)
+
+    assert created is False
+    assert target.read_text(encoding="utf-8") == "language: nl\n"
+    assert "left as it is" in capsys.readouterr().out
+
+
+def test_a_dry_run_creates_nothing_and_says_what_it_would_do(tmp_path, capsys):
+    root = _checkout_with_example(tmp_path)
+
+    created = setup.ensure_filesystem_config(dry_run=True, root=root)
+
+    assert created is False
+    assert not (root / setup.FILESYSTEM_CONFIG).exists()
+    assert "would create" in capsys.readouterr().out
+
+
+def test_no_example_means_no_config_and_a_warning(tmp_path, capsys):
+    assert setup.ensure_filesystem_config(root=tmp_path) is False
+    assert not (tmp_path / setup.FILESYSTEM_CONFIG).exists()
+    assert "not found" in capsys.readouterr().err
+
+
+def test_only_the_filesystem_agent_gets_a_config(tmp_path):
+    root = _checkout_with_example(tmp_path)
+    for agent in ("confluence", "jira"):
+        example = root / "agents" / agent / "config.example.yaml"
+        example.parent.mkdir(parents=True)
+        example.write_text("x: 1\n", encoding="utf-8")
+
+    setup.ensure_filesystem_config(root=root)
+
+    assert not (root / "agents" / "confluence" / "config.yaml").exists()
+    assert not (root / "agents" / "jira" / "config.yaml").exists()
+
+
+def test_the_closing_lines_after_creating_the_config_have_no_cp_step(tmp_path):
+    root = _checkout_with_example(tmp_path)
+    assert setup.ensure_filesystem_config(root=root) is True
+
+    text = "\n".join(setup.closing_lines("cpu-16gb", root=root, config_created=True))
+
+    assert "cp " not in text
+    assert "tools/run-all.py --profile cpu-16gb" in text
+    assert "POLDER_FILESYSTEM_ROOT" in text
+
+
+def test_a_dry_run_does_not_ask_for_a_copy_either(tmp_path):
+    root = _checkout_with_example(tmp_path)
+
+    text = "\n".join(setup.closing_lines("cpu-16gb", dry_run=True, root=root))
+
+    assert "cp " not in text
+    assert "tools/run-all.py --profile cpu-16gb" in text
+
+
+def test_a_failed_creation_still_shows_the_manual_copy(tmp_path):
+    text = "\n".join(setup.closing_lines("cpu-16gb", root=tmp_path))
+
+    assert "cp agents/filesystem/config.example.yaml agents/filesystem/config.yaml" in text
+
+
+def test_main_creates_the_config_and_reports_it(tmp_path, monkeypatch, capsys):
+    root = _checkout_with_example(tmp_path)
+    monkeypatch.setattr(setup, "REPO_ROOT", root)
+    monkeypatch.setattr(setup, "find_uv", lambda: None)
+
+    rc = setup.main(["--only", "profile"])
+
+    assert rc == 0
+    assert (root / setup.FILESYSTEM_CONFIG).is_file()
+    out = capsys.readouterr().out
+    assert out.count("created agents/filesystem/config.yaml") == 1
+    assert "cp " not in out
+
+
+def test_main_in_a_dry_run_leaves_the_checkout_alone(tmp_path, monkeypatch, capsys):
+    root = _checkout_with_example(tmp_path)
+    monkeypatch.setattr(setup, "REPO_ROOT", root)
+    monkeypatch.setattr(setup, "find_uv", lambda: None)
+
+    rc = setup.main(["--dry-run", "--only", "profile"])
+
+    assert rc == 0
+    assert not (root / setup.FILESYSTEM_CONFIG).exists()
+    assert "would create" in capsys.readouterr().out

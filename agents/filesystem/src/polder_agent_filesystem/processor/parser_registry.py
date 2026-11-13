@@ -1462,6 +1462,35 @@ def parse_html(path: Path, cfg: ParserExtensionConfig) -> str:
     return "\n\n".join(b.strip() for b in out if b.strip())
 
 
+#: Bytes inspected for NUL when deciding whether a .txt/.md file is text at all.
+_TEXT_SNIFF_BYTES = 8192
+
+
+def parse_text(path: Path, cfg: ParserExtensionConfig) -> str:
+    """Plain text and Markdown -> the text as written (Markdown is not rendered).
+
+    Headings, lists and emphasis markers stay as they are: they read well enough
+    for the embedding model and keep a heading next to the paragraphs it covers.
+    Encodings follow :func:`_read_text` (UTF-8 with or without BOM, then cp1252),
+    plus UTF-16 when a byte-order mark says so. A file with NUL bytes is a
+    renamed binary, not text, and is reported rather than indexed as noise.
+    """
+    _check_byte_cap(path, cfg)
+    raw = path.read_bytes()
+    if cfg.max_bytes_mb:
+        raw = raw[: cfg.max_bytes_mb * 1024 * 1024]
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        try:
+            text = raw.decode("utf-16")
+        except UnicodeDecodeError as e:
+            raise ParseError(f"cannot decode as UTF-16: {e.reason}") from e
+    else:
+        if b"\x00" in raw[:_TEXT_SNIFF_BYTES]:
+            raise ParseError("not a text file (NUL bytes)")
+        text = _read_text(path, cfg.max_bytes_mb * 1024 * 1024)
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def parse_legacy_office(
     path: Path,
     cfg: ParserExtensionConfig,
@@ -1569,6 +1598,8 @@ def extract_document(
             text = parse_xml(path, cfg, parsers.redaction)
         elif ext in ("html", "htm"):
             text = parse_html(path, cfg)
+        elif ext in ("txt", "md"):
+            text = parse_text(path, cfg)
         else:
             raise ParseError(f"unsupported extension '{ext}'")
     except ParseError:

@@ -587,7 +587,9 @@ def load_config(config_path: str | Path | None = None) -> Settings:
     sources_data = raw.get("sources", {}) or {}
     roots = [_build_dataclass(SourceRootConfig, r) for r in sources_data.get("roots", []) or []]
     for root in roots:
-        root.path = _anchor(root.path, base)
+        # normpath folds the "../.." of a root that points outside the agent directory
+        # (the sample corpus) into the path that logs, links and the database show.
+        root.path = os.path.normpath(_anchor(root.path, base)) if root.path else root.path
     sources = SourcesConfig(
         roots=roots,
         exclude_patterns=sources_data.get("exclude_patterns", []),

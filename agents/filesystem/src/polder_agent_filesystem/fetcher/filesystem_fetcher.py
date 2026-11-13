@@ -29,6 +29,27 @@ def _is_excluded(name: str, patterns: list[str]) -> bool:
     return any(fnmatch.fnmatch(name, pat) for pat in patterns)
 
 
+#: Label for files without an extension in the "skipped" summary.
+NO_EXTENSION = "(none)"
+
+
+def log_unsupported_summary(skipped: dict[str, int]) -> None:
+    """One INFO line: how many files had no enabled parser, and which extensions.
+
+    Without it a ``.txt`` dropped into a root vanishes without a trace. One line
+    per scan, never one per file: a share holds thousands of them.
+    """
+    if not skipped:
+        return
+    total = sum(skipped.values())
+    detail = ", ".join(f"{ext} ({n})" for ext, n in sorted(skipped.items()))
+    logger.info(
+        "Skipped %d file(s) with an unsupported extension (no enabled parser): %s",
+        total,
+        detail,
+    )
+
+
 def _creation_time(st: os.stat_result) -> float | None:
     """Filesystem creation time: st_birthtime where available (Windows,
     macOS, some BSDs); on Windows st_ctime is also creation time. POSIX
@@ -49,8 +70,14 @@ def scan_root(
     *,
     include_globs: dict[str, list[str]] | None = None,
     glob_hits: dict[str, int] | None = None,
+    skipped_unsupported: dict[str, int] | None = None,
 ) -> list[ScannedFile]:
     """Walk one source root and return all candidate files.
+
+    Files whose extension is not in ``allowed_extensions`` are counted per
+    extension in ``skipped_unsupported``. A caller that scans several roots
+    passes one dict and logs the summary once; without it this function logs
+    the summary for the root itself.
 
     ``include_globs`` maps an extension to an allowlist of fnmatch patterns
     against ``"<root_key>\\<relpath>"``. An extension absent from the mapping
@@ -70,6 +97,8 @@ def scan_root(
     skipped_by_glob: dict[str, int] = {}
     kept_by_glob: dict[str, int] = {}
     oversized = 0
+    own_summary = skipped_unsupported is None
+    unsupported: dict[str, int] = {} if skipped_unsupported is None else skipped_unsupported
 
     while stack:
         current = stack.pop()
@@ -99,6 +128,8 @@ def scan_root(
                         continue
                     ext = PurePath(name).suffix.lower().lstrip(".")
                     if ext not in allowed_extensions:
+                        label = ext or NO_EXTENSION
+                        unsupported[label] = unsupported.get(label, 0) + 1
                         continue
                     globs = include_globs.get(ext)
                     if globs:
@@ -163,6 +194,8 @@ def scan_root(
             sources.max_file_size_mb,
         )
     logger.info("[%s] scanned %d candidate files under %s", root.key, len(results), root.path)
+    if own_summary:
+        log_unsupported_summary(unsupported)
     return results
 
 
@@ -176,6 +209,7 @@ def scan_all_roots(
     """Scan every enabled root. Returns {root_key: [ScannedFile, ...]}."""
     out: dict[str, list[ScannedFile]] = {}
     glob_hits: dict[str, int] = {}
+    skipped_unsupported: dict[str, int] = {}
     for root in sources.roots:
         if not root.enabled:
             logger.info("[%s] disabled, skipped", root.key)
@@ -187,7 +221,9 @@ def scan_all_roots(
             min_file_size_bytes,
             include_globs=include_globs,
             glob_hits=glob_hits,
+            skipped_unsupported=skipped_unsupported,
         )
+    log_unsupported_summary(skipped_unsupported)
 
     # A glob that matches nothing is almost always a renamed or moved folder.
     # Silence there would mean a whole category quietly stops being indexed,

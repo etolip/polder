@@ -1,12 +1,16 @@
 # Filesystem agent configuration: a complete, runnable example.
 #
-# Copy this file to config.yaml (gitignored) and adjust it, or point
-# POLDER_FILESYSTEM_CONFIG at your own file. Load order: --config, then
-# POLDER_FILESYSTEM_CONFIG, then config.yaml, then this file (with a warning).
+# As shipped it indexes the sample corpus in examples/corpus (a few short invented
+# documents in English and Dutch), so a fresh checkout works without editing this
+# file. `python3 tools/setup.py` copies it to config.yaml (gitignored); adjust that
+# copy, or point POLDER_FILESYSTEM_CONFIG at your own file. Load order: --config,
+# then POLDER_FILESYSTEM_CONFIG, then config.yaml, then this file (with a warning).
 #
 # Secrets and host-specific values are ${ENV_VAR} references. An unset variable
 # without a default (${VAR:-default}) stops the process at startup.
-# Relative paths resolve against the directory of this file.
+# Relative paths resolve against the directory of this file, never against the
+# working directory: the server, the pipeline and the index rebuild all see the
+# same folders wherever they are started.
 
 # Language of the status page and the classifier prompt: en or nl
 # (locales/<language>/ in the package). The answer synthesis uses it too.
@@ -17,25 +21,38 @@ pipeline:
 
 # --- Source roots: add or remove entries here, no code changes needed ---------
 # key is a stable identifier stored in the database (files.root_key); never
-# rename it for an existing root. Optional per-root "exclude": root-relative
+# rename it for an existing root. Roots carry no access roles or categories:
+# every indexed document is searchable by every caller of this agent, so the
+# sample corpus needs no extra setup. Optional per-root "exclude": root-relative
 # fnmatch patterns (case-insensitive on Windows) matched against the FULL
 # relative path, so a bare "archive" only matches a direct child of the root;
 # use "*archive*" for nested folders. An excluded folder is skipped with its
 # whole subtree, and files indexed earlier under it leave the index on the next
 # run.
+#
+# The default root is the sample corpus, two levels up from this directory. To
+# index your own folder, set POLDER_FILESYSTEM_ROOT to an absolute path (a
+# relative value resolves against this directory).
+#
+# To add more roots, list one entry per folder, for example:
+#
+#   roots:
+#     - key: "finance"
+#       path: "/srv/shares/finance"
+#       enabled: true
+#     - key: "hr"
+#       path: "/srv/shares/hr"
+#       enabled: true
+#       exclude: ["*salary*"]
+#     - key: "engineering"
+#       path: "/srv/shares/engineering"
+#       enabled: true
+#       exclude: ["node_modules", "*.git"]
 sources:
   roots:
-    - key: "finance"
-      path: "./sample-data/finance"
+    - key: "corpus"
+      path: "${POLDER_FILESYSTEM_ROOT:-../../examples/corpus}"
       enabled: true
-    - key: "hr"
-      path: "./sample-data/hr"
-      enabled: true
-      exclude: ["*salary*"]
-    - key: "engineering"
-      path: "./sample-data/engineering"
-      enabled: true
-      exclude: ["node_modules", "*.git"]
   # File and folder NAME patterns skipped under every root (fnmatch).
   exclude_patterns:
     - "~$*"                               # Office lock files
@@ -78,6 +95,15 @@ routing:
 # toggles and tunes the parsers.
 parsers:
   extensions:
+    # Plain text and Markdown are read as written (Markdown is not rendered; its
+    # headings stay in the text). UTF-8 (BOM or not), UTF-16 with a BOM and
+    # cp1252 are understood; a file that is not text is reported, not indexed.
+    txt:
+      enabled: true
+      max_bytes_mb: 20
+    md:
+      enabled: true
+      max_bytes_mb: 20
     pdf:
       enabled: true
       max_pages: 2000

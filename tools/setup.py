@@ -459,14 +459,60 @@ def selected_phases(args: argparse.Namespace) -> list[str]:
     ]
 
 
-def closing_lines(profile_id: str, *, dry_run: bool = False, root: Path = REPO_ROOT) -> list[str]:
-    """What to run next, as literal commands for the profile that was chosen."""
+def ensure_filesystem_config(*, dry_run: bool = False, root: Path = REPO_ROOT) -> bool:
+    """Create the filesystem agent's ``config.yaml`` from the example; True when it was created.
+
+    The example indexes the sample corpus, so the agent can start without any editing.
+    An existing file is never touched, and neither is any other agent's configuration:
+    the Confluence and Jira agents need credentials and stay unconfigured (run-all skips
+    them). With ``dry_run`` the file is not written and the line says what would happen.
+    """
+    target = root / FILESYSTEM_CONFIG
+    example = root / FILESYSTEM_CONFIG_EXAMPLE
+    if target.exists():
+        info(f"{FILESYSTEM_CONFIG.as_posix()} already exists; left as it is")
+        return False
+    if not example.is_file():
+        warn(f"{FILESYSTEM_CONFIG_EXAMPLE.as_posix()} not found; no filesystem config created")
+        return False
+    if dry_run:
+        info(
+            f"dry run: would create {FILESYSTEM_CONFIG.as_posix()} "
+            f"from {FILESYSTEM_CONFIG_EXAMPLE.as_posix()}"
+        )
+        return False
+    try:
+        # "x": fail instead of overwriting when the file appears between the check and now.
+        with open(target, "xb") as out:
+            out.write(example.read_bytes())
+    except OSError as exc:
+        warn(f"could not create {FILESYSTEM_CONFIG.as_posix()}: {exc}")
+        return False
+    info(
+        f"created {FILESYSTEM_CONFIG.as_posix()} from {FILESYSTEM_CONFIG_EXAMPLE.as_posix()} "
+        "(indexes the sample corpus in examples/corpus)"
+    )
+    return True
+
+
+def closing_lines(
+    profile_id: str,
+    *,
+    dry_run: bool = False,
+    root: Path = REPO_ROOT,
+    config_created: bool = False,
+) -> list[str]:
+    """What to run next, as literal commands for the profile that was chosen.
+
+    With ``config_created`` the filesystem config was just written from the example, so no
+    ``cp`` step is shown; a dry run never shows it either, because a real run creates the file.
+    """
     python = "python" if os.name == "nt" else "python3"
     run_all = f"{python} tools/run-all.py"
     if profile_id:
         run_all += f" --profile {profile_id}"
     lines = ["dry run: nothing was changed. After a real run, next:" if dry_run else "done. Next:"]
-    if not (root / FILESYSTEM_CONFIG).is_file():
+    if not dry_run and not (root / FILESYSTEM_CONFIG).is_file():
         lines.append(
             f"  1. cp {FILESYSTEM_CONFIG_EXAMPLE.as_posix()} {FILESYSTEM_CONFIG.as_posix()}"
             "   (then point sources.roots at your documents)"
@@ -474,6 +520,11 @@ def closing_lines(profile_id: str, *, dry_run: bool = False, root: Path = REPO_R
         lines.append(f"  2. {run_all}   (starts every service; keep it running)")
     else:
         lines.append(f"  {run_all}   (starts every service; keep it running)")
+        if config_created:
+            lines.append(
+                "  The filesystem agent indexes the sample corpus in examples/corpus; set "
+                "POLDER_FILESYSTEM_ROOT to a folder of your own to index that instead."
+            )
     return lines
 
 
@@ -515,7 +566,10 @@ def main(argv: list[str] | None = None) -> int:
         if not getattr(setup, f"phase_{phase}")():
             err(f"phase {phase} failed; stopping")
             return 1
-    for line in closing_lines(profile_id, dry_run=args.dry_run):
+    config_created = ensure_filesystem_config(dry_run=args.dry_run, root=REPO_ROOT)
+    for line in closing_lines(
+        profile_id, dry_run=args.dry_run, root=REPO_ROOT, config_created=config_created
+    ):
         info(line)
     return 0
 

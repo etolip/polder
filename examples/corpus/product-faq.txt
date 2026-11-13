@@ -1,0 +1,32 @@
+Tidewell product FAQ
+====================
+
+Tidewell is the shift-scheduling app from Kestrelbrook Software, made for small clinics
+and care teams. This FAQ is for the support team and for customers.
+
+Q: How long is the free trial?
+A: The free trial lasts 21 days. No payment details are needed to start it.
+
+Q: How many staff members fit in one workspace?
+A: A workspace supports up to 250 staff members. Larger organisations get several
+   workspaces that share one invoice.
+
+Q: Where is my data stored?
+A: All customer data is stored in the EU data region. It is not moved to other regions.
+
+Q: Can I export a schedule?
+A: Yes. Schedules can be exported as CSV or as an iCal calendar file. PDF export is
+   planned but has no date yet.
+
+Q: Is there an API?
+A: Yes. The REST API allows 120 requests per minute per workspace. Above that limit it
+   answers with HTTP status 429 and a Retry-After header.
+
+Q: How do I reach support?
+A: Write to support@example.com or use the chat in the app. Support is available on
+   weekdays from 08:00 to 18:00 CET. Urgent outages are handled by the on-call engineer
+   outside these hours.
+
+Q: Can staff swap shifts themselves?
+A: Yes. A swap needs the approval of the shift planner unless the workspace setting
+   "free swaps" is switched on.
