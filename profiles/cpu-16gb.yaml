@@ -3,9 +3,11 @@
 # Role: serving. This machine answers questions: it runs the agents' HTTP APIs, the fusion and
 # rerank services, the API gateway, the shared embedding server (llama-server with bge-m3 on
 # 127.0.0.1:8010), and the inference server (llama-server on 127.0.0.1:8005). It also indexes
-# small and medium corpora itself: index rebuilds use the shared embedding server, so only the
-# GGUF embedding model is needed. For large corpora, index on a stronger ingest machine (see
-# strix-halo-128gb or apple-silicon-36gb) and copy the shards over.
+# small and medium corpora itself: index rebuilds use the shared embedding server, so the GGUF
+# embedding model is needed, and no bge-m3 weights for in-process embedding. The indexer still
+# loads the model's tokenizer (a few MB, offline) to cut chunks at the exact token window; setup
+# downloads those files with the models. For large corpora, index on a stronger ingest machine
+# (see strix-halo-128gb or apple-silicon-36gb) and copy the shards over.
 #
 # Hardware: any x86-64 or ARM64 machine with 6 or more cores and 16 GB of RAM on Linux, macOS, or
 # Windows. llama.cpp runs on the CPU; on Apple Silicon setup-llama installs the Metal build, which
@@ -51,8 +53,9 @@ components:
       # Parallel requests only compete for the same CPU cores here.
       max_concurrent_classify: 1
     embeddings:
-      # Index rebuilds use the shared embedding server too, so a single machine needs only the
-      # GGUF embedding model and queries and indexes are encoded by the same model.
+      # Index rebuilds use the shared embedding server too, so a single machine needs the GGUF
+      # embedding model (plus the bge-m3 tokenizer files) and no in-process bge-m3 weights;
+      # queries and indexes are encoded by the same model.
       service_for_rebuild: true
 
   confluence:

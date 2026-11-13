@@ -19,7 +19,7 @@ Phases:
     llama    ``tools/setup-llama.py``: download, verify, and unpack llama.cpp
     models   ``tools/download-models.py download --profile <id>``
     ollama   ``tools/setup-ollama.py`` (only with ``--with-ollama``; needs a
-             running Ollama daemon)
+             running Ollama daemon, which is checked before anything downloads)
 
 The llama, models, and ollama phases reach the network (github.com,
 huggingface.co, the Ollama registry) to fetch pinned, checksum-verified files.
@@ -35,13 +35,16 @@ before the workspace environment exists.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from types import ModuleType
 
 from bootstrap_helpers import resolve_uv
 
@@ -49,6 +52,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 TOOLS_DIR = REPO_ROOT / "tools"
 ENV_PROFILE = "POLDER_PROFILE"
 ENV_PROFILES_DIR = "POLDER_PROFILES_DIR"
+OLLAMA_INSTALL_URL = "https://ollama.com"
+FILESYSTEM_CONFIG = Path("agents") / "filesystem" / "config.yaml"
+FILESYSTEM_CONFIG_EXAMPLE = Path("agents") / "filesystem" / "config.example.yaml"
 
 PHASES = ("prereqs", "python", "profile", "node", "llama", "models", "ollama")
 UV_MIN = (0, 9)
@@ -56,17 +62,15 @@ NODE_MIN = (22, 22)
 
 # Run inside the workspace environment by the profile phase: validate the
 # profile and print the extras it recommends, one per line after a marker.
-PROFILE_PROBE = """
-import sys
-from polder_sdk.profile import load_profile, summary_lines
-profile = load_profile(sys.argv[1])
-for line in summary_lines(profile):
-    print(line)
-extras = (profile.runtime.get("setup") or {}).get("extras") or []
-print("@@extras@@")
-for extra in extras:
-    print(extra)
-"""
+# One line, so a dry run can show the exact command.
+PROFILE_PROBE = (
+    "import sys; "
+    "from polder_sdk.profile import load_profile, summary_lines; "
+    "profile = load_profile(sys.argv[1]); "
+    "print(*summary_lines(profile), sep='\\n'); "
+    "print('@@extras@@'); "
+    "print(*((profile.runtime.get('setup') or {}).get('extras') or []), sep='\\n')"
+)
 
 
 def info(message: str) -> None:
@@ -123,7 +127,7 @@ class Runner:
         self.dry_run = dry_run
 
     def run(self, cmd: Sequence[str], *, env: dict[str, str] | None = None) -> int:
-        info("$ " + " ".join(cmd))
+        info("$ " + shlex.join(cmd))
         if self.dry_run:
             return 0
         try:
@@ -156,6 +160,36 @@ def tool_version(executable: str) -> tuple[int, ...] | None:
     except (OSError, subprocess.SubprocessError):
         return None
     return parse_version(done.stdout + done.stderr)
+
+
+def _load_tool(filename: str, module_name: str) -> ModuleType:
+    """Import a hyphenated tools/ script (its imports are stdlib at module level)."""
+    spec = importlib.util.spec_from_file_location(module_name, TOOLS_DIR / filename)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load tools/{filename}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault(module_name, module)  # dataclasses resolve annotations through it
+    spec.loader.exec_module(module)
+    return module
+
+
+def ollama_problem(host: str, *, binary: str | None, reachable: bool) -> str | None:
+    """Why Ollama cannot serve the model pulls, as one line, or None when it can.
+
+    A daemon that answers is enough: it may run from an app or a container, so the
+    ``ollama`` binary is only asked about to say what is missing when nothing answers.
+    """
+    if reachable:
+        return None
+    if binary is None:
+        return (
+            f"Ollama is not installed and nothing answers at {host}: install it from "
+            f"{OLLAMA_INSTALL_URL}, start it, and re-run (or leave out --with-ollama)"
+        )
+    return (
+        f"Ollama is installed but not running (nothing answers at {host}): start it with "
+        "`ollama serve` (or open the Ollama app) and re-run"
+    )
 
 
 def pnpm_command() -> list[str] | None:
@@ -236,6 +270,33 @@ class Setup:
                 ok = False
         return ok
 
+    def preflight_ollama(
+        self,
+        *,
+        which: Callable[[str], str | None] = shutil.which,
+        installed_models: Callable[..., list[str] | None] | None = None,
+    ) -> bool:
+        """With --with-ollama: fail fast, before any download, if Ollama cannot be used.
+
+        Checks the ``ollama`` binary and whether the daemon answers on its loopback
+        address, the one ``tools/setup-ollama.py`` pulls into.
+        """
+        if not self.args.with_ollama or "ollama" not in self.phases:
+            return True
+        setup_ollama = _load_tool("setup-ollama.py", "setup_ollama")
+        host = str(setup_ollama.DEFAULT_HOST)
+        if self.args.dry_run:
+            info(f"dry run: would check that Ollama is installed and answers at {host}")
+            return True
+        probe = installed_models or setup_ollama.installed_models
+        reachable = probe(host, timeout=3.0) is not None
+        problem = ollama_problem(host, binary=which("ollama"), reachable=reachable)
+        if problem:
+            err(problem)
+            return False
+        info(f"ollama: answers at {host}")
+        return True
+
     def _uv_sync(self) -> bool:
         assert self.uv is not None
         cmd = [self.uv, "sync", "--all-packages"]
@@ -260,12 +321,11 @@ class Setup:
         if self.uv is None:
             err("uv not found")
             return False
+        probe = [self.uv, "run", "--no-sync", "python", "-c", PROFILE_PROBE, self.profile_id]
         if self.args.dry_run:
-            self.runner.run([self.uv, "run", "--no-sync", "python", "-c", "<profile probe>"])
+            self.runner.run(probe)
             return True
-        rc, output = self.runner.capture(
-            [self.uv, "run", "--no-sync", "python", "-c", PROFILE_PROBE, self.profile_id]
-        )
+        rc, output = self.runner.capture(probe)
         if rc != 0:
             err(f"profile {self.profile_id} failed to load:\n{output.strip()}")
             return False
@@ -399,6 +459,24 @@ def selected_phases(args: argparse.Namespace) -> list[str]:
     ]
 
 
+def closing_lines(profile_id: str, *, dry_run: bool = False, root: Path = REPO_ROOT) -> list[str]:
+    """What to run next, as literal commands for the profile that was chosen."""
+    python = "python" if os.name == "nt" else "python3"
+    run_all = f"{python} tools/run-all.py"
+    if profile_id:
+        run_all += f" --profile {profile_id}"
+    lines = ["dry run: nothing was changed. After a real run, next:" if dry_run else "done. Next:"]
+    if not (root / FILESYSTEM_CONFIG).is_file():
+        lines.append(
+            f"  1. cp {FILESYSTEM_CONFIG_EXAMPLE.as_posix()} {FILESYSTEM_CONFIG.as_posix()}"
+            "   (then point sources.roots at your documents)"
+        )
+        lines.append(f"  2. {run_all}   (starts every service; keep it running)")
+    else:
+        lines.append(f"  {run_all}   (starts every service; keep it running)")
+    return lines
+
+
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
@@ -430,12 +508,15 @@ def main(argv: list[str] | None = None) -> int:
 
     setup = Setup(args, profile_id, phases)
     info(f"phases: {', '.join(phases) or '(none)'}")
+    if not setup.preflight_ollama():
+        return 1
     for phase in phases:
         info(f"--- {phase}")
         if not getattr(setup, f"phase_{phase}")():
             err(f"phase {phase} failed; stopping")
             return 1
-    info("done. See docs/deployment.md to run the services.")
+    for line in closing_lines(profile_id, dry_run=args.dry_run):
+        info(line)
     return 0
 
 

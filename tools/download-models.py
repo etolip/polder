@@ -25,7 +25,8 @@ Licenses: every entry names its license. Entries with a ``license_warning``
 Kinds: ``gguf`` files are fetched over HTTPS from huggingface.co at the pinned
 revision. ``hf`` snapshots are fetched into the Hugging Face cache through
 ``huggingface_hub`` (installed with the local-models, local-embeddings, or model
-extras). ``ollama`` tags are pulled by ``tools/setup-ollama.py``.
+extras); an entry's ``allow_patterns`` limits the download to the files a service
+loads. ``ollama`` tags are pulled by ``tools/setup-ollama.py``.
 
 Gated repositories need ``HF_TOKEN`` in the environment; it is sent to
 huggingface.co only, never to the download CDN it redirects to.
@@ -73,6 +74,8 @@ class ModelEntry:
     license_warning: str | None = None
     license_note: str | None = None
     profiles: tuple[str, ...] = ()
+    allow_patterns: tuple[str, ...] = ()
+    cache_ref: str | None = None
 
     @property
     def restricted(self) -> bool:
@@ -118,6 +121,17 @@ def parse_entry(raw: Any, root: Path = REPO_ROOT) -> ModelEntry:
         if not SHA256_RE.match(sha256):
             raise ModelConfigError(f"{name}: sha256 must be 64 hex characters or null")
 
+    patterns = raw.get("allow_patterns") or []
+    if not isinstance(patterns, list) or not all(
+        isinstance(item, str) and item.strip() for item in patterns
+    ):
+        raise ModelConfigError(f"{name}: allow_patterns must be a list of non-empty strings")
+    cache_ref = _optional_str(raw.get("cache_ref"))
+    if (patterns or cache_ref) and kind != "hf":
+        raise ModelConfigError(f"{name}: allow_patterns and cache_ref apply to hf entries only")
+    if cache_ref and not _optional_str(raw.get("revision")):
+        raise ModelConfigError(f"{name}: cache_ref needs a pinned `revision`")
+
     target: Path | None = None
     filename = _optional_str(raw.get("filename")) or ""
     if kind == "gguf":
@@ -141,6 +155,8 @@ def parse_entry(raw: Any, root: Path = REPO_ROOT) -> ModelEntry:
         license_warning=_optional_str(raw.get("license_warning")),
         license_note=_optional_str(raw.get("license_note")),
         profiles=tuple(str(p) for p in (raw.get("profiles") or [])),
+        allow_patterns=tuple(item.strip() for item in patterns),
+        cache_ref=cache_ref,
     )
 
 
@@ -343,8 +359,14 @@ def download_hf(entry: ModelEntry) -> bool:
             file=sys.stderr,
         )
         return False
-    print(f"[download] {entry.name}: snapshot {entry.repo_id}@{entry.revision or 'main'}")
-    snapshot_download(repo_id=entry.repo_id, revision=entry.revision)
+    scope = f" ({len(entry.allow_patterns)} files)" if entry.allow_patterns else ""
+    print(f"[download] {entry.name}: snapshot {entry.repo_id}@{entry.revision or 'main'}{scope}")
+    snapshot_download(
+        repo_id=entry.repo_id,
+        revision=entry.revision,
+        allow_patterns=list(entry.allow_patterns) or None,
+    )
+    record_cache_ref(entry)
     return True
 
 
@@ -357,11 +379,41 @@ def hf_cache_dir() -> Path:
     return Path.home() / ".cache" / "huggingface" / "hub"
 
 
+def _hf_repo_dir(entry: ModelEntry) -> Path:
+    return hf_cache_dir() / ("models--" + entry.repo_id.replace("/", "--"))
+
+
+def record_cache_ref(entry: ModelEntry) -> None:
+    """Point ``refs/<cache_ref>`` of the Hugging Face cache at the pinned revision.
+
+    A download by commit hash leaves no branch record, and an offline load by model
+    name (no revision, so ``main``) can only resolve a branch through that record.
+    """
+    if not entry.cache_ref or not entry.revision:
+        return
+    ref_path = _hf_repo_dir(entry) / "refs" / entry.cache_ref
+    ref_path.parent.mkdir(parents=True, exist_ok=True)
+    if not ref_path.is_file() or ref_path.read_text(encoding="utf-8").strip() != entry.revision:
+        ref_path.write_text(entry.revision, encoding="utf-8")
+
+
 def hf_snapshot_present(entry: ModelEntry) -> bool:
-    repo_dir = hf_cache_dir() / ("models--" + entry.repo_id.replace("/", "--"))
-    snapshots = repo_dir / "snapshots"
+    """Whether the pinned snapshot is cached, with every file named in ``allow_patterns``."""
+    snapshots = _hf_repo_dir(entry) / "snapshots"
     if entry.revision:
-        return (snapshots / entry.revision).is_dir()
+        snapshot = snapshots / entry.revision
+        if not snapshot.is_dir():
+            return False
+        # Plain file names can be checked; glob patterns cannot be told apart from a miss.
+        named = [item for item in entry.allow_patterns if not set(item) & set("*?[")]
+        if not all((snapshot / item).exists() for item in named):
+            return False
+        if entry.cache_ref:
+            ref_path = _hf_repo_dir(entry) / "refs" / entry.cache_ref
+            return ref_path.is_file() and ref_path.read_text(encoding="utf-8").strip() == (
+                entry.revision
+            )
+        return True
     return snapshots.is_dir() and any(snapshots.iterdir())
 
 

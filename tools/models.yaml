@@ -17,6 +17,15 @@
 #   repo_id         Hugging Face repository, or the Ollama tag for kind ollama
 #   filename        file inside the repository (gguf only)
 #   revision        repository commit to download from (gguf, hf); null = main
+#   allow_patterns  hf only: download just the repository files matching these
+#                   glob patterns instead of the whole repository (empty or absent
+#                   = everything). Patterns match the repository path, so a bare
+#                   `tokenizer.json` does not match `onnx/tokenizer.json`.
+#   cache_ref       hf only: also record this branch name in the local Hugging
+#                   Face cache as pointing at the pinned `revision`. A consumer
+#                   that loads the model by name without a revision resolves
+#                   `main` offline through that record; a download by commit
+#                   hash does not create it. Needs `revision`.
 #   target_path     where the file lands, relative to the repository root (gguf)
 #   sha256          pinned SHA256 of the file (gguf), or null when the kind has
 #                   no single file to pin. A gguf entry with sha256: null is
@@ -64,13 +73,36 @@ models:
   # sentence-transformers runs on Metal (embeddings.service_url: ""), and as the
   # fallback on machines whose shard rebuild normally uses the embedding server.
   # Needs the local-models / local-embeddings extras.
+  # The agents load "BAAI/bge-m3" by name without a revision, hence `cache_ref: main`.
   - name: bge-m3
     kind: hf
     repo_id: BAAI/bge-m3
     revision: "5617a9f61b028005a4858fdac845db406aefb181"
+    cache_ref: main
     sha256: null
     license: MIT
     profiles: [apple-silicon-36gb, strix-halo-128gb]
+
+  # Only the tokenizer files of the same bge-m3 revision (about 22 MB, no weights).
+  # The shard rebuild encodes through the shared embedding server (`service_for_rebuild`),
+  # but the indexer still loads the model's own tokenizer to cut every chunk at the exact
+  # token window, and refuses to index without it. The indexer runs with HF_HUB_OFFLINE=1
+  # and loads "BAAI/bge-m3" without a revision, hence `cache_ref: main`. Machines that
+  # download the full `bge-m3` snapshot above already have these files.
+  - name: bge-m3-tokenizer
+    kind: hf
+    repo_id: BAAI/bge-m3
+    revision: "5617a9f61b028005a4858fdac845db406aefb181"
+    allow_patterns:
+      - config.json
+      - tokenizer.json
+      - tokenizer_config.json
+      - special_tokens_map.json
+      - sentencepiece.bpe.model
+    cache_ref: main
+    sha256: null
+    license: MIT
+    profiles: [cpu-16gb]
 
   # --- Answer synthesis (QA) ------------------------------------------------------
   # Served by the strict and general inference tiers (llama-server on :8005 and
@@ -89,10 +121,21 @@ models:
 
   # --- Rerank ---------------------------------------------------------------------
   # Default cross-encoder of services/rerank (rerank.modelName in polder.yaml).
+  # The repository also holds the same weights as pytorch_model.bin, ONNX, and OpenVINO
+  # exports (about 3.7 GiB in all). The service loads them through sentence-transformers
+  # with torch, which reads model.safetensors, so only that format (about 450 MB with the
+  # config and tokenizer files) is fetched.
   - name: mmarco-mminilmv2-l12-h384
     kind: hf
     repo_id: cross-encoder/mmarco-mMiniLMv2-L12-H384-v1
     revision: "1427fd652930e4ba29e8149678df786c240d8825"
+    allow_patterns:
+      - config.json
+      - model.safetensors
+      - tokenizer.json
+      - tokenizer_config.json
+      - special_tokens_map.json
+      - sentencepiece.bpe.model
     sha256: null
     license: Apache-2.0
     license_note: >-

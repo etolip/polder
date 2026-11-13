@@ -244,3 +244,139 @@ def test_only_selects_exact_names(tmp_path):
     assert [e.name for e in dm.select_entries(entries, "", ["b"])] == ["b"]
     with pytest.raises(dm.ModelConfigError, match="unknown"):
         dm.select_entries(entries, "", ["c"])
+
+
+# ---------------------------------------------------------------------------
+# Hugging Face snapshots: file filter, cache ref, committed inventory
+# ---------------------------------------------------------------------------
+
+REVISION = "5617a9f61b028005a4858fdac845db406aefb181"
+
+
+def _hf(**overrides):
+    raw = {
+        "name": "tok",
+        "kind": "hf",
+        "repo_id": "example/model",
+        "revision": REVISION,
+        "license": "MIT",
+        "allow_patterns": ["tokenizer.json", "config.json"],
+        "cache_ref": "main",
+    }
+    raw.update(overrides)
+    return dm.parse_entry(raw, ROOT)
+
+
+def _fake_hub(monkeypatch, calls):
+    """Stand in for huggingface_hub so nothing is fetched."""
+    module = type(sys)("huggingface_hub")
+    module.snapshot_download = lambda **kwargs: calls.append(kwargs)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", module)
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+
+
+def test_hf_download_is_limited_to_the_allowed_files(tmp_path, monkeypatch):
+    calls: list[dict] = []
+    _fake_hub(monkeypatch, calls)
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+
+    assert dm.download_hf(_hf())
+
+    assert calls == [
+        {
+            "repo_id": "example/model",
+            "revision": REVISION,
+            "allow_patterns": ["tokenizer.json", "config.json"],
+        }
+    ]
+
+
+def test_hf_download_without_patterns_fetches_the_whole_repository(tmp_path, monkeypatch):
+    calls: list[dict] = []
+    _fake_hub(monkeypatch, calls)
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+
+    assert dm.download_hf(_hf(allow_patterns=[], cache_ref=None))
+
+    assert calls[0]["allow_patterns"] is None
+
+
+def test_cache_ref_lets_an_offline_load_by_name_find_the_pinned_snapshot(tmp_path, monkeypatch):
+    calls: list[dict] = []
+    _fake_hub(monkeypatch, calls)
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+
+    dm.download_hf(_hf())
+
+    ref = tmp_path / "models--example--model" / "refs" / "main"
+    assert ref.read_text(encoding="utf-8") == REVISION
+
+
+def test_a_stale_cache_ref_is_moved_to_the_pinned_revision(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+    ref = tmp_path / "models--example--model" / "refs" / "main"
+    ref.parent.mkdir(parents=True)
+    ref.write_text("0" * 40, encoding="utf-8")
+
+    dm.record_cache_ref(_hf())
+
+    assert ref.read_text(encoding="utf-8") == REVISION
+
+
+def test_verify_needs_the_named_files_and_the_cache_ref(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+    entry = _hf()
+    snapshot = tmp_path / "models--example--model" / "snapshots" / REVISION
+    snapshot.mkdir(parents=True)
+    (snapshot / "tokenizer.json").write_text("{}", encoding="utf-8")
+    assert not dm.hf_snapshot_present(entry), "config.json is missing"
+
+    (snapshot / "config.json").write_text("{}", encoding="utf-8")
+    assert not dm.hf_snapshot_present(entry), "refs/main is missing"
+
+    dm.record_cache_ref(entry)
+    assert dm.hf_snapshot_present(entry)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"kind": "gguf", "filename": "m.gguf", "target_path": "models/m.gguf"},
+        {"allow_patterns": "tokenizer.json"},
+        {"revision": None},
+    ],
+)
+def test_filter_and_cache_ref_are_validated(overrides):
+    with pytest.raises(dm.ModelConfigError):
+        _hf(**overrides)
+
+
+def _committed():
+    return {e.name: e for e in dm.load_entries(TOOLS_DIR / "models.yaml", ROOT)}
+
+
+def test_the_quickstart_profile_downloads_the_bge_m3_tokenizer_only():
+    """cpu-16gb indexes with service_for_rebuild, and the indexer still loads the tokenizer."""
+    entries = _committed()
+    tokenizer = entries["bge-m3-tokenizer"]
+    full = entries["bge-m3"]
+
+    assert tokenizer.wanted_by("cpu-16gb")
+    assert tokenizer.repo_id == full.repo_id
+    assert tokenizer.revision == full.revision, "same pinned revision as the full snapshot"
+    assert tokenizer.cache_ref == "main"
+    assert "tokenizer.json" in tokenizer.allow_patterns
+    weights = (".bin", ".safetensors", ".onnx", ".pt")
+    assert not any(pattern.endswith(weights) for pattern in tokenizer.allow_patterns)
+    selected = {e.name for e in dm.select_entries(list(entries.values()), "cpu-16gb")}
+    assert "bge-m3-tokenizer" in selected
+    assert "bge-m3" not in selected, "the 2.3 GB weights stay out of the quickstart"
+
+
+def test_the_reranker_download_is_one_weight_format_and_the_tokenizer_files():
+    reranker = _committed()["mmarco-mminilmv2-l12-h384"]
+
+    assert reranker.revision, "keeps the revision pin"
+    assert "model.safetensors" in reranker.allow_patterns
+    assert "pytorch_model.bin" not in reranker.allow_patterns
+    assert not any(p.startswith(("onnx", "openvino")) or "*" in p for p in reranker.allow_patterns)

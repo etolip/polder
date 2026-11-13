@@ -1,0 +1,208 @@
+"""Tests for tools/setup.py: the Ollama pre-flight, the dry run, and the closing lines.
+
+Offline: no command runs, no daemon is contacted; everything the script would reach is replaced.
+
+    uv run pytest tools/tests/test_setup.py -q
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+TOOLS_DIR = Path(__file__).resolve().parent.parent
+
+
+def _load_setup():
+    if "polder_setup" in sys.modules:
+        return sys.modules["polder_setup"]
+    if str(TOOLS_DIR) not in sys.path:
+        sys.path.insert(0, str(TOOLS_DIR))
+    spec = importlib.util.spec_from_file_location("polder_setup", TOOLS_DIR / "setup.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+setup = _load_setup()
+
+
+@pytest.fixture(autouse=True)
+def _no_process(monkeypatch):
+    """Whatever a test forgets to replace must not start a process."""
+
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("setup must not run a command in a unit test")
+
+    monkeypatch.setattr(setup.subprocess, "run", refuse)
+    monkeypatch.delenv(setup.ENV_PROFILE, raising=False)
+
+
+# ---------------------------------------------------------------------------
+# Ollama pre-flight
+# ---------------------------------------------------------------------------
+
+
+def test_a_daemon_that_answers_needs_no_binary_on_path():
+    assert setup.ollama_problem("http://127.0.0.1:11434", binary=None, reachable=True) is None
+
+
+def test_an_installed_but_stopped_ollama_is_told_to_start():
+    problem = setup.ollama_problem(
+        "http://127.0.0.1:11434", binary="/usr/bin/ollama", reachable=False
+    )
+
+    assert problem is not None
+    assert "\n" not in problem
+    assert "ollama serve" in problem
+    assert "http://127.0.0.1:11434" in problem
+
+
+def test_a_missing_ollama_is_told_to_install():
+    problem = setup.ollama_problem("http://127.0.0.1:11434", binary=None, reachable=False)
+
+    assert problem is not None
+    assert "\n" not in problem
+    assert "https://ollama.com" in problem
+
+
+def _args(**overrides):
+    values = {
+        "with_ollama": True,
+        "dry_run": False,
+        "extra": [],
+        "locked": False,
+        "accept_license": [],
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def _preflight(args, *, binary, models, phases=("models", "ollama")):
+    probed: list[str] = []
+
+    def probe(host, timeout=10.0):
+        probed.append(host)
+        return models
+
+    instance = setup.Setup(args, "cpu-16gb", phases)
+    ok = instance.preflight_ollama(which=lambda _name: binary, installed_models=probe)
+    return ok, probed
+
+
+def test_preflight_fails_when_the_daemon_is_down(capsys):
+    ok, probed = _preflight(_args(), binary="/usr/bin/ollama", models=None)
+
+    assert not ok
+    assert probed == ["http://127.0.0.1:11434"]
+    err = capsys.readouterr().err.strip().splitlines()
+    assert len(err) == 1
+    assert "ollama serve" in err[0]
+
+
+def test_preflight_passes_when_the_daemon_answers():
+    ok, _ = _preflight(_args(), binary=None, models=["qwen3:4b"])
+
+    assert ok
+
+
+def test_preflight_is_silent_without_with_ollama():
+    ok, probed = _preflight(_args(with_ollama=False), binary=None, models=None)
+
+    assert ok
+    assert probed == []
+
+
+def test_preflight_is_skipped_when_the_ollama_phase_is_not_selected():
+    ok, probed = _preflight(_args(), binary=None, models=None, phases=("models",))
+
+    assert ok
+    assert probed == []
+
+
+def test_a_dry_run_does_not_probe_the_daemon(capsys):
+    ok, probed = _preflight(_args(dry_run=True), binary=None, models=None)
+
+    assert ok
+    assert probed == []
+    assert "would check" in capsys.readouterr().out
+
+
+def test_nothing_downloads_when_ollama_is_not_running(monkeypatch, capsys):
+    """The check comes before every phase, the model and llama.cpp downloads included."""
+    started: list[str] = []
+    monkeypatch.setattr(setup, "find_uv", lambda: "/usr/bin/uv")
+    monkeypatch.setattr(
+        setup.Runner, "run", lambda self, cmd, env=None: started.append(cmd[0]) or 0
+    )
+    monkeypatch.setattr(setup.shutil, "which", lambda _name: "/usr/bin/ollama")
+    monkeypatch.setattr(
+        setup,
+        "_load_tool",
+        lambda *_a: SimpleNamespace(
+            DEFAULT_HOST="http://127.0.0.1:11434", installed_models=lambda *_a, **_k: None
+        ),
+    )
+
+    rc = setup.main(["--profile", "cpu-16gb", "--with-ollama", "--only", "llama,models,ollama"])
+
+    assert rc == 1
+    assert started == []
+    assert "ollama serve" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Dry run and closing lines
+# ---------------------------------------------------------------------------
+
+
+def test_a_dry_run_shows_the_real_profile_probe_and_the_next_command(monkeypatch, capsys):
+    monkeypatch.setattr(setup, "find_uv", lambda: "/usr/bin/uv")
+
+    rc = setup.main(["--dry-run", "--profile", "cpu-16gb", "--only", "profile"])
+
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "<profile probe>" not in out
+    assert "polder_sdk.profile" in out
+    assert "load_profile" in out
+    assert "dry run: nothing was changed" in out
+    assert "tools/run-all.py --profile cpu-16gb" in out
+    assert "docs/deployment.md" not in out
+
+
+def test_the_closing_lines_name_the_profile_and_the_config_to_create(tmp_path):
+    lines = setup.closing_lines("strix-halo-128gb", root=tmp_path)
+
+    text = "\n".join(lines)
+    assert lines[0] == "done. Next:"
+    assert "cp agents/filesystem/config.example.yaml agents/filesystem/config.yaml" in text
+    assert "tools/run-all.py --profile strix-halo-128gb" in text
+    assert "<" not in text, "no placeholder may be left in the output"
+
+
+def test_an_existing_config_is_not_asked_for_again(tmp_path):
+    config = tmp_path / "agents" / "filesystem" / "config.yaml"
+    config.parent.mkdir(parents=True)
+    config.write_text("sources: {}\n", encoding="utf-8")
+
+    text = "\n".join(setup.closing_lines("cpu-16gb", root=tmp_path))
+
+    assert "cp " not in text
+    assert "tools/run-all.py --profile cpu-16gb" in text
+
+
+def test_without_a_profile_the_run_command_has_no_profile_flag(tmp_path):
+    text = "\n".join(setup.closing_lines("", root=tmp_path))
+
+    assert "tools/run-all.py" in text
+    assert "--profile" not in text
+
+
+def test_a_dry_run_says_nothing_was_changed(tmp_path):
+    assert "dry run" in setup.closing_lines("cpu-16gb", dry_run=True, root=tmp_path)[0]

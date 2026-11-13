@@ -219,6 +219,31 @@ def _migrate_metadata(settings: Any, domains: list[str]) -> None:
     )
 
 
+def _explain_preflight_failure(
+    exc: Exception, *, model: str, offline: str, profile: str
+) -> tuple[str, str | None]:
+    """One line of cause, and one command to run when there is one, for a failed preflight.
+
+    An ``OSError`` is how transformers reports a Hugging Face cache miss. The fix is the
+    setup-time download for the profile, never a download at runtime, so the command runs
+    from the repository root and leaves ``HF_HUB_OFFLINE`` alone.
+    """
+    first_line = (str(exc).splitlines() or [type(exc).__name__])[0][:200]
+    if isinstance(exc, OSError):
+        cause = (
+            f"Embedding model '{model}' cannot be loaded from the local Hugging Face cache "
+            f"(HF_HUB_OFFLINE={offline!r}); no shard was touched. {first_line}"
+        )
+        profile_arg = profile or "<your-profile>"
+        return cause, f"uv run python tools/download-models.py download --profile {profile_arg}"
+    # Not a cache miss: a broken install, a bad embeddings.device, out of memory, ...
+    cause = (
+        f"Embedding model '{model}' failed to load: {first_line} (no shard was touched). "
+        "Set logging.level to DEBUG in the agent configuration for the traceback."
+    )
+    return cause, None
+
+
 def main(argv: list[str] | None = None) -> None:
     """Rebuild the dirty (or the named) domain shards."""
     parser = argparse.ArgumentParser(
@@ -306,35 +331,23 @@ def main(argv: list[str] | None = None) -> None:
     # sentence-transformers model or on the shared embedding server, and
     # the decision is sticky for the process, so every shard below inherits it.
     # On a local cache-miss under HF_HUB_OFFLINE=1 every domain would otherwise
-    # fail with the same traceback wall; fail fast with one actionable message.
+    # fail with the same traceback wall; fail fast with one line of cause and
+    # one command. The traceback is logged at DEBUG only (logging.level: DEBUG).
     from polder_agent_filesystem.rag.embedder import get_corpus_embedder
 
     try:
         dim = get_corpus_embedder(settings.embeddings).dimension
     except Exception as e:
-        logger.error("Embedding model preflight failed: %s", e, exc_info=True)
-        if isinstance(e, OSError):
-            # HF hub cache-miss / download failure (transformers raises OSError)
-            offline = os.environ.get("HF_HUB_OFFLINE", "")
-            print(
-                f"[fatal] Embedding model '{settings.embeddings.model}' cannot be "
-                f"loaded (HF_HUB_OFFLINE={offline!r}); no shard was touched.\n"
-                "First run on this machine? Fetch the model into the Hugging Face "
-                "cache once, explicitly, with network access:\n"
-                "    (POSIX)      HF_HUB_OFFLINE=0 polder-filesystem-rebuild-index\n"
-                "    (PowerShell) $env:HF_HUB_OFFLINE='0'; polder-filesystem-rebuild-index\n"
-                "or set embeddings.service_url to use a shared embedding server."
-            )
-        else:
-            # Not a cache miss: broken install, a bad embeddings.device in the
-            # configuration, out of memory, ...: point at the real cause.
-            first_line = (str(e).splitlines() or [type(e).__name__])[0]
-            print(
-                f"[fatal] Embedding model '{settings.embeddings.model}' failed "
-                f"to load: {first_line}\n"
-                "Not an offline cache-miss — see the traceback above for the "
-                "actual cause; no shard was touched."
-            )
+        cause, command = _explain_preflight_failure(
+            e,
+            model=settings.embeddings.model,
+            offline=os.environ.get("HF_HUB_OFFLINE", ""),
+            profile=os.environ.get("POLDER_PROFILE", ""),
+        )
+        logger.error("[fatal] %s", cause)
+        logger.debug("Embedding model preflight traceback", exc_info=True)
+        if command:
+            print(command)
         db.close()
         sys.exit(1)
     logger.info("[preflight] embedding model ready (dim=%d)", dim)

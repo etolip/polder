@@ -1321,6 +1321,31 @@ def filter_services(
     return out
 
 
+def missing_config_file(
+    spec: dict[str, Any],
+    root: Path | None = None,
+    environ: Any = None,
+) -> str | None:
+    """The `requires_config` file a service still needs, or None when it can start.
+
+    An agent must not start on its `config.example.yaml`: its paths and sources are
+    placeholders, and the first start would fail or index nothing. A service with a
+    `requires_config` path (relative to the repository root) starts only when that file
+    exists, or when its `config_env` variable names a configuration of its own, as it
+    does for the agent itself. Services without the key are never held back.
+    """
+    required = str(spec.get("requires_config") or "").strip()
+    if not required:
+        return None
+    if (root or REPO_ROOT).joinpath(required).is_file():
+        return None
+    env_name = str(spec.get("config_env") or "").strip()
+    env = os.environ if environ is None else environ
+    if env_name and str(env.get(env_name, "")).strip():
+        return None
+    return required
+
+
 def let_services_exit(
     runners: list[Service],
     grace_s: float,
@@ -1438,6 +1463,17 @@ def run(
         except ValueError as exc:
             err(f"configuration problem: {exc}")
             return 1
+        # An agent without a configuration of its own would start on the example
+        # placeholders. Say which file to create and move on.
+        needed = missing_config_file(spec, environ={**os.environ, **(spec.get("env") or {})})
+        if needed:
+            info(
+                f"{name} skipped: {needed} does not exist; copy "
+                f"{Path(needed).with_name('config.example.yaml').as_posix()} to it, "
+                "edit it, and restart run-all to start this agent"
+            )
+            skipped.append(name)
+            continue
         # Something else already serves this port (for example the Ollama tray app):
         # leave it alone and do not supervise it either.
         if policy.skip_if_listening and is_listening(policy.skip_if_listening):
@@ -1456,7 +1492,7 @@ def run(
 
     if not runners:
         if skipped:
-            info("every selected service is already running elsewhere; nothing to start")
+            info("every selected service was skipped; nothing to start")
             return 0
         err("no service could be resolved; aborting")
         return 1
