@@ -82,7 +82,9 @@ This adds a `Signed-off-by: Your Name <you@example.com>` trailer. A pull request
 To fix a missing sign-off, run `git rebase --signoff upstream/develop` and force-push.
 
 If an AI assistant helped write your change, you are still the author who signs off. Review the
-change as carefully as you would your own code.
+change as carefully as you would your own code. Assistants follow [AGENTS.md](AGENTS.md); Claude
+Code also picks up the shared settings, skills, and subagents in `.claude/` (see
+[CLAUDE.md](CLAUDE.md)).
 
 ## Development setup
 
