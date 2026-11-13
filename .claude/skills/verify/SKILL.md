@@ -14,7 +14,7 @@ description: >
 
 ```bash
 git status --short
-git diff --stat develop...HEAD   # in a fork: upstream/develop...HEAD
+git diff --stat main...HEAD   # in a fork: upstream/main...HEAD
 ```
 
 | Touched | Run |

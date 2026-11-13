@@ -1,10 +1,10 @@
 ---
 name: release
 description: >
-  Prepare a release or hotfix branch per the Gitflow in CONTRIBUTING.md: version bump in every
-  package, changelog, and the merge and tag steps. For maintainers. Only runs when invoked as
+  Prepare a release, or a patch for an older release line, per the trunk-based model in
+  CONTRIBUTING.md: version bump in every package, changelog, and the merge and tag steps. For maintainers. Only runs when invoked as
   /release; never starts on its own.
-argument-hint: '[version, e.g. 0.2.0 or 0.1.1 for a hotfix]'
+argument-hint: '[version, e.g. 0.2.0 or 0.1.1 for a patch]'
 disable-model-invocation: true
 ---
 
@@ -16,8 +16,12 @@ the user before running it. Never push, tag, or merge without an explicit yes fo
 
 ## 1. Branch
 
-- Release: `release/X.Y` from an up-to-date `develop`.
-- Hotfix: `hotfix/X.Y.Z` from `main`.
+- Normal release: a short-lived `chore/release-X.Y.Z` branch from an up-to-date `main`
+  (`git switch main && git pull --ff-only`). There is no release branch.
+- Patch for an older release line: only then create `release/X.Y` from the tag of that line
+  (`git switch -c release/X.Y vX.Y.0`). The fix must already be on `main`; backport it with
+  `git cherry-pick -x <commit>` on a branch off `release/X.Y`, and branch the version bump off
+  `release/X.Y` as well.
 
 Check `git status` first; the working tree must be clean.
 
@@ -44,12 +48,15 @@ file with `uv lock` and check that the diff only changes Polder package versions
 ## 4. Verify and commit
 
 Run `/verify` with every check, including `uv run mkdocs build --strict`. Commit as
-`chore(release): X.Y.Z` with `git commit -s`.
+`chore(release): X.Y.Z` with `git commit -s`; the pull request title is the same.
 
 ## 5. Hand over
 
 Give the maintainer the remaining steps, in order, without running them:
 
-1. Open a pull request from the release branch into `main` (merge commit, not squash).
-2. After the merge, tag `vX.Y.Z` on `main` and push the tag.
-3. Merge the release branch back into `develop`.
+1. Open a pull request titled `chore(release): X.Y.Z` into `main` (or into `release/X.Y` for a
+   patch). It is squash-merged.
+2. After the merge, update the target branch and check that `git log -1 --format=%s` reads
+   `chore(release): X.Y.Z`. Then tag that commit and push the tag:
+   `git tag -a vX.Y.Z -m "Polder X.Y.Z" && git push origin vX.Y.Z`. The tag uses the SemVer form
+   (`v0.2.0-alpha.1`).

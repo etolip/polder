@@ -8,7 +8,7 @@ This roadmap describes intent, not commitments. Discuss changes in
 **Goal:** a new user can run Polder on a laptop from the README alone, index a folder of
 documents, and chat with cited answers.
 
-- [x] Repository skeleton: license, governance, Gitflow, CI, security scanning, docs site
+- [x] Repository skeleton: license, governance, branch model, CI, security scanning, docs site
 - [x] `polder-sdk` core modules: system profiles, device detection, inference and embedding
       clients, VLM OCR, chunking, retrieval helpers, shard metadata and reuse, media store,
       locale catalogs, platform config

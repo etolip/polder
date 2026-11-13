@@ -5,13 +5,13 @@ reports seriously.
 
 ## Supported versions
 
-Polder is pre-alpha. Until v1.0.0, only the latest release and the `develop` branch receive
+Polder is pre-alpha. Until v1.0.0, only the latest release and the `main` branch receive
 security fixes.
 
 | Version | Supported |
 |---|---|
 | latest `0.x` release | ✅ |
-| `develop` | ✅ |
+| `main` | ✅ |
 | older releases | ❌ |
 
 ## Reporting a vulnerability

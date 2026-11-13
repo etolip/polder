@@ -24,7 +24,7 @@ shared configuration in `.claude/` and how to use it.
 | `/verify` | Run the checks that apply to the current change and report what ran and what did not |
 | `/add-agent` | Add a data-source agent, including the platform wiring that is still manual |
 | `/add-profile` | Add or change a system profile and validate it |
-| `/release` | Cut a release or hotfix per the Gitflow in `CONTRIBUTING.md` (maintainers, manual only) |
+| `/release` | Cut a release, or patch an older release line, per `CONTRIBUTING.md` (maintainers, manual only) |
 
 Run `/verify` before you report any change as done.
 

@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         A system profile is a sparse overlay that tunes runtimes, models, and batch sizes for a
-        hardware class. See [Adding a system profile](https://github.com/polder-ai/polder/blob/develop/CONTRIBUTING.md#adding-a-system-profile).
+        hardware class. See [Adding a system profile](https://github.com/polder-ai/polder/blob/main/CONTRIBUTING.md#adding-a-system-profile).
         Please don't include machine names, hostnames, or personal paths.
   - type: input
     id: hardware

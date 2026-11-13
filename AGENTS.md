@@ -37,7 +37,8 @@ applies here too.
 - Tests run offline. Mock HTTP, use temporary directories, and never require downloaded models.
 - Commit messages follow Conventional Commits and carry a DCO sign-off (`git commit -s`).
 - Documentation is written in US English.
-- Gitflow: branch from `develop`, open PRs against `develop`.
+- Trunk-based development: branch from `main` (`feature/*`, `fix/*`, `docs/*`, `ci/*`) and open PRs
+  against `main`. See [CONTRIBUTING.md](CONTRIBUTING.md#branching-model-trunk-based).
 - Commit or push only when asked. Before a destructive git command (`reset --hard`, `clean`,
   `checkout -- .`), read `git status`: uncommitted work may belong to someone else.
 

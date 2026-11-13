@@ -2,7 +2,7 @@ site_name: Polder
 site_description: Local-first, self-hosted AI platform. Reclaim your AI from the cloud.
 repo_url: https://github.com/polder-ai/polder
 repo_name: polder-ai/polder
-edit_uri: edit/develop/docs/
+edit_uri: edit/main/docs/
 copyright: Copyright 2026 The Polder Authors. Licensed under Apache-2.0.
 
 theme:
@@ -42,6 +42,7 @@ nav:
       - adr/0002-apache-2-license-and-dco.md
       - adr/0003-gitflow-branching-model.md
       - adr/0004-monorepo-with-uv-and-pnpm.md
+      - adr/0005-trunk-based-development.md
 
 markdown_extensions:
   - admonition
