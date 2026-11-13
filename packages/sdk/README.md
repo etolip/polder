@@ -3,7 +3,7 @@
 Shared Python library for Polder agents and services.
 
 > [!NOTE]
-> Pre-alpha. Module APIs may still change before v0.1.0.
+> Alpha. Module APIs may still change before v0.1.0.
 
 ## Install
 

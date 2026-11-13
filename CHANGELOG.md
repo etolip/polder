@@ -18,6 +18,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The filesystem agent indexes `.txt` and `.md` files and logs one line per scan for files it
   skipped because of an unsupported extension.
 - `tools/setup.py` creates `agents/filesystem/config.yaml` from the example when it is missing.
+- A first-answer tutorial, a troubleshooting page keyed by the messages you see, and a page on
+  what setup downloads and creates and where it lands. The README quickstart is the short version
+  of the tutorial.
 
 ### Changed
 
@@ -27,6 +30,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - CI, security, and Scorecard workflows target `main` and `release/**`. All actions are pinned to
   commit SHAs, and Dependabot runs monthly with grouped minor and patch updates and a seven-day
   cooldown.
+- The documentation says "alpha" instead of "pre-alpha", separates what works today from the goal
+  in the README principles and the roadmap, and no longer lists CI as done.
 
 ### Fixed
 
@@ -43,6 +48,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and no longer suggests a download at runtime.
 - The DCO check no longer fails Dependabot pull requests, and it rejects an empty author email.
   Scorecard and the scheduled CodeQL run are limited to the canonical, public repository.
+- On Windows, setup's closing lines start run-all through `uv run`, and run-all's pnpm hint names
+  the setup phase that exists (`--only node`).
 
 ## [0.1.0-alpha.1] - 2026-11-04
 

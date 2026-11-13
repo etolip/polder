@@ -541,7 +541,7 @@ def _uv_missing_hint() -> str:
 _PNPM_MISSING_HINT = (
     "pnpm not found on PATH. If Node is managed by fnm or nvm, activate it first (for "
     "example `fnm use 24`); then `corepack enable` (or `npm i -g pnpm`), or run "
-    "`python tools/setup.py --only pnpm`"
+    "`python3 tools/setup.py --only node`"
 )
 
 

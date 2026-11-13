@@ -123,7 +123,7 @@ models:
   # Default cross-encoder of services/rerank (rerank.modelName in polder.yaml).
   # The repository also holds the same weights as pytorch_model.bin, ONNX, and OpenVINO
   # exports (about 3.7 GiB in all). The service loads them through sentence-transformers
-  # with torch, which reads model.safetensors, so only that format (about 450 MB with the
+  # with torch, which reads model.safetensors, so only that format (about 490 MB with the
   # config and tokenizer files) is fetched.
   - name: mmarco-mminilmv2-l12-h384
     kind: hf

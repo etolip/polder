@@ -43,8 +43,9 @@ Optional extras of `polder-agent-filesystem`:
 > combined work subject to the AGPL. It is never installed by default; only enable it if that
 > license works for your deployment.
 
-Runtime services, all local: [Ollama](https://ollama.com) with the classifier model
-(`ollama pull qwen3:14b`), an OpenAI-compatible inference server for `/ask`, and either the
+Runtime services, all local: [Ollama](https://ollama.com) with the classifier model that the
+profile names (`qwen3:14b` by default, `qwen3:4b` on `cpu-16gb`; `tools/setup.py --with-ollama`
+pulls it), an OpenAI-compatible inference server for `/ask`, and either the
 shared embedding server or the `local-embeddings` extra. Fetch models explicitly; at runtime the
 agent sets `HF_HUB_OFFLINE=1`.
 

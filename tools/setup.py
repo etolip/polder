@@ -507,8 +507,9 @@ def closing_lines(
     With ``config_created`` the filesystem config was just written from the example, so no
     ``cp`` step is shown; a dry run never shows it either, because a real run creates the file.
     """
-    python = "python" if os.name == "nt" else "python3"
-    run_all = f"{python} tools/run-all.py"
+    # On Windows run-all does not re-run itself with the workspace interpreter (see its
+    # _ensure_dependencies), so a bare `python` would stop on the missing PyYAML.
+    run_all = "uv run python tools/run-all.py" if os.name == "nt" else "python3 tools/run-all.py"
     if profile_id:
         run_all += f" --profile {profile_id}"
     lines = ["dry run: nothing was changed. After a real run, next:" if dry_run else "done. Next:"]

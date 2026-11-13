@@ -325,3 +325,11 @@ def test_main_in_a_dry_run_leaves_the_checkout_alone(tmp_path, monkeypatch, caps
     assert rc == 0
     assert not (root / setup.FILESYSTEM_CONFIG).exists()
     assert "would create" in capsys.readouterr().out
+
+
+def test_the_closing_lines_on_windows_run_run_all_through_uv(tmp_path, monkeypatch):
+    # On Windows run-all does not re-run itself with the workspace interpreter, so a bare
+    # `python tools/run-all.py` stops on the missing PyYAML.
+    monkeypatch.setattr(setup.os, "name", "nt")
+    text = "\n".join(setup.closing_lines("cpu-16gb", root=tmp_path))
+    assert "uv run python tools/run-all.py --profile cpu-16gb" in text
