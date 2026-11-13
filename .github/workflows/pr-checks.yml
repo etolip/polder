@@ -26,24 +26,50 @@ jobs:
     name: DCO sign-off
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Check every commit is signed off
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          # Dependabot signs off with an address that differs from its author address. The job
+          # always runs, so nothing is skipped as a whole. One commit is exempt only when all of
+          # this holds: GitHub reports Dependabot as the pull request author, the commit is
+          # authored by Dependabot's address, GitHub is the committer, and GitHub verified the
+          # signature. A commit that a person pushes to a Dependabot branch is checked as usual.
+          dependabot_email='49699333+dependabot[bot]@users.noreply.github.com'
+          is_dependabot_commit() {
+            local sha=$1
+            [[ "$PR_AUTHOR" == 'dependabot[bot]' ]] || return 1
+            [[ "$(git log -1 --format='%ae' "$sha")" == "$dependabot_email" ]] || return 1
+            [[ "$(git log -1 --format='%ce' "$sha")" == 'noreply@github.com' ]] || return 1
+            [[ "$(gh api "repos/${REPO}/commits/${sha}" --jq '.commit.verification.verified')" == 'true' ]]
+          }
           missing=0
           for sha in $(git rev-list --no-merges "$BASE..$HEAD"); do
+            if is_dependabot_commit "$sha"; then
+              continue
+            fi
             author_email=$(git log -1 --format='%ae' "$sha")
+            if [[ -z "$author_email" ]]; then
+              echo "::error::Commit $(git log -1 --format='%h' "$sha") has an empty author email."
+              missing=1
+              continue
+            fi
             signoffs=$(git log -1 --format='%(trailers:key=Signed-off-by,valueonly)' "$sha")
             if ! grep -qiF "<${author_email}>" <<< "$signoffs"; then
-              echo "::error::Commit $(git log -1 --format='%h %s' "$sha") has no Signed-off-by matching its author."
+              echo "::error::Commit $(git log -1 --format='%h' "$sha") has no Signed-off-by matching its author."
               missing=1
             fi
           done
           if [[ $missing -ne 0 ]]; then
-            echo "Fix with: git rebase --signoff origin/develop && git push --force-with-lease"
+            echo "Fix with: git rebase --signoff origin/${BASE_REF} && git push --force-with-lease"
             exit 1
           fi

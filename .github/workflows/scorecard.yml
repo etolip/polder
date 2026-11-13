@@ -1,5 +1,6 @@
 name: OpenSSF Scorecard
 
+# Scorecard publishes results for the default branch only, so this triggers on main and a schedule.
 on:
   push:
     branches: [main]
@@ -7,25 +8,31 @@ on:
     - cron: "41 5 * * 1" # weekly, Monday 05:41 UTC
   workflow_dispatch:
 
-permissions: read-all
+permissions: {}
 
 jobs:
   analysis:
     name: Scorecard analysis
-    if: ${{ !github.event.repository.private }}
+    # Run in the canonical repository only (not on forks), and only once it is public. The
+    # schedule event carries no payload, so `github.event.repository.private` is empty there
+    # and cannot guard a scheduled run. A maintainer sets the repository variable
+    # REPOSITORY_IS_PUBLIC to `true` when the repository becomes public.
+    if: ${{ github.repository == 'polder-ai/polder' && vars.REPOSITORY_IS_PUBLIC == 'true' }}
     runs-on: ubuntu-latest
     permissions:
+      contents: read
+      actions: read
       security-events: write
       id-token: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
-      - uses: ossf/scorecard-action@v2.4.0
+      - uses: ossf/scorecard-action@fa7117db83c52d787ae5a89f350999701505d78e # v2.5.0
         with:
           results_file: results.sarif
           results_format: sarif
           publish_results: true
-      - uses: github/codeql-action/upload-sarif@v3
+      - uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
         with:
           sarif_file: results.sarif

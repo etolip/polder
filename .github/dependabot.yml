@@ -1,34 +1,41 @@
 version: 2
+# Version updates run monthly and are grouped per ecosystem (minor and patch together; major
+# updates arrive as separate pull requests). Security updates are not affected by the schedule.
+# A release must be at least a week old before a version update proposes it (cooldown).
+# Pull requests target the default branch, so no target-branch is set.
 updates:
   - package-ecosystem: uv
     directory: "/"
-    target-branch: develop
     schedule:
-      interval: weekly
+      interval: monthly
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: "build(deps)"
     groups:
-      python-dev-tools:
-        dependency-type: development
+      python-minor-patch:
+        update-types: ["minor", "patch"]
 
   - package-ecosystem: npm
     directory: "/"
-    target-branch: develop
     schedule:
-      interval: weekly
+      interval: monthly
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: "build(deps)"
     groups:
-      typescript-tooling:
-        patterns: ["typescript", "vitest", "@types/*"]
+      npm-minor-patch:
+        update-types: ["minor", "patch"]
 
   - package-ecosystem: github-actions
     directory: "/"
-    target-branch: develop
     schedule:
-      interval: weekly
+      interval: monthly
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: "ci(deps)"
     groups:
-      actions:
-        patterns: ["*"]
+      actions-minor-patch:
+        update-types: ["minor", "patch"]
