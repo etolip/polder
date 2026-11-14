@@ -1015,6 +1015,17 @@ describe('loadConfig()', () => {
     ).toBe(elsewhere);
   });
 
+  it('reads api.webRoot against the project root; POLDER_API_WEB_ROOT wins', () => {
+    write('polder.yaml', 'api: {webRoot: build/web}\nidentity: {allowAnonymousIdentity: true}\n');
+    expect(loadConfig({ env: {}, cwd: dir, warn: quiet }).api.webRoot).toBe(
+      join(dir, 'build', 'web'),
+    );
+    const elsewhere = join(dir, 'elsewhere');
+    expect(
+      loadConfig({ env: { POLDER_API_WEB_ROOT: elsewhere }, cwd: dir, warn: quiet }).api.webRoot,
+    ).toBe(elsewhere);
+  });
+
   it('reads the top-level language, resolving ${VAR}; POLDER_LANGUAGE wins', () => {
     write(
       'polder.yaml',

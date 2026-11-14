@@ -9,6 +9,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- A per-user data directory. With `POLDER_DATA_DIR` set (the launcher will set it), setup,
+  run-all, the agents, and the API gateway keep everything they write in that one folder:
+  `config/` (`polder.yaml` is read from there first, and setup writes the filesystem agent's
+  `config.yaml` there), `models/` (GGUF files, with `HF_HOME` in `models/huggingface`),
+  `index/<agent>/` (each agent's database, index files, and media), `db/` (the gateway's
+  `threads.db`), and `logs/`. `polder_sdk.paths` resolves the layout and gives the OS default:
+  `~/Library/Application Support/Polder` on macOS, `%LOCALAPPDATA%\Polder` on Windows, and
+  `${XDG_DATA_HOME:-~/.local/share}/polder` on Linux. A Git checkout without the variable keeps
+  every path exactly as before. See [What lives where](docs/what-lives-where.md). Setup, run-all,
+  and the model download create the data directory and its folders owner-only and warn about a
+  config or models folder other users can write to; a relative path that would climb out of the
+  data directory is refused; and `tools/cleanup-models.py --apply` deletes only regular `.gguf`
+  files, never in your home folder or a filesystem root, and without asking only in a models
+  folder that `tools/download-models.py` marked with `.polder-models`.
+- `paths.modelsDir` in `polder.yaml`: an absolute folder for the models (and their Hugging Face
+  cache), for example on a larger disk. `tools/download-models.py`, `tools/run-all.py`, and
+  `tools/cleanup-models.py` follow it.
 - The assistant has a name, `Berta` by default, set with the new top-level `assistant` section of
   `polder.yaml` (`name`, and `gender`: `female`, `male`, or `neutral`, default `female`) or
   `POLDER_ASSISTANT_NAME` / `POLDER_ASSISTANT_GENDER`. The API gateway answers "what is your
@@ -23,28 +40,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `assistantName`, and the web app names the assistant in the identity answer. The gateway and
   fusion both refuse to start on an invalid name (more than 24 characters, or anything but
   letters, digits, spaces, and `. ' -`). The gender is never part of a prompt.
-### Changed
-
-- The API gateway serves the web app: open <http://127.0.0.1:3000>, one address for the app and
-  its API, instead of the `ng serve` development server on :4200. The gateway serves the build
-  from `api.webRoot` (default `apps/web/dist/web/browser`, override `POLDER_API_WEB_ROOT`) with a
-  strict Content-Security-Policy (`script-src 'self'`), `X-Content-Type-Options: nosniff`,
-  `Referrer-Policy: no-referrer`, and `X-Frame-Options: DENY`; hashed bundles are cached for a
-  year and `index.html` is revalidated on every load. Deep links fall back to `index.html`;
-  `/api/*` and `/healthz` are never shadowed. Without a build the gateway serves its API only,
-  as before.
-- `tools/run-all.py` builds the web app before it starts the services when the build is missing
-  or older than its sources, and no longer starts `ng serve`. The new `--dev` flag starts the
-  development server on :4200 (the `dev:` block in `tools/run-all.yaml`); `--skip-build` now
-  also skips the web build in the default mode.
-- The web app's theme bootstrap moved from an inline script in `index.html` to
-  `public/theme-init.js`, and the production build no longer inlines critical CSS (which added
-  an inline `onload` handler), so the app runs under `script-src 'self'`.
-- The web app calls the API on its own origin whenever the gateway (or a reverse proxy in front of
-  it) served the page, on any port; only a page from the development server on :4200 calls the
-  gateway on :3000.
-### Added
-
 - Filesystem classifier backend `openai` (`classifier.backend: openai`): the same prompt and
   JSON schema as the Ollama backend, sent to an OpenAI-compatible `/v1/chat/completions` server
   such as llama-server (`classifier.openai_base_url`, loopback only unless
@@ -66,9 +61,32 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Python package (default install and each optional extra) and every Node runtime dependency, with
   the packages whose license is unknown marked. A NOTICE paragraph says that Confluence and Jira
   are trademarks of their owners.
+- Architecture decision records 0006 to 0015 (status Proposed) for the beta: packaging and
+  desktop shell, per-user data directory, network policy and model provisioning, one inference
+  runtime, hardware detection and profile contract v2, settings store and local administrator,
+  branding and theme contract, assistant persona, signing and distribution, and the process
+  model and stop protocol. See `docs/adr/`.
 
 ### Changed
 
+- The API gateway serves the web app: open <http://127.0.0.1:3000>, one address for the app and
+  its API, instead of the `ng serve` development server on :4200. The gateway serves the build
+  from `api.webRoot` (default `apps/web/dist/web/browser`, override `POLDER_API_WEB_ROOT`) with a
+  strict Content-Security-Policy (`script-src 'self'`), `X-Content-Type-Options: nosniff`,
+  `Referrer-Policy: no-referrer`, and `X-Frame-Options: DENY`; hashed bundles are cached for a
+  year and `index.html` is revalidated on every load. Deep links fall back to `index.html`;
+  `/api/*` and `/healthz` are never shadowed. Without a build the gateway serves its API only,
+  as before.
+- `tools/run-all.py` builds the web app before it starts the services when the build is missing
+  or older than its sources, and no longer starts `ng serve`. The new `--dev` flag starts the
+  development server on :4200 (the `dev:` block in `tools/run-all.yaml`); `--skip-build` now
+  also skips the web build in the default mode.
+- The web app's theme bootstrap moved from an inline script in `index.html` to
+  `public/theme-init.js`, and the production build no longer inlines critical CSS (which added
+  an inline `onload` handler), so the app runs under `script-src 'self'`.
+- The web app calls the API on its own origin whenever the gateway (or a reverse proxy in front of
+  it) served the page, on any port; only a page from the development server on :4200 calls the
+  gateway on :3000.
 - The dependency review on pull requests now uses an explicit `allow-licenses` list instead of the
   deprecated `deny-licenses`, with PyMuPDF exempted by name because it only lives in an optional
   extra.

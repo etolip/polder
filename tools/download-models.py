@@ -30,6 +30,15 @@ loads. ``ollama`` tags are pulled by ``tools/setup-ollama.py``.
 
 Gated repositories need ``HF_TOKEN`` in the environment; it is sent to
 huggingface.co only, never to the download CDN it redirects to.
+
+Where models land: a relative ``target_path`` starts at the repository root, so in
+a checkout GGUF files go to ``models/``. With ``POLDER_DATA_DIR`` set, or
+``paths.modelsDir`` in ``polder.yaml``, a leading ``models/`` maps onto that models
+directory instead, and ``HF_HOME`` defaults to ``<models>/huggingface`` (an
+``HF_HOME`` already in the environment wins). See ``polder_sdk.paths``. A download
+creates that folder owner-only, leaves a ``.polder-models`` marker in it (the
+cleanup tool deletes unattended only in a marked folder), and warns when other
+users could write to it.
 """
 
 from __future__ import annotations
@@ -44,7 +53,7 @@ import urllib.request
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = REPO_ROOT / "tools" / "models.yaml"
@@ -98,8 +107,11 @@ def _optional_str(value: Any) -> str | None:
     return text or None
 
 
-def parse_entry(raw: Any, root: Path = REPO_ROOT) -> ModelEntry:
-    """Validate one ``models:`` item."""
+def parse_entry(raw: Any, root: Path = REPO_ROOT, models_dir: Path | None = None) -> ModelEntry:
+    """Validate one ``models:`` item.
+
+    ``models_dir`` is the relocated models directory (None: the checkout's ``models/``).
+    """
     if not isinstance(raw, dict):
         raise ModelConfigError(f"model entry must be a mapping, got {raw!r}")
     name = _optional_str(raw.get("name"))
@@ -140,7 +152,12 @@ def parse_entry(raw: Any, root: Path = REPO_ROOT) -> ModelEntry:
             raise ModelConfigError(f"{name}: gguf entries need `filename` and `target_path`")
         target = Path(target_raw).expanduser()
         if not target.is_absolute():
-            target = (root / target).resolve()
+            if models_dir is None:
+                target = (root / target).resolve()
+            else:
+                from polder_sdk.paths import model_path
+
+                target = model_path(str(target), root=root, models=models_dir).resolve()
 
     return ModelEntry(
         name=name,
@@ -160,7 +177,9 @@ def parse_entry(raw: Any, root: Path = REPO_ROOT) -> ModelEntry:
     )
 
 
-def load_entries(config_path: Path, root: Path = REPO_ROOT) -> list[ModelEntry]:
+def load_entries(
+    config_path: Path, root: Path = REPO_ROOT, models_dir: Path | None = None
+) -> list[ModelEntry]:
     """Parse ``models.yaml``; PyYAML is imported here so ``--help`` works without it."""
     try:
         import yaml
@@ -175,7 +194,7 @@ def load_entries(config_path: Path, root: Path = REPO_ROOT) -> list[ModelEntry]:
         raise ModelConfigError(f"cannot read {config_path}: {exc}") from exc
     if not isinstance(raw, dict) or not isinstance(raw.get("models"), list):
         raise ModelConfigError(f"{config_path}: expected a top-level `models:` list")
-    entries = [parse_entry(item, root) for item in raw["models"]]
+    entries = [parse_entry(item, root, models_dir) for item in raw["models"]]
     seen: set[str] = set()
     for entry in entries:
         if entry.name in seen:
@@ -272,6 +291,44 @@ def gguf_url(entry: ModelEntry) -> str:
     return f"https://{HF_HOST}/{entry.repo_id}/resolve/{revision}/{filename}"
 
 
+def open_part_file(dest: Path) -> BinaryIO:
+    """Create ``dest`` afresh for writing, never through a link planted in its place.
+
+    A leftover ``.part`` (or a symbolic link with that name) is removed first; the new file is
+    created exclusively and, where the OS supports it, without following links.
+    """
+    dest.unlink(missing_ok=True)
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    return os.fdopen(os.open(dest, flags, 0o644), "wb")
+
+
+def prepare_models_dir(models_dir: Path) -> list[str]:
+    """Create a relocated models folder owner-only and mark it; return what looks unsafe.
+
+    With ``POLDER_DATA_DIR`` set the data directory and its folders are created first. The
+    ``.polder-models`` marker tells tools/cleanup-models.py that this folder holds Polder's
+    downloads, so ``-y`` may delete unreferenced GGUF files in it.
+    """
+    from polder_sdk.paths import (
+        MODELS_MARKER_NAME,
+        ensure_data_dir,
+        ensure_private_dir,
+        private_dir_problems,
+    )
+
+    ensure_data_dir()
+    ensure_private_dir(models_dir)
+    marker = models_dir / MODELS_MARKER_NAME
+    if not os.path.lexists(marker):
+        with open_part_file(marker) as out:
+            out.write(
+                b"Models downloaded by tools/download-models.py. tools/cleanup-models.py -y "
+                b"deletes GGUF files here that tools/models.yaml no longer names.\n"
+            )
+    return private_dir_problems(models_dir)
+
+
 def _fetch(url: str, dest: Path) -> None:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "https" or parsed.hostname != HF_HOST:
@@ -284,7 +341,7 @@ def _fetch(url: str, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     received = 0
     last_report = 0
-    with urllib.request.urlopen(request, timeout=60) as response, dest.open("wb") as out:
+    with urllib.request.urlopen(request, timeout=60) as response, open_part_file(dest) as out:
         total = int(response.headers.get("Content-Length") or 0)
         for chunk in iter(lambda: response.read(CHUNK), b""):
             out.write(chunk)
@@ -368,6 +425,30 @@ def download_hf(entry: ModelEntry) -> bool:
     )
     record_cache_ref(entry)
     return True
+
+
+def models_location() -> Path | None:
+    """The relocated models directory (``paths.modelsDir``, else ``<data>/models``), or None.
+
+    None means the checkout's ``models/`` and the user's Hugging Face cache, as always.
+    """
+    try:
+        from polder_sdk.platform_config import configured_models_dir
+    except ImportError as exc:
+        raise ModelConfigError(
+            "polder-sdk is missing. Run `uv sync --all-packages`, then "
+            "`uv run python tools/download-models.py ...`."
+        ) from exc
+    try:
+        return configured_models_dir()
+    except ValueError as exc:  # PlatformConfigError, an unset ${VAR} in polder.yaml
+        raise ModelConfigError(str(exc)) from exc
+
+
+def use_models_location(models_dir: Path | None) -> None:
+    """Point ``HF_HOME`` at ``<models>/huggingface`` unless the environment already names one."""
+    if models_dir is not None:
+        os.environ.setdefault("HF_HOME", str(models_dir / "huggingface"))
 
 
 def hf_cache_dir() -> Path:
@@ -539,10 +620,19 @@ def main(argv: list[str] | None = None) -> int:
 
     profile_id = (args.profile or os.environ.get("POLDER_PROFILE", "")).strip()
     try:
-        entries = select_entries(load_entries(Path(args.config)), profile_id, args.only)
+        models_dir = models_location()
+        entries = select_entries(
+            load_entries(Path(args.config), models_dir=models_dir), profile_id, args.only
+        )
     except ModelConfigError as exc:
         print(f"[models] ERROR: {exc}", file=sys.stderr)
         return 1
+    use_models_location(models_dir)
+    if models_dir is not None:
+        print(f"[models] models directory: {models_dir} (HF_HOME={os.environ['HF_HOME']})")
+        if args.command == "download":
+            for problem in prepare_models_dir(models_dir):
+                print(f"[models] WARNING: {problem}", file=sys.stderr)
     if profile_id and not args.only:
         print(f"[models] profile: {profile_id}")
     if not entries:
