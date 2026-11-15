@@ -31,6 +31,7 @@ nav:
   - Get started:
       - First answer (tutorial): first-answer.md
       - Troubleshooting: troubleshooting.md
+      - Known issues: known-issues.md
       - What lives where: what-lives-where.md
   - Roadmap: roadmap.md
   - Brand: brand/README.md

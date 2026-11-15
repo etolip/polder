@@ -9,7 +9,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- A per-user data directory. With `POLDER_DATA_DIR` set (the launcher will set it), setup,
+- A per-user data directory. With `POLDER_DATA_DIR` set (the bundled install will set it), setup,
   run-all, the agents, and the API gateway keep everything they write in that one folder:
   `config/` (`polder.yaml` is read from there first, and setup writes the filesystem agent's
   `config.yaml` there), `models/` (GGUF files, with `HF_HOME` in `models/huggingface`),
@@ -111,22 +111,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `polder logs [--follow]`, `polder stop`, and `polder doctor` (uv, Node.js, pnpm, profile, data
   directory, models, llama.cpp, ports; a plain-language fix for each problem). Double-click
   `Polder.command` (macOS), `Polder.cmd` or `polder.ps1` (Windows) to start; they run offline and
-  never download anything. The docs show a Linux desktop entry. Setup now ends with these commands; the run-all commands stay for
-  developers.
-- run-all's control channel (ADR 0015): it listens on a free port on `127.0.0.1` and writes the
-  port and a random token to an owner-only `run.json` next to `state.json`, which it removes on
-  exit. `GET /status`, `POST /stop`, and `POST /index` need the token and refuse non-loopback
-  clients, foreign `Host` headers, browser requests, and slow or malformed requests. `polder`
-  uses only a run file that you own and nobody else can read (on Windows an owner-only access
-  list), opens only a loopback gateway address, proves the supervisor knows the token before it
-  sends it, never follows redirects, and strips terminal escapes from what it prints. A stop asks the services one by one, the
-  last of the inventory first (`SIGTERM` to each service's process group, `CTRL_BREAK` on
-  Windows), waits up to the grace period, kills what still runs, and reports which services
-  stopped cleanly. `SIGTERM` to run-all and the exit of a `--parent-pid` process stop it the same
-  way. New run-all options `--detached`, `--preflight` (ports, prerequisites, and configuration as
-  JSON), `--no-control`, and `--parent-pid`; new inventory keys `gateway`, `index`, and a
-  top-level `shutdown:` block (`grace_s`, `step_s`). A busy-port warning now names the program
-  that holds the port.
+  never download anything. The docs show a Linux desktop entry. Setup now ends with these commands;
+  the run-all commands stay for developers.
+- run-all's control channel (ADR 0015): it listens on a free port on `127.0.0.1` and writes the port
+  and a random token to an owner-only `run.json` next to `state.json`, which it removes on exit.
+  `GET /status`, `POST /stop`, and `POST /index` need the token and refuse non-loopback clients,
+  foreign `Host` headers, browser requests, and slow or malformed requests. `polder` uses only a run
+  file that you own and nobody else can read (on Windows an owner-only access list), opens only a
+  loopback gateway address, proves the supervisor knows the token before it sends it, never follows
+  redirects, and strips terminal escapes from what it prints. A stop asks the services one by one,
+  the last of the inventory first (`SIGTERM` to each service's process group, `CTRL_BREAK` on
+  Windows), waits up to the grace period, kills what still runs, and reports which services stopped
+  cleanly. `SIGTERM` to run-all and the exit of a `--parent-pid` process stop it the same way. New
+  run-all options `--detached`, `--preflight` (ports, prerequisites, and configuration as JSON),
+  `--no-control`, and `--parent-pid`; new inventory keys `gateway`, `index`, and a top-level
+  `shutdown:` block (`grace_s`, `step_s`). A busy-port warning now names the program that holds the
+  port.
 - A feedback channel for beta testers. `uv run python tools/diagnostics.py` (`--markdown` for a
   code fence, `--out FILE`) prints a redacted JSON report to paste into an issue: version and git
   commit, operating system and Python, the hardware report, the active profile, whether the
@@ -150,14 +150,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   never grows past its listed `size` or 64 GiB. Repository paths are refused when they would
   misbehave on some OS (Windows device names, trailing dots or spaces, control and bidirectional
   characters, non-NFC names).
-- Per-file SHA256 pins for Hugging Face snapshots: every `hf` entry in `tools/models.yaml` now
-  lists `files:`, a list of `path` and `sha256` items, one for every file it fetches, and the
-  download, `verify`, and the model pack check them. Like a GGUF entry without `sha256`, an `hf` entry without `files:` is refused
-  unless `--allow-unpinned` is passed; setup never passes it on its own. The new `pin` command
-  takes the hashes of LFS files from the repository listing (`?blobs=true`) and hashes only small
-  Git files, and `--write-hashes <copy>` writes them into a copy of `models.yaml` for review. The
-  pins in this release were obtained that way. `hf` entries must now pin `revision` to a commit,
-  and `cache_ref` must be a plain branch name.
+- Per-file SHA256 pins for Hugging Face snapshots: every `hf` entry in `tools/models.yaml` now lists
+  `files:`, a list of `path` and `sha256` items, one for every file it fetches, and the download,
+  `verify`, and the model pack check them. Like a GGUF entry without `sha256`, an `hf` entry without
+  `files:` is refused unless `--allow-unpinned` is passed; setup never passes it on its own. The new
+  `pin` command takes the hashes of LFS files from the repository listing (`?blobs=true`) and hashes
+  only small Git files, and `--write-hashes <copy>` writes them into a copy of `models.yaml` for
+  review. The pins in this release were obtained that way. `hf` entries must now pin `revision` to a
+  commit, and `cache_ref` must be a plain branch name.
 - The full `bge-m3` snapshot (in-process embeddings) is limited to what sentence-transformers
   loads: the module configs, the tokenizer files, and `pytorch_model.bin`, the only PyTorch weights
   at the pinned revision. The ONNX export, the FlagEmbedding heads (`*.pt`), and the images are no
@@ -174,6 +174,30 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that differ from `models.yaml`, other revisions, and packs that do not fit on the disk before it
   writes anything. It never uses the network. See
   [Model downloads and packs](docs/operations/model-downloads.md).
+- Runtime settings (ADR 0011): an admin changes the product name, the four brand colors (accent
+  and secondary, light and dark), the assistant's name and gender, and the language in the web
+  app under Administration > Settings, without a restart. The gateway stores them as overrides in
+  the new `app_settings` table (migration 000010) over the new `branding` section of
+  `polder.yaml`, the `assistant` section, and `language`, and audits every change. It reads the
+  language and the assistant per request, for its own answers and fusion's `persona`. New
+  endpoints: the public `GET /api/branding` (product name, colors, assistant name) and the admin
+  `GET`/`PUT /api/settings` (partial update; 400 `invalid` with `fieldErrors`). With
+  `settings.locked: true` the settings are read-only (409 `locked`). The settings routes refuse a
+  foreign `Host` or `Origin` (403 `untrusted_request`).
+- Single-user admin, for a single-user machine: with sign-in off, the gateway creates a
+  per-installation admin token (`data/admin-token`, mode 0600 or an owner-only ACL on Windows, or
+  `POLDER_DATA_DIR`, or `POLDER_ADMIN_TOKEN`) and logs where it lives, never the token.
+  `python3 tools/admin-url.py` (standard library only) prints a sign-in link
+  `http(s)://127.0.0.1:<api.port>/admin/claim?code=…` whose claim code is derived from the token,
+  works once and expires after five minutes. Opening it sets the `polder_admin` cookie (12 hours)
+  that makes this browser the admin of the settings and of roles and permissions (403
+  `admin_required` without it) and returns to the web app, on the gateway's own origin when it
+  serves the app. "Sign out of administration" on the Settings page (`POST /admin/logout`) ends
+  every admin session. `GET /api/config/capabilities` reports the admin as `admin`; the audit
+  records `local-admin`. Delete the file and restart to rotate the token. See
+  [Settings and the admin token](docs/operations/settings.md).
+- A [known issues](docs/known-issues.md) page for the limitations of the current main branch, and
+  a refreshed [roadmap](docs/roadmap.md) with a beta section.
 
 ### Changed
 
@@ -208,6 +232,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   library, instead of through `huggingface_hub`, so they pass the same host allow-list, resume,
   and hash checks as GGUF files. They land in the same cache layout; without the right to create
   links (Windows without Developer Mode) each file is moved into the snapshot folder.
+- The default product name is now "Polder AI". The web app takes the product name and colors from
+  `GET /api/branding` at startup and keeps `branding.json` (now with an optional
+  `secondaryColor`) as the fallback while the gateway is unreachable.
 
 ### Fixed
 
@@ -242,35 +269,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   unbounded memory use on oversized input (GHSA-mrhx-c7xc-m3w5). Both are pinned through
   `overrides` in `pnpm-workspace.yaml`. `pnpm audit --prod` still reports two moderate advisories
   in `glob` and `minimatch` through `typeorm`; their fix is a major upgrade.
-- Runtime settings (ADR 0011): an admin changes the product name, the four brand colors (accent
-  and secondary, light and dark), the assistant's name and gender, and the language in the web
-  app under Administration > Settings, without a restart. The gateway stores them as overrides in
-  the new `app_settings` table (migration 000010) over the new `branding` section of
-  `polder.yaml`, the `assistant` section, and `language`, and audits every change. It reads the
-  language and the assistant per request, for its own answers and fusion's `persona`. New
-  endpoints: the public `GET /api/branding` (product name, colors, assistant name) and the admin
-  `GET`/`PUT /api/settings` (partial update; 400 `invalid` with `fieldErrors`). With
-  `settings.locked: true` the settings are read-only (409 `locked`). The settings routes refuse a
-  foreign `Host` or `Origin` (403 `untrusted_request`).
-- Single-user admin, for a single-user machine: with sign-in off, the gateway creates a
-  per-installation admin token (`data/admin-token`, mode 0600 or an owner-only ACL on Windows, or
-  `POLDER_DATA_DIR`, or `POLDER_ADMIN_TOKEN`) and logs where it lives, never the token.
-  `python3 tools/admin-url.py` (standard library only) prints a sign-in link
-  `http(s)://127.0.0.1:<api.port>/admin/claim?code=…` whose claim code is derived from the token,
-  works once and expires after five minutes. Opening it sets the `polder_admin` cookie (12 hours)
-  that makes this browser the admin of the settings and of roles and permissions (403
-  `admin_required` without it) and returns to the web app, on the gateway's own origin when it
-  serves the app. "Sign out of administration" on the Settings page (`POST /admin/logout`) ends
-  every admin session. `GET /api/config/capabilities` reports the admin as `admin`; the audit
-  records `local-admin`. Delete the file and restart to rotate the token. See
-  [Settings and the admin token](docs/operations/settings.md).
 - The admin routes (settings, roles and permissions, sign-in, sign-out) refuse a foreign `Host` or
   `Origin` (403 `untrusted_request`) and a write whose body is not JSON (415). `api.corsOrigins`
   is empty by default and counts only while the gateway does not serve the web app; `run-all
   --dev` sets it for the `ng serve` dev server.
-- The default product name is now "Polder AI". The web app takes the product name and colors from
-  `GET /api/branding` at startup and keeps `branding.json` (now with an optional
-  `secondaryColor`) as the fallback while the gateway is unreachable.
 
 ## [0.1.0-alpha.3] - 2026-11-13
 

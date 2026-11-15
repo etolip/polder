@@ -3,7 +3,7 @@
 This roadmap describes intent, not commitments. Discuss changes in
 [GitHub Discussions](https://github.com/polder-ai/polder/discussions). A ticked item exists in the
 repository today; it does not mean the item is verified on every platform. The ticks were last
-checked against the code on 2026-11-13.
+checked against the code on 2026-11-15.
 
 ## v0.1.0: first usable release
 
@@ -11,8 +11,10 @@ checked against the code on 2026-11-13.
 documents, and chat with cited answers.
 
 - [x] Repository skeleton: license, governance, branch model, documentation source (MkDocs)
-- [ ] CI and security scanning: the workflows exist in `.github/workflows/` and have not run on
-      GitHub yet
+- [x] CI and security scanning on GitHub Actions: Python checks on Linux, macOS, and Windows,
+      TypeScript checks on Linux and Windows, the docs build, the public hygiene check, and a
+      secret scan (`.github/workflows/`). CodeQL, dependency review, and OpenSSF Scorecard are set
+      up and start once the repository is public
 - [x] `polder-sdk` core modules: system profiles, device detection, inference and embedding
       clients, VLM OCR, chunking, retrieval helpers, shard metadata and reuse, media store,
       locale catalogs, platform config
@@ -31,12 +33,62 @@ documents, and chat with cited answers.
 - [x] Services: answer fusion with citation validation, cross-encoder reranking, document tools
 - [x] Web UI and API gateway with OIDC (Keycloak-compatible) and a local single-user mode
 - [ ] Generic OpenID Connect discovery and claim-to-role mapping
-- [x] System profiles: CPU-only, Apple Silicon, AMD unified memory. Only `cpu-16gb` has been run
-      end to end, on macOS and Windows 11
-- [ ] System profile for NVIDIA GPUs, and a published profile schema
+- [x] System profiles: CPU-only (`cpu-16gb`), Apple Silicon (`apple-silicon-32gb`,
+      `apple-silicon-36gb`), AMD unified memory (`amd-unified-64gb`, `strix-halo-128gb`). Only
+      `cpu-16gb` has been run end to end, on macOS and Windows 11
+- [x] A published profile schema (`profiles/schema.json`)
+- [ ] System profile for NVIDIA GPUs
 - [x] Process supervisor for native installs
 - [ ] `docker compose` quickstart
 - [x] English UI with an i18n layer (Dutch included)
+
+## Beta: Polder for people who are not developers
+
+**Goal:** a person who has never opened a terminal installs one file, starts Polder, and gets a
+cited answer. Work is tracked in the
+[beta.1 milestone](https://github.com/polder-ai/polder/milestone/1). The decisions behind it are in
+[ADR 0006](adr/0006-packaging-and-desktop-shell.md) and
+[ADR 0014](adr/0014-signing-and-distribution.md).
+
+### beta.1: a launcher and a bundle
+
+Merged:
+
+- [x] A per-user data directory for config, models, indexes, and logs
+      ([ADR 0007](adr/0007-per-user-data-directory.md))
+- [x] The gateway serves the web app on one address
+- [x] An assistant persona with a configurable name
+- [x] Hardware detection and automatic profile selection (`--profile auto`)
+- [x] Allow-listed, resumable model downloads and offline model packs
+- [x] The `polder` launcher with a clean stop
+- [x] Runtime settings with a local admin
+- [x] Brand colors with a contrast check
+- [x] A diagnostics report and a beta issue form
+
+Open:
+
+- [ ] A setup wizard in the web app ([#48](https://github.com/polder-ai/polder/issues/48))
+- [ ] One bundle per operating system, without a preinstalled Python, Node.js, or C toolchain
+      ([#49](https://github.com/polder-ai/polder/issues/49))
+- [ ] Logo upload, a favicon set, and a palette proposal
+      ([#50](https://github.com/polder-ai/polder/issues/50))
+- [ ] Classify documents without Ollama by default
+      ([#51](https://github.com/polder-ai/polder/issues/51))
+- [ ] Verify the beta.1 features on real hardware
+      ([#52](https://github.com/polder-ai/polder/issues/52))
+- [ ] A security review of beta.1 ([#53](https://github.com/polder-ai/polder/issues/53))
+
+### beta.2: a desktop app and signed installers
+
+These items have no issues yet.
+
+- [ ] A desktop shell with a tray or menu-bar icon, so closing the browser tab no longer leaves
+      Polder running unseen
+- [ ] Signed Windows installers, through SignPath Foundation once the project meets its
+      requirements. macOS builds stay unsigned until launch
+- [ ] Documentation for non-developers that assumes no terminal. How to open an unsigned build is
+      part of [#49](https://github.com/polder-ai/polder/issues/49)
+- [ ] More profiles verified on real hardware
 
 ## v0.2.0: monitoring and domain packs
 
