@@ -44,6 +44,8 @@ import urllib.request
 from collections.abc import Callable
 from typing import Any
 
+from polder_sdk.net import direct_opener, is_loopback_url, llama_auth_headers
+
 DEFAULT_TIMEOUT_S = 30.0
 DEFAULT_HEALTH_TIMEOUT_S = 5.0
 # How often TokenWindowTruncator may shave one more token off when a
@@ -67,9 +69,16 @@ class EmbeddingServiceError(RuntimeError):
 class EmbeddingClient:
     """Synchronous stdlib-only client for llama.cpp-server's /v1/embeddings.
 
-    `opener` exists for unit tests: it replaces urllib.request.urlopen and
+    `opener` exists for unit tests: it replaces the default opener and
     must accept (request, timeout=...) and return a context manager whose
-    value has .read() and .status.
+    value has .read() and .status. For a loopback base URL the default ignores
+    proxy settings (polder_sdk.net.direct_opener): the texts to embed never go
+    to a proxy. A remote server is reached through the environment's proxy.
+
+    For a loopback base URL every request carries the local llama-server's API
+    key from POLDER_LLAMA_API_KEY, or else from run-all's owner-only run file
+    (polder_sdk.net.llama_auth_headers, read once here), as an unredirected
+    header: a redirect does not carry it on. A remote server never gets it.
     """
 
     def __init__(
@@ -83,17 +92,26 @@ class EmbeddingClient:
         self._base_url = base_url.rstrip("/")
         self._timeout_s = timeout_s
         self._model = model
-        self._opener = opener or urllib.request.urlopen
+        if opener is None:
+            opener = direct_opener().open if is_loopback_url(base_url) else urllib.request.urlopen
+        self._opener = opener
+        self._auth_headers = llama_auth_headers(self._base_url)
 
     @property
     def base_url(self) -> str:
         return self._base_url
 
+    def _authorized(self, req: urllib.request.Request) -> urllib.request.Request:
+        """``req`` with the local llama-server's API key, if any (never on a redirect)."""
+        for name, value in self._auth_headers.items():
+            req.add_unredirected_header(name, value)
+        return req
+
     def is_healthy(self) -> bool:
         """True when GET /health returns 200. Never raises — used by
         consumers that decide once, at first use, whether to route query
         encoding over HTTP or fall back to the local model."""
-        req = urllib.request.Request(f"{self._base_url}/health", method="GET")
+        req = self._authorized(urllib.request.Request(f"{self._base_url}/health", method="GET"))
         try:
             with self._opener(req, timeout=DEFAULT_HEALTH_TIMEOUT_S) as resp:
                 return int(getattr(resp, "status", 0)) == 200
@@ -111,11 +129,13 @@ class EmbeddingClient:
         if not texts:
             return []
         body = json.dumps({"model": self._model, "input": texts}).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self._base_url}/v1/embeddings",
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
+        req = self._authorized(
+            urllib.request.Request(
+                f"{self._base_url}/v1/embeddings",
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
         )
         try:
             with self._opener(req, timeout=self._timeout_s) as resp:

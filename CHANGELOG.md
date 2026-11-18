@@ -408,6 +408,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and access list are verified. When that cannot be done (for example PowerShell is blocked), the
   gateway keeps the token in memory instead. A token file that other users could read is replaced
   by a new token instead of being reused (#62).
+- DNS rebinding: the gateway refuses any request whose `Host` is not its own address, and any
+  write from a foreign `Origin`, with 403 `untrusted_request`; the agents and the fusion, rerank
+  and document-tools services answer only loopback `Host` names (400 otherwise). A web page can no
+  longer reach answers, media or searches through a rebound name (#53).
+- llama-server no longer answers any web page: run-all starts every llama-server with a random
+  per-run API key (passed through the environment, kept in the owner-only run file, never logged)
+  plus `--no-slots`, `--no-webui` and `--no-cors-credentials`. Without the key it answers only
+  `/health`. The SDK inference and embedding clients send the key to loopback servers only, and
+  programs started outside run-all read it from the run file (#53).
+- Internal HTTP clients (inference, embeddings, vision OCR, the Ollama classifier) ignore proxy
+  settings for local (loopback) servers, and run-all adds the loopback addresses to `NO_PROXY` for
+  every child, so document text never goes to a system proxy; a remote server you opted in to
+  still goes through your proxy (#53).
+- run-all refuses to start the reverse proxy without Keycloak sign-in, and the gateway refuses
+  anonymous identity when `api.publicUrl` is set or `POLDER_MODE=prod` (#53).
+- The filesystem agent refuses a bind address that is not loopback, like the Confluence and Jira
+  agents (#53).
+- The filesystem classifier no longer writes model output, which can quote documents, to logs
+  above debug level, error messages, stored rationales on failure, or the evaluation report
+  without `--show-model-text` (#53).
 - The API gateway's `multer` is now 2.5.0 (was 2.4.0), which fixes a denial of service through a
   pending asynchronous `fileFilter` (GHSA-q7qp-rjg7-q26m); `zod` is 4.6.7 (was 4.4.3), which fixes
   unbounded memory use on oversized input (GHSA-mrhx-c7xc-m3w5). Both are pinned through
