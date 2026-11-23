@@ -32,7 +32,7 @@ SHELLS = [
 ]
 HINT = "macOS stopped the Python that comes with Polder"
 OWN_FOLDER = "Polder is not in a folder of its own"
-RENAME = "Its folder name contains control characters: rename the folder"
+RENAME = "The path of its folder contains control characters: move Polder to a folder whose path"
 PROMPT = "Press Return to close this window."
 COMMAND = "  /usr/bin/xattr -drs com.apple.quarantine "
 SIGNAL = "Polder stopped unexpectedly (signal {})."
@@ -232,6 +232,157 @@ def test_a_control_character_in_the_path_gets_a_sentence_and_no_command(tmp_path
     assert "xattr" not in result.stdout
     assert "<" not in result.stdout
     assert _no_control_characters(result.stdout)
+    _only_reads_the_mark(bundle)
+
+
+# Unicode characters a terminal may act on (C1 controls, line and paragraph separators) or that
+# make a name read differently (bidi controls). The folder name is UTF-8.
+UNICODE_CONTROLS = [
+    "\u0081",
+    "\u0085",
+    "\u009b",
+    "\u2028",
+    "\u2029",
+    "\u202a",
+    "\u202e",
+    "\u2066",
+    "\u2069",
+    "\u061c",
+    "\u200e",
+    "\u200f",
+]
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize("char", UNICODE_CONTROLS, ids=lambda c: f"U+{ord(c):04X}")
+def test_a_unicode_control_in_the_folder_name_gets_a_sentence_and_no_command(tmp_path, shell, char):
+    bundle = make_bundle(tmp_path, KILLED, folder=f"a{char}b")
+
+    result = bundle.run(shell)
+
+    assert result.returncode == 137
+    assert HINT in result.stdout
+    assert RENAME in result.stdout
+    assert "xattr" not in result.stdout
+    assert char not in result.stdout
+    _only_reads_the_mark(bundle)
+
+
+#: Every code point has_control blocks beyond C0 and DEL, and the code points next to each
+#: blocked range, which must pass.
+BLOCKED = sorted(
+    {*range(0x80, 0xA0), *range(0x2028, 0x202F), *range(0x2066, 0x206A), 0x61C, 0x200E, 0x200F}
+)
+NEIGHBORS = [0x7E, 0xA0, 0x61B, 0x61D, 0x2010, 0x2027, 0x202F, 0x2065, 0x206A]
+#: Invisible format characters bash's [[:cntrl:]] matches in a UTF-8 locale only (also U+206A of
+#: the neighbors). They pass in the C locale; in UTF-8 either outcome is fine.
+FORMAT_CHARS = [
+    0xAD,
+    0x180E,
+    *range(0x200B, 0x200E),
+    0x2060,
+    *range(0x206A, 0x2070),
+    0xFEFF,
+    0xE0001,
+]
+
+
+def _has_locale(name: str) -> bool:
+    """Whether ``locale -a`` lists ``name`` (glibc spells en_US.UTF-8 as en_US.utf8)."""
+
+    def key(text: str) -> str:
+        return text.lower().replace("-", "")
+
+    if shutil.which("locale") is None:
+        return False
+    found = subprocess.run(["locale", "-a"], capture_output=True, text=True, check=False)
+    return key(name) in {key(line.strip()) for line in found.stdout.splitlines()}
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize("locale", ["C", "en_US.UTF-8"])
+def test_has_control_blocks_exactly_the_listed_code_points(shell, locale):
+    # One run of the script's own has_control for every code point, at every offset of od's
+    # 16-byte lines: "/abc/" is 5 bytes, so 0-15 bytes of padding cover each line split.
+    if locale != "C" and not _has_locale(locale):
+        pytest.skip(f"no {locale} locale on this machine")
+    text = SCRIPT.read_text(encoding="utf-8")
+    start = text.index("has_control() {\n")
+    function = text[start : text.index("\n}\n", start) + 3]
+    loop = 'for n in "$@"; do if has_control "$n"; then printf Y; else printf N; fi; done'
+    if locale == "C":
+        must_pass = [*NEIGHBORS, *FORMAT_CHARS]
+    else:
+        must_pass = [c for c in NEIGHBORS if c not in FORMAT_CHARS]
+    expected = {**{c: "Y" for c in BLOCKED}, **{c: "N" for c in must_pass}}
+    cases = [(c, k) for c in expected for k in range(16)]
+    names = [f"/abc/{'x' * k}{chr(c)}y" for c, k in cases]
+
+    result = subprocess.run(
+        [shell, "-c", function + loop, "has_control", *names],
+        env={"PATH": "/usr/bin:/bin", "LC_ALL": locale},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert len(result.stdout) == len(cases), result.stdout
+    wrong = [
+        f"U+{c:04X} after {k} x: {got}"
+        for (c, k), got in zip(cases, result.stdout, strict=True)
+        if got != expected[c]
+    ]
+    assert not wrong, wrong
+
+
+# Non-ASCII names that are no control: accents, CJK, a typographic apostrophe (U+2019), a
+# no-break space (U+00A0) and a narrow one (U+202F), whose UTF-8 bytes sit next to those of the
+# controls above.
+ORDINARY_FOLDERS = ["Café", "Jan de Vries", "日本", "Zoë\u2019s files", "a\u00a0b", "a\u202fb"]
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize("folder", ORDINARY_FOLDERS)
+def test_an_ordinary_non_ascii_folder_name_gets_the_command(tmp_path, shell, folder):
+    bundle = make_bundle(tmp_path, KILLED, folder=folder)
+
+    result = bundle.run(shell)
+
+    assert result.returncode == 137
+    assert RENAME not in result.stdout
+    assert _command_lines(result.stdout) == [f"{COMMAND}'{bundle.root}'"]
+    _only_reads_the_mark(bundle)
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_a_control_across_an_od_line_break_is_still_found(tmp_path, shell):
+    # od prints 16 bytes per line. The padding puts the first byte of U+202E last on a line and
+    # the other two on the next one.
+    parent = (tmp_path / "home").resolve() / "Downloads-extract"
+    padding = "x" * (16 + (15 - len(f"{parent}/".encode())) % 16)
+    bundle = make_bundle(tmp_path, KILLED, folder=f"{padding}\u202eyy")
+    assert str(bundle.root).encode().index("\u202e".encode()) % 16 == 15
+
+    result = bundle.run(shell)
+
+    assert result.returncode == 137
+    assert RENAME in result.stdout
+    assert "xattr" not in result.stdout
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_a_failing_od_counts_as_a_control_character(tmp_path, shell):
+    bundle = make_bundle(tmp_path, KILLED)
+    _executable(bundle.fakebin / "od", "exit 1\n")
+
+    result = bundle.run(shell)
+
+    assert result.returncode == 137
+    assert HINT in result.stdout
+    assert RENAME in result.stdout
+    assert "xattr" not in result.stdout
     _only_reads_the_mark(bundle)
 
 
@@ -547,6 +698,18 @@ def test_a_missing_python_in_a_folder_with_a_control_character_is_not_named(tmp_
     assert result.returncode == 1
     assert "Polder is incomplete: its Python is missing. Install Polder again." in result.stdout
     assert _no_control_characters(result.stdout)
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_a_missing_python_in_a_folder_with_a_bidi_control_is_not_named(tmp_path, shell):
+    bundle = make_bundle(tmp_path, "exit 0\n", folder="a\u202eb")
+    bundle.python.unlink()
+
+    result = bundle.run(shell)
+
+    assert result.returncode == 1
+    assert "Polder is incomplete: its Python is missing. Install Polder again." in result.stdout
+    assert "\u202e" not in result.stdout
 
 
 def test_the_script_never_removes_the_mark_itself():
