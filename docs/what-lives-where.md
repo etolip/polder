@@ -33,10 +33,19 @@ or `\Polder` is refused too. `~` and `~/` stand for your home folder. Spaces and
 characters in the path are fine. Set the variable in every terminal that runs Polder: a process
 without it reads and writes the checkout.
 
-Setup and run-all create the data directory and its folders so that only you can open them
-(mode 700 on macOS and Linux; on Windows the folder under `%LOCALAPPDATA%` already belongs to
-you). They warn when `config/` or the models folder belongs to someone else or other users can
-write to it.
+Setup and run-all create the data directory and its folders so that only you can open them: mode
+700 on macOS and Linux, and on Windows an access list that grants your account alone (not
+SYSTEM, the Administrators group, or OWNER RIGHTS). They warn when `config/` or the models folder
+belongs to someone else or other users can write to it, and on Windows when its access list lets
+in any other account; `uv run polder doctor` checks the data directory and its folders the same
+way. On Windows, run-all (and the model download in setup) repairs a data folder you own, or a
+folder under `config`, whose access list is exactly the one Python itself gives a private folder
+(SYSTEM, Administrators, and OWNER RIGHTS, with or without your account), as setup leaves it when
+it runs before the project's Python environment exists; it skips links and junctions. Polder
+changes no other permissions of a folder that already exists: the warning names the `icacls`
+commands that leave it to you (see [Troubleshooting](troubleshooting.md)). An administrator can
+still take ownership of a folder and then open it: the access list keeps other accounts out, not
+the computer's administrators.
 
 ## Where each part lands
 
