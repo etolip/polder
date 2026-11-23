@@ -17,6 +17,11 @@ import pytest
 
 from polder_sdk import net as polder_net
 
+# Offline by default for the whole session, on purpose (#103): the command modules used to set
+# this at import, during pytest collection, and now set it in main() only. A test that loads a
+# model by accident then fails on the local cache instead of downloading. A shell value wins.
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
 _MACHINE_ENV = (
     "POLDER_PROFILE",
     "POLDER_JIRA_CONFIG",
@@ -60,6 +65,21 @@ def _no_local_llama_key(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     monkeypatch.delenv("POLDER_LLAMA_API_KEY", raising=False)
     monkeypatch.setattr(polder_net, "run_file_key", lambda environ=None: "")
+
+
+@pytest.fixture
+def private_environ(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    """Replace ``os.environ`` with a copy for one test (#103).
+
+    A command's ``main()`` prepares the process environment (fork safety, thread counts,
+    ``HF_HUB_OFFLINE``); in-process, that would leak into the rest of the suite. Request this
+    fixture in every test that calls a ``main()`` or ``_prepare_environment()``. Deliberately not
+    autouse, and no session-wide environment restore: one taken before the package ``__init__``
+    ran would drop its ``KMP_DUPLICATE_LIB_OK``, and torch would then abort on macOS.
+    """
+    env = dict(os.environ)
+    monkeypatch.setattr(os, "environ", env)
+    return env
 
 
 class _TesseractNotFoundError(OSError):
