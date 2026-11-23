@@ -1531,7 +1531,7 @@ class Build:
 
     def install_python_packages(self, python: Path) -> None:
         uv = _uv()
-        env = {**os.environ, "UV_PYTHON_DOWNLOADS": "never"}
+        env = {**os.environ, "UV_PYTHON_DOWNLOADS": "never", "UV_COMPILE_BYTECODE": "0"}
         requirements = self.work / "requirements.txt"
         extras = [arg for extra in self.target.python_extras for arg in ("--extra", extra)]
         export = [
@@ -1553,9 +1553,12 @@ class Build:
         before = {path.name for path in scripts.iterdir()} if scripts.is_dir() else set()
         # Wheels only (--no-build), every one checked against a hash (--require-hashes). No
         # bytecode here: it would record this folder; compile_bytecode() runs at the end.
+        # That holds even when the build machine sets UV_COMPILE_BYTECODE or a uv config
+        # `compile-bytecode`: the flag wins over a uv config, and the environment variable alone
+        # does not (the env above is a second guard).
         common = [
             "--python", str(python), "--break-system-packages", "--link-mode", "copy",
-            "--no-deps", "--no-build", "--require-hashes",
+            "--no-deps", "--no-build", "--require-hashes", "--no-compile-bytecode",
         ]  # fmt: skip
         run([*uv, "pip", "install", *common, "-r", str(requirements)], env=env)
         built = sorted(wheels.glob("*.whl"))
