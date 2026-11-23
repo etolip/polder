@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
+import time
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import ModuleType
 from typing import Any
@@ -440,6 +441,24 @@ def test_error_texts_name_no_absolute_path(ev, tmp_path, settings, monkeypatch):
     assert "x.yaml missing" in openai["status"]
 
 
+#: A repository root that none of the redaction tests' paths are under.
+_REPO = PurePosixPath("/srv/repo/polder")
+
+
+def _set_roots(
+    ev,
+    monkeypatch,
+    home: PurePosixPath | PureWindowsPath,
+    *,
+    repo: PurePosixPath | PureWindowsPath = _REPO,
+    real: PurePosixPath | PureWindowsPath | None = None,
+) -> None:
+    """Point the home, its real path, and the repository root at pure paths, for every OS."""
+    monkeypatch.setattr(ev.Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(ev, "_real_home", lambda path: path if real is None else str(real))
+    monkeypatch.setattr(ev, "REPO_ROOT", repo)
+
+
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
@@ -448,13 +467,12 @@ def test_error_texts_name_no_absolute_path(ev, tmp_path, settings, monkeypatch):
         (r"at \server\share\dir\f.txt", "at f.txt"),
         ("at /srv/data/f.txt: gone", "at f.txt: gone"),
         ("""open "/srv/O'Brien/x.pdf" failed""", 'open "x.pdf" failed'),
-        ("{home}/Jan de Vries/a b/x.pdf", "~/a b/x.pdf"),
+        ("{home}/Jan de Vries/a b/x.pdf", "~/\u2026/x.pdf"),
         ("write to {home}/Jan de Vries failed", "write to ~ failed"),
     ],
 )
 def test_redact_paths(ev, monkeypatch, tmp_path, text, expected):
-    home = tmp_path / "Jan de Vries"
-    monkeypatch.setattr(ev.Path, "home", classmethod(lambda cls: home))
+    _set_roots(ev, monkeypatch, tmp_path / "Jan de Vries")
     # The home folder written with forward slashes, as YAML and llama.cpp print it.
     text = text.replace("{home}", tmp_path.as_posix())
     assert ev.redact_paths(text) == expected
@@ -466,7 +484,7 @@ def test_redact_paths(ev, monkeypatch, tmp_path, text, expected):
         (
             PurePosixPath("/srv/home/Jan de Vries"),
             "/srv/home/Jan de Vries/a b/x.pdf",
-            "~/a b/x.pdf",
+            "~/\u2026/x.pdf",
         ),
         (
             PurePosixPath("/srv/home/Jan de Vries"),
@@ -476,13 +494,13 @@ def test_redact_paths(ev, monkeypatch, tmp_path, text, expected):
         (
             PureWindowsPath(r"\\server.example.test\share\Jan de Vries"),
             r"open \\server.example.test\share\Jan de Vries\a b\x.pdf failed",
-            "open ~/a b\\x.pdf failed",
+            "open ~/\u2026/x.pdf failed",
         ),
     ],
 )
 def test_redact_paths_home_with_spaces_on_every_os(ev, monkeypatch, home, text, expected):
     """#101: a home with a space in its name is redacted whole, whatever the OS runs the test."""
-    monkeypatch.setattr(ev.Path, "home", classmethod(lambda cls: home))
+    _set_roots(ev, monkeypatch, home)
     assert ev.redact_paths(text) == expected
 
 
@@ -501,7 +519,7 @@ def test_redact_paths_home_with_spaces_on_every_os(ev, monkeypatch, home, text, 
             PureWindowsPath(r"C:\Users\Jan de Vries"),  # hygiene: allow
             PurePosixPath("/srv/repo/polder"),
             r"open C:\Users\Jan de Vries\a b\x.pdf failed",  # hygiene: allow
-            "open ~/a b\\x.pdf failed",
+            "open ~/\u2026/x.pdf failed",
         ),
         # A home that is only the start of a sibling folder's name is not a match.
         (
@@ -514,11 +532,350 @@ def test_redact_paths_home_with_spaces_on_every_os(ev, monkeypatch, home, text, 
 )
 def test_redact_paths_roots_on_every_os(ev, monkeypatch, home, repo, text, expected):
     """#101: the repository root, a drive-letter home, and a name prefix redact as intended."""
-    monkeypatch.setattr(ev.Path, "home", classmethod(lambda cls: home))
-    monkeypatch.setattr(ev, "REPO_ROOT", repo)
+    _set_roots(ev, monkeypatch, home, repo=repo)
     redacted = ev.redact_paths(text)
     assert redacted == expected
     assert "Jan de Vries" not in redacted
+
+
+@pytest.mark.parametrize(
+    ("home", "text", "expected"),
+    [
+        (PurePosixPath("/Users/jan"), "/Users/jan", "~"),
+        (PurePosixPath("/Users/jan"), "/Users/jan/x.pdf", "~/x.pdf"),
+        (
+            PurePosixPath("/Users/jan"),
+            "/Users/jan/Library/CloudStorage/GoogleDrive-j@example.com/My Drive/x.pdf",
+            "~/\u2026/x.pdf",
+        ),
+        (
+            PurePosixPath("/Users/jan"),
+            "open '/Users/jan/Library/CloudStorage/GoogleDrive-j@example.com/My Drive/x.pdf'",
+            "open '~/\u2026/x.pdf'",
+        ),
+        (
+            PureWindowsPath(r"C:\Users\jan"),  # hygiene: allow
+            r"C:\Users\jan\OneDrive - Example Corp\a b\x.pdf",  # hygiene: allow
+            "~/\u2026/x.pdf",
+        ),
+        (
+            PurePosixPath("/srv/home/jan"),
+            """open "/srv/home/jan/O'Brien/x y.pdf" failed""",
+            'open "~/\u2026/x y.pdf" failed',
+        ),
+        # What the redaction writes is left as it is.
+        (PurePosixPath("/srv/home/jan"), "see ~/bin and ~", "see ~/bin and ~"),
+        (PurePosixPath("/srv/home/jan"), "~/x.pdf", "~/x.pdf"),
+        (PurePosixPath("/srv/home/jan"), "~/\u2026/x.pdf", "~/\u2026/x.pdf"),
+    ],
+)
+def test_redact_paths_keeps_only_the_file_name_below_the_home(
+    ev, monkeypatch, home, text, expected
+):
+    """#104 item 1: folder names below the home, such as a cloud-storage account, are dropped."""
+    _set_roots(ev, monkeypatch, home)
+    redacted = ev.redact_paths(text)
+    assert redacted == expected
+    assert "example.com" not in redacted
+    assert "Example Corp" not in redacted
+
+
+@pytest.mark.parametrize(
+    ("home", "real", "repo", "text", "expected"),
+    [
+        (
+            PurePosixPath("/home/jan"),
+            PurePosixPath("/data/users/jan"),
+            PurePosixPath("/srv/repo/polder"),
+            "/data/users/jan/a/x.pdf",
+            "~/\u2026/x.pdf",
+        ),
+        # A Windows 8.3 short name, which the real path expands.
+        (
+            PureWindowsPath(r"C:\Users\JANDEV~1"),  # hygiene: allow
+            PureWindowsPath(r"C:\Users\Jan de Vries"),  # hygiene: allow
+            PurePosixPath("/srv/repo/polder"),
+            r"open C:\Users\Jan de Vries\a\x.pdf failed",  # hygiene: allow
+            "open ~/\u2026/x.pdf failed",
+        ),
+        # A repository inside the real home still wins over it.
+        (
+            PurePosixPath("/home/jan"),
+            PurePosixPath("/data/users/jan"),
+            PurePosixPath("/data/users/jan/src/polder"),
+            "/data/users/jan/src/polder/conf/x.yaml and /home/jan/a/x.pdf",
+            "conf/x.yaml and ~/\u2026/x.pdf",
+        ),
+    ],
+)
+def test_redact_paths_finds_the_home_through_its_real_path(
+    ev, monkeypatch, home, real, repo, text, expected
+):
+    """#104 item 2: a home reached through a symlink (or a short name) is redacted too."""
+    _set_roots(ev, monkeypatch, home, repo=repo, real=real)
+    assert ev.redact_paths(text) == expected
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need extra rights on Windows")
+def test_redact_paths_follows_a_symlinked_home(ev, monkeypatch, tmp_path):
+    """#104 item 2: the real path of a symlinked home, as resolved corpus paths show it."""
+    (tmp_path / "data" / "jan").mkdir(parents=True)
+    (tmp_path / "home").symlink_to(tmp_path / "data", target_is_directory=True)
+    monkeypatch.setattr(ev.Path, "home", classmethod(lambda cls: tmp_path / "home" / "jan"))
+    monkeypatch.setattr(ev, "REPO_ROOT", _REPO)  # the real _real_home resolves the symlink
+    real = (tmp_path / "data" / "jan").resolve()
+    assert ev.redact_paths(f"open {real.as_posix()}/a/x.pdf failed") == "open ~/\u2026/x.pdf failed"
+
+
+@pytest.mark.parametrize(
+    ("home", "repo", "text", "expected"),
+    [
+        (
+            PurePosixPath("/Users/jan"),
+            PurePosixPath("/srv/repo/polder"),
+            "/users/JAN/a/x.pdf",
+            "~/\u2026/x.pdf",
+        ),
+        (
+            PureWindowsPath(r"C:\Users\Jan"),  # hygiene: allow
+            PurePosixPath("/srv/repo/polder"),
+            r"c:\users\JAN\x.pdf",  # hygiene: allow
+            "~/x.pdf",
+        ),
+        (
+            PurePosixPath("/srv/home/jan"),
+            PurePosixPath("/srv/Repo/Polder"),
+            "/SRV/repo/polder/conf/x.yaml missing",
+            "conf/x.yaml missing",
+        ),
+    ],
+)
+def test_redact_paths_ignores_case_on_every_os(ev, monkeypatch, home, repo, text, expected):
+    """#104 item 3: a case-insensitive file system can print a root in another case."""
+    _set_roots(ev, monkeypatch, home, repo=repo)
+    assert ev.redact_paths(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # A longer folder name is not the home; the fallback keeps the file name only.
+        ("/srv/home/jan@example.test/x.pdf", "x.pdf"),
+        ("/srv/home/jan+1/x.pdf", "x.pdf"),
+        ("/srv/home/jan(2)/x.pdf", "x.pdf"),
+        # Punctuation after the home ends it.
+        ("write to /srv/home/jan.", "write to ~."),
+        ("/srv/home/jan: denied", "~: denied"),
+        ("(/srv/home/jan)", "(~)"),
+    ],
+)
+def test_redact_paths_ends_the_home_at_a_boundary(ev, monkeypatch, text, expected):
+    """#104 item 4: the home ends at a separator, whitespace, a quote, or punctuation."""
+    _set_roots(ev, monkeypatch, PurePosixPath("/srv/home/jan"))
+    redacted = ev.redact_paths(text)
+    assert redacted == expected
+    assert "example.test" not in redacted
+
+
+@pytest.mark.parametrize(
+    ("home", "text", "expected"),
+    [
+        (PurePosixPath("/srv/home/Ren\u00e9"), "/srv/home/Rene\u0301/x.pdf", "~/x.pdf"),
+        (PurePosixPath("/srv/home/Rene\u0301"), "/srv/home/Ren\u00e9/x.pdf", "~/x.pdf"),
+        (PurePosixPath("/srv/home/jan"), "/srv/x/Rene\u0301.pdf", "Ren\u00e9.pdf"),
+    ],
+)
+def test_redact_paths_matches_either_unicode_normalization(ev, monkeypatch, home, text, expected):
+    """#104 item 5: macOS can print a name decomposed (NFD) while the home is composed (NFC)."""
+    _set_roots(ev, monkeypatch, home)
+    assert ev.redact_paths(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("home", "text", "expected"),
+    [
+        (
+            PurePosixPath("/Users/Jan de Vries"),
+            "open file:///Users/Jan%20de%20Vries/a/x.pdf failed",
+            "open ~/\u2026/x.pdf failed",
+        ),
+        (
+            PureWindowsPath(r"C:\Users\Jan de Vries"),  # hygiene: allow
+            "file:///c:/users/jan%20de%20vries/x.pdf",
+            "~/x.pdf",
+        ),
+        (PurePosixPath("/srv/home/Ren\u00e9"), "file:///srv/home/Rene%CC%81/x.pdf", "~/x.pdf"),
+        (PurePosixPath("/srv/home/jan"), "open file:///srv/data/x.pdf failed", "open x.pdf failed"),
+        (PurePosixPath("/srv/home/jan"), "file://localhost/srv/data/x.pdf", "x.pdf"),
+        (PurePosixPath("/srv/home/jan"), "FILE:/srv/data/x.pdf", "x.pdf"),
+        # A URL with a host, and a URL that is not a file URL, stay as they are.
+        (
+            PurePosixPath("/srv/home/jan"),
+            "file://nas.example.test/share/x.pdf",
+            "file://nas.example.test/share/x.pdf",
+        ),
+        (
+            PurePosixPath("/srv/home/jan"),
+            "GET http://127.0.0.1:8005/v1 failed",
+            "GET http://127.0.0.1:8005/v1 failed",
+        ),
+        # A path right after a colon.
+        (PurePosixPath("/srv/home/jan"), "config:/srv/data/x.yaml", "config:x.yaml"),
+        # Percent-encoded separators, and a host name in another case.
+        (PurePosixPath("/home/jan"), "file:///home%2Fjan%2FClients%2Fx.pdf", "~/\u2026/x.pdf"),
+        (PurePosixPath("/home/jan"), "file:///home%2fjan%5cx.pdf", "~/x.pdf"),
+        (PurePosixPath("/home/jan"), "file://LOCALHOST/srv/data/x.pdf", "x.pdf"),
+        (PurePosixPath("/home/jan"), "file://LocalHost/home/jan/x.pdf", "~/x.pdf"),
+    ],
+)
+def test_redact_paths_reads_file_urls_and_paths_after_a_colon(
+    ev, monkeypatch, home, text, expected
+):
+    """#104 item 6: a file URL, percent-encoded, and a path right after a colon are redacted."""
+    _set_roots(ev, monkeypatch, home)
+    assert ev.redact_paths(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("home", "text", "expected"),
+    [
+        (
+            PurePosixPath("/home/jan"),
+            "open '/home/jan smith/Library/CloudStorage/GoogleDrive-x@example.com/x.pdf' failed",
+            "open 'x.pdf' failed",
+        ),
+        (
+            PurePosixPath("/home/jan"),
+            "open /home/jan smith/Library/CloudStorage/GoogleDrive-x@example.com/x.pdf failed",
+            "open x.pdf failed",
+        ),
+        (
+            PureWindowsPath(r"C:\Users\Jan de Vries"),  # hygiene: allow
+            r"open 'C:\Users\Jan de Vries smith\Clients\x.pdf' failed",  # hygiene: allow
+            "open 'x.pdf' failed",
+        ),
+        (PurePosixPath("/home/jan"), "/home/jan's files/x.pdf", "x.pdf"),
+        # The home itself, followed by words or punctuation, is still the home.
+        (PurePosixPath("/home/jan"), "write to /home/jan failed", "write to ~ failed"),
+        (PurePosixPath("/home/jan"), "write to /home/jan.", "write to ~."),
+    ],
+)
+def test_redact_paths_keeps_the_file_name_in_a_folder_named_like_the_home(
+    ev, monkeypatch, home, text, expected
+):
+    """#104 review: a folder whose name starts with the home's keeps no folder name."""
+    _set_roots(ev, monkeypatch, home)
+    redacted = ev.redact_paths(text)
+    assert redacted == expected
+    for leak in ("smith", "example.com", "Clients", "files"):
+        assert leak not in redacted
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("/home/jan/Jan's Files/Clients/x.pdf failed", "~/\u2026/x.pdf failed"),
+        ("open '/home/jan/Jan's Files/Clients/x.pdf' failed", "open '~/\u2026/x.pdf' failed"),
+        (r"D:\OneDrive - Example Corp\Clients\x.pdf failed", "x.pdf failed"),  # hygiene: allow
+        ("/Volumes/Backup Disk/Clients/Acme Corp/x.pdf failed", "x.pdf failed"),
+        ("/srv/Jan's Files/Clients/x.pdf", "x.pdf"),
+        ("open '/srv/Jan's Files/Clients/x.pdf' failed", "open 'x.pdf' failed"),
+        # A quote that is never closed.
+        ("open '/srv/Jan's Files/Clients/x.pdf failed", "open 'x.pdf failed"),
+        # What is not a path stays; over-redaction across "and/or" is accepted.
+        ("a / b", "a / b"),
+        ("see and/or http://127.0.0.1:8005/v1 now", "see and/or http://127.0.0.1:8005/v1 now"),
+        ("/srv/x.pdf and/or y", "or y"),
+    ],
+)
+def test_redact_paths_reads_folder_names_with_apostrophes_and_spaces(
+    ev, monkeypatch, text, expected
+):
+    """#104 review: an apostrophe or a space in a folder name does not keep the folders after it."""
+    _set_roots(ev, monkeypatch, PurePosixPath("/home/jan"))
+    redacted = ev.redact_paths(text)
+    assert redacted == expected
+    for leak in ("Clients", "Example Corp", "Backup Disk", "Files"):
+        assert leak not in redacted
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "'/Users/jan/Library/CloudStorage/GoogleDrive-jan@example.com/'",
+        "listing /Users/jan/Library/CloudStorage/GoogleDrive-jan@example.com/ failed",
+        "file:///Users/jan/Library/CloudStorage/GoogleDrive-jan%40example.com/",
+    ],
+)
+def test_redact_paths_hides_a_folder_below_the_home_that_ends_the_path(ev, monkeypatch, text):
+    """#104 review: a path that ends in a separator names a folder, maybe an account's."""
+    _set_roots(ev, monkeypatch, PurePosixPath("/Users/jan"))
+    redacted = ev.redact_paths(text)
+    assert "~/\u2026" in redacted
+    assert "GoogleDrive" not in redacted
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "open '/home/jan smith/Library/CloudStorage/GoogleDrive-x@example.com/' failed",
+            "open '\u2026' failed",
+        ),
+        (
+            "listing /home/jan smith/Library/CloudStorage/GoogleDrive-x@example.com/ failed",
+            "listing \u2026 failed",
+        ),
+        ("open /home/jan smith/Clients/x.pdf failed", "open x.pdf failed"),
+    ],
+)
+def test_redact_paths_hides_a_folder_that_ends_a_path_in_a_folder_named_like_the_home(
+    ev, monkeypatch, text, expected
+):
+    """#104 review: as below the home, a folder path's last folder (an account's) stays out."""
+    _set_roots(ev, monkeypatch, PurePosixPath("/home/jan"))
+    redacted = ev.redact_paths(text)
+    assert redacted == expected
+    assert "GoogleDrive" not in redacted
+
+
+def test_redact_paths_redacts_a_repository_root_that_is_the_home_as_the_home(ev, monkeypatch):
+    """#104 review: a repository root equal to the home does not keep the folders below it."""
+    home = PurePosixPath("/Users/jan")
+    _set_roots(ev, monkeypatch, home, repo=home)
+    text = "/Users/jan/Library/CloudStorage/GoogleDrive-j@example.com/My Drive/x.pdf"
+    assert ev.redact_paths(text) == "~/\u2026/x.pdf"
+
+
+def test_redact_paths_can_run_text_together(ev, monkeypatch):
+    """#104 item 7, accepted: redacting a repository root can join the text around it."""
+    _set_roots(ev, monkeypatch, PurePosixPath("/home/jan"), repo=PurePosixPath("/app"))
+    redacted = ev.redact_paths("GET http://127.0.0.1:8005/app/v1 failed")
+    assert redacted == "GET http://127.0.0.1:8005v1 failed"
+
+
+@pytest.mark.parametrize(
+    ("home", "text"),
+    [
+        (PurePosixPath("/home/jan"), "/" * 200_000 + "x"),
+        (PurePosixPath("/home/jan"), "\\" * 200_000 + "x"),
+        (PurePosixPath("/home/jan"), "%2F" * 50_000 + "x"),
+        (PurePosixPath("/home/jan"), "/home/jan" + " a" * 50_000),
+        (PurePosixPath("/home/jan"), "'/home/jan/a b" * 10_000),
+        (PurePosixPath("/home/jan"), "'" + "/a b" * 50_000),
+        (PurePosixPath("/home/jan"), "file:/" * 50_000),
+        (PurePosixPath("/home/jan"), "a /" * 50_000),
+        (PureWindowsPath(r"C:\Users\jan"), "x'C:\\Users\\jan\\a " * 10_000),  # hygiene: allow
+    ],
+)
+def test_redact_paths_takes_linear_time(ev, monkeypatch, home, text):
+    """#104 review: callers redact a whole error text before they cut it, so it can be long."""
+    _set_roots(ev, monkeypatch, home)
+    start = time.perf_counter()
+    ev.redact_paths(text)
+    # About 0.2 s here; the old quadratic patterns took minutes. 5 s leaves room on a busy CI
+    # runner and still fails on a quadratic regression.
+    assert time.perf_counter() - start < 5.0
 
 
 # --- Report ----------------------------------------------------------------------------------
