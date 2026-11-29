@@ -153,12 +153,50 @@ export interface WindowsUser {
   sid: string;
   /** A member of the local Administrators group (enabled or deny-only). */
   admin: boolean;
+  /**
+   * The SDDL aliases Windows writes for this account instead of its SID (see USER_ALIASES):
+   * `['LA']` for the computer's built-in Administrator, else empty.
+   */
+  aliases: readonly string[];
+}
+
+/**
+ * SDDL writes the computer's built-in Administrator (RID 500) as `LA` and its Guest (RID 501)
+ * as `LG`, never by SID. Someone who runs as one of them (the Administrator of Windows Server
+ * and of many cloud images) would not recognize their own entries in an access list without
+ * this, and their token file would never count as private.
+ */
+const USER_ALIASES: Readonly<Record<string, string>> = { '500': 'LA', '501': 'LG' };
+
+/**
+ * The SID Windows gives the SDDL alias `alias` (ConvertStringSidToSid through .NET's
+ * SecurityIdentifier), from Windows PowerShell; null when PowerShell fails or prints no SID.
+ * The alias travels in an environment variable, never in the command text.
+ */
+function resolveAlias(alias: string, env: NodeJS.ProcessEnv, run: RunProgram): string | null {
+  const result = run(
+    powershellPath(env),
+    [
+      '-NoLogo',
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      '[System.Security.Principal.SecurityIdentifier]::new($env:POLDER_SID_ALIAS).Value',
+    ],
+    { POLDER_SID_ALIAS: alias },
+  );
+  const sid = (result.stdout ?? '').trim();
+  if (result.error || result.status !== 0 || !SID_PATTERN.test(sid)) return null;
+  return sid;
 }
 
 /**
  * The current user's SID, and whether it is in Administrators, from `whoami /user /groups /fo
  * csv /nh`: SIDs read the same in every display language, names and attributes do not. Null
- * when whoami fails or prints no SID.
+ * when whoami fails or prints no SID. Only for an account SDDL may write as an alias (RID 500
+ * or 501, see USER_ALIASES) does Windows also say which account that alias stands for here; the
+ * alias counts as the user only when it resolves to the user's own SID (a domain's
+ * Administrator is not this computer's).
  */
 export function windowsUser(env: NodeJS.ProcessEnv, run: RunProgram): WindowsUser | null {
   const result = run(whoamiPath(env), ['/user', '/groups', '/fo', 'csv', '/nh']);
@@ -174,14 +212,32 @@ export function windowsUser(env: NodeJS.ProcessEnv, run: RunProgram): WindowsUse
       admin = true;
     }
   }
-  return sid === null ? null : { sid, admin };
+  if (sid === null) return null;
+  const alias = USER_ALIASES[/-(\d+)$/.exec(sid)?.[1] ?? ''];
+  const aliases =
+    alias !== undefined && resolveAlias(alias, env, run)?.toUpperCase() === sid.toUpperCase()
+      ? [alias]
+      : [];
+  return { sid, admin, aliases };
 }
 
 /**
- * Windows: limit `path` to the current user (`icacls <path> /inheritance:r /grant:r
- * *<SID>:<rights>`), without a shell and by absolute path (icaclsPath). Without a SID (whoami
- * failed) the user is named `<USERDOMAIN>\<USERNAME>` instead. Returns whether it worked. A
- * failure is a warning, never a crash: the caller decides what an unprotected path means.
+ * The accounts restrictToOwner removes (`/remove:g`) besides the inherited entries: SYSTEM,
+ * Administrators and OWNER RIGHTS. Keep this list equal to `MKDIR_TRUSTEES` in
+ * packages/sdk/src/polder_sdk/runfile.py, whose `icacls_owner_only` makes the same call. Needed
+ * because `icacls /inheritance:r` on a new folder in %TEMP% or in the user profile (a parent that
+ * only passes on entries it inherited itself) keeps SYSTEM and Administrators as explicit
+ * entries instead of removing them (seen on windows-latest, Windows Server 2025).
+ */
+export const MKDIR_TRUSTEES: readonly string[] = ['S-1-5-18', 'S-1-5-32-544', 'S-1-3-4'];
+
+/**
+ * Windows: limit `path` to the current user (`icacls <path> /inheritance:r /remove:g *S-1-5-18
+ * *S-1-5-32-544 *S-1-3-4 /grant:r *<SID>:<rights>`), without a shell and by absolute path
+ * (icaclsPath); the user's own SID is never removed (a gateway that runs as SYSTEM). Without a
+ * SID (whoami failed) the user is named `<USERDOMAIN>\<USERNAME>` instead. Returns whether it
+ * worked. A failure is a warning, never a crash: the caller decides what an unprotected path
+ * means, and the token's staging folder is checked afterwards (stagingProblem).
  */
 export function restrictToOwner(
   path: string,
@@ -203,9 +259,13 @@ export function restrictToOwner(
     }
     principal = domain ? `${domain}\\${user}` : user;
   }
+  // Never the user's own SID (a gateway that runs as SYSTEM).
+  const removed = MKDIR_TRUSTEES.filter((other) => other !== sid?.toUpperCase());
   const result = run(icaclsPath(env), [
     path,
     '/inheritance:r',
+    '/remove:g',
+    ...removed.map((other) => `*${other}`),
     '/grant:r',
     `${principal}:${rights}`,
   ]);
@@ -218,7 +278,7 @@ export function restrictToOwner(
 
 /** Owner and access list of a file, read from its security descriptor in SDDL. */
 export interface WindowsAcl {
-  /** A SID; an SDDL alias when it is not one of SDDL_ALIASES. */
+  /** A SID; an SDDL alias when it is neither one of SDDL_ALIASES nor one of the user's. */
   owner: string;
   /** An entry of the access list grants a trustee other than the user, or the DACL is null. */
   grantsOthers: boolean;
@@ -250,14 +310,17 @@ const ALLOW_ACE_TYPES = new Set(['A', 'OA', 'XA', 'ZA']);
  * trustee other than `userSid` (and `alsoAllowed`), for a null DACL (`NO_ACCESS_CONTROL`), and
  * whenever the entries cannot all be read: a conditional or callback ACE with nested
  * parentheses, or anything else between the last entry and the end (or the SACL, `S:`), fails
- * closed instead of hiding the entries after it.
+ * closed instead of hiding the entries after it. `userAliases` (WindowsUser.aliases) are the
+ * SDDL aliases that stand for the user, as owner or trustee.
  */
 export function parseSddl(
   sddl: string,
   userSid: string,
   alsoAllowed: readonly string[] = [],
+  userAliases: readonly string[] = [],
 ): WindowsAcl | null {
-  const sid = (trustee: string): string => SDDL_ALIASES[trustee] ?? trustee;
+  const sid = (trustee: string): string =>
+    userAliases.includes(trustee) ? userSid : (SDDL_ALIASES[trustee] ?? trustee);
   const text = sddl.trim();
   const owner = /^O:(S-1-[0-9-]+|[A-Z]{2})(?=G:|D:|S:|$)/.exec(text)?.[1];
   const dacl = /D:([A-Z_]*)/.exec(text);
@@ -277,7 +340,7 @@ export function parseSddl(
 }
 
 /**
- * Owner and access list of `path` for `user` (Get-Acl, see readSddl); null when they cannot be
+ * Owner and access list of `path` for `user` (see readSddl); null when they cannot be
  * read: no SID, PowerShell blocked or failing, or SDDL that does not parse.
  */
 export function windowsAcl(
@@ -289,23 +352,35 @@ export function windowsAcl(
 ): WindowsAcl | null {
   if (user === null) return null;
   const sddl = readSddl(path, env, run);
-  return sddl === null ? null : parseSddl(sddl, user.sid, alsoAllowed);
+  return sddl === null ? null : parseSddl(sddl, user.sid, alsoAllowed, user.aliases);
 }
 
 /**
- * The SDDL of `path` from `Get-Acl` in Windows PowerShell. The path travels in an environment
- * variable, never in the command text. Null when PowerShell fails or prints no SDDL.
+ * Windows PowerShell reads the owner, group and access list of `$env:POLDER_ACL_PATH` and prints
+ * them as SDDL, with .NET types only (what `Get-Acl` returns, without the cmdlet). A cmdlet such
+ * as Get-Acl is loaded from a module found through PSModulePath, and a gateway started from
+ * PowerShell 7 inherits a PSModulePath that lists PowerShell 7's own modules first: Windows
+ * PowerShell then fails to load Microsoft.PowerShell.Security ("CouldNotAutoloadMatchingModule").
  */
-function readSddl(path: string, env: NodeJS.ProcessEnv, run: RunProgram): string | null {
+const READ_SDDL_COMMAND = [
+  "$ErrorActionPreference = 'Stop'",
+  '$p = $env:POLDER_ACL_PATH',
+  "$s = [System.Security.AccessControl.AccessControlSections]'Owner, Group, Access'",
+  '$a = if ([System.IO.Directory]::Exists($p)) ' +
+    '{ [System.Security.AccessControl.DirectorySecurity]::new($p, $s) } ' +
+    'else { [System.Security.AccessControl.FileSecurity]::new($p, $s) }',
+  '$a.GetSecurityDescriptorSddlForm($s)',
+].join('; ');
+
+/**
+ * The SDDL of `path` (owner, group, access list) from Windows PowerShell, without a cmdlet (see
+ * READ_SDDL_COMMAND). The path travels in an environment variable, never in the command text.
+ * Null when PowerShell fails or prints no SDDL.
+ */
+export function readSddl(path: string, env: NodeJS.ProcessEnv, run: RunProgram): string | null {
   const result = run(
     powershellPath(env),
-    [
-      '-NoLogo',
-      '-NoProfile',
-      '-NonInteractive',
-      '-Command',
-      '(Get-Acl -LiteralPath $env:POLDER_ACL_PATH).Sddl',
-    ],
+    ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', READ_SDDL_COMMAND],
     { POLDER_ACL_PATH: path },
   );
   const sddl = (result.stdout ?? '').trim();
@@ -381,7 +456,7 @@ function existingWindowsFile(path: string, ctx: WindowsContext): 'private' | 'ex
  * and put a junction (or a folder of its own) in its place, so the temporary file would land in
  * its folder. So whoami runs before the folder exists (a shorter window), and after icacls the
  * folder must be a real directory (lstat: a junction reads as a link), owned by this user and
- * private to it (Get-Acl), before anything is created in it. Once it is private, Modify on the
+ * private to it (readSddl), before anything is created in it. Once it is private, Modify on the
  * data folder no longer allows renaming it; Full Control there (delete child) still would.
  *
  * Returns null when the token was written, else why not (for memoryToken); nothing is written
@@ -452,7 +527,7 @@ function stagingProblem(staging: string, user: WindowsUser, ctx: WindowsContext)
   if (acl === null) {
     return (
       `the owner and permissions of its staging folder ${staging} cannot be read ` +
-      '(PowerShell Get-Acl failed or is blocked)'
+      '(PowerShell failed or is blocked)'
     );
   }
   if (!ownedBy(acl.owner, user) || acl.grantsOthers) {
@@ -634,7 +709,7 @@ export function loadOrCreateAdminToken(options: AdminTokenOptions): AdminToken {
       return memoryToken(
         path,
         warn,
-        'its owner and permissions cannot be read (whoami or PowerShell Get-Acl failed or is blocked)',
+        'its owner and permissions cannot be read (whoami or PowerShell failed or is blocked)',
       );
     }
     if (state === 'exposed') return rotate();
